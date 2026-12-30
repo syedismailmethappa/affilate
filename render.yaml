@@ -58,3 +58,4 @@ services:
         sync: false
       - key: WORKER_SERVICE_TOKEN
         sync: false
+        healthCheckPath: /api/health/

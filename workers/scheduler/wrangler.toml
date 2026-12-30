@@ -1,4 +1,4 @@
-name = "affiliatepilot-scheduler"
+﻿name = "affiliatepilot-scheduler"
 main = "src/index.ts"
 compatibility_date = "2025-10-01"
 
@@ -12,7 +12,7 @@ class_name = "SchedulerLock"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["SchedulerLock"]
+new_sqlite_classes = ["SchedulerLock"]
 
 [vars]
 BACKEND_API_URL = "https://affilate-api-zoor.onrender.com"
@@ -22,3 +22,5 @@ GITHUB_REF = "main"
 # Optional secrets (only if GitHub workflow dispatch runs from the scheduler instead of Render):
 #   npx wrangler secret put GITHUB_ACTIONS_TOKEN
 #   npx wrangler secret put GITHUB_REPOSITORY
+
+
