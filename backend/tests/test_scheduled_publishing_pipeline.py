@@ -26,14 +26,33 @@ def _make_worker_client(token="test-worker-token-value"):
     return client
 
 
-def _seed_ready_bundle(ws, *, approved=True, disclosure="Affiliate disclosure text.", with_ig=True, with_media=True):
-    product = Product.objects.create(
-        workspace=ws,
-        title="Studio Monitor Headphones",
-        canonical_url="https://example.com/headphones",
-        source_platform="custom",
+def _make_product(workspace, network, title="Studio Monitor Headphones"):
+    """Reuse valid Product creation fields matching test_content_review_workflow.py."""
+    return Product.objects.create(
+        workspace=workspace,
+        network=network,
+        title=title,
+        merchant="Flipkart",
+        category="electronics",
+        description="Studio reference closed-back headphones with detachable cable.",
+        current_price="2499.00",
+        original_price="2999.00",
+        source_url="https://example.com/headphones",
+        affiliate_url="https://example.com/headphones?tag=demo",
         status=Product.Status.APPROVED,
     )
+
+
+def _seed_ready_bundle(
+    ws,
+    network,
+    *,
+    approved=True,
+    disclosure="Affiliate disclosure text.",
+    with_ig=True,
+    with_media=True,
+):
+    product = _make_product(ws, network)
     draft = ContentDraft.objects.create(
         workspace=ws,
         product=product,
@@ -52,6 +71,7 @@ def _seed_ready_bundle(ws, *, approved=True, disclosure="Affiliate disclosure te
             product=product,
             asset_type=MediaAsset.AssetType.IMAGE,
             storage_url="https://res.cloudinary.com/demo/image/upload/v1/promo.png",
+            cloudinary_public_id=f"demo/{product.id}-image",
             width=1080,
             height=1080,
             codec_info={"kind": "rendered_promo", "rights_verified": True},
@@ -62,6 +82,7 @@ def _seed_ready_bundle(ws, *, approved=True, disclosure="Affiliate disclosure te
             workspace=ws,
             provider=SocialAccountConnection.Provider.INSTAGRAM,
             external_account_id="17841400000000001",
+            account_name="Alpha Deals",
             username="alpha_deals",
             status=SocialAccountConnection.Status.CONNECTED,
             can_publish=True,
@@ -80,13 +101,15 @@ def _seed_ready_bundle(ws, *, approved=True, disclosure="Affiliate disclosure te
 
 
 @pytest.mark.django_db
-def test_worker_tick_executes_due_dry_run_publish_without_meta_or_fake_ids(workspace_a, user_a, settings):
+def test_worker_tick_executes_due_dry_run_publish_without_meta_or_fake_ids(
+    workspace_a, user_a, amazon_network, settings
+):
     settings.DRY_RUN = True
     settings.ALLOW_LIVE_PUBLISHING = False
     settings.ENABLE_SCHEDULED_LIVE_PUBLISHING = False
     settings.TELEGRAM_BOT_TOKEN = "tg-test-token"
 
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a)
+    product, draft, asset, _ = _seed_ready_bundle(workspace_a, amazon_network)
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -146,7 +169,7 @@ def test_worker_tick_executes_due_dry_run_publish_without_meta_or_fake_ids(works
     assert Notification.objects.filter(workspace=workspace_a, event_type="publishing.dry_run", delivered_telegram=True).exists()
 
     # Dashboard analytics clearly distinguishes live published vs dry-run simulation
-    dash = _make_client(user_a).get(f"/api/v1/analytics/dashboard/?workspace={workspace_a.id}")
+    dash = _make_client(user_a).get(f"/api/v1/analytics/summary/?workspace={workspace_a.id}")
     assert dash.status_code == 200
     assert dash.data["posts_published_today"] == 0
     assert dash.data["live_published_total"] == 0
@@ -154,9 +177,11 @@ def test_worker_tick_executes_due_dry_run_publish_without_meta_or_fake_ids(works
 
 
 @pytest.mark.django_db
-def test_prepare_publishing_attaches_media_and_enqueues_publish_job(workspace_a, settings):
+def test_prepare_publishing_attaches_media_and_enqueues_publish_job(
+    workspace_a, amazon_network, settings
+):
     settings.DRY_RUN = True
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a, with_media=True)
+    product, draft, asset, _ = _seed_ready_bundle(workspace_a, amazon_network, with_media=True)
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -198,7 +223,7 @@ def test_prepare_publishing_attaches_media_and_enqueues_publish_job(workspace_a,
 
 @pytest.mark.django_db
 def test_manual_dry_run_works_while_paused_and_enforces_rbac_and_isolation(
-    workspace_a, user_a, workspace_b, user_b, settings
+    workspace_a, user_a, workspace_b, user_b, amazon_network, settings
 ):
     settings.DRY_RUN = True
     settings.ALLOW_LIVE_PUBLISHING = False
@@ -207,7 +232,7 @@ def test_manual_dry_run_works_while_paused_and_enforces_rbac_and_isolation(
     workspace_a.automation_enabled = False
     workspace_a.save()
 
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a)
+    product, draft, asset, _ = _seed_ready_bundle(workspace_a, amazon_network)
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -234,7 +259,7 @@ def test_manual_dry_run_works_while_paused_and_enforces_rbac_and_isolation(
 
     # Owner executes manual dry-run while global pause stays ON
     with patch("apps.automation.publisher._publish_to_meta") as mock_meta, patch(
-        "apps.analytics.services.send_workspace_telegram_message", return_value=True
+        "apps.automation.publisher.send_workspace_telegram_message", return_value=True
     ):
         ok_resp = _make_client(user_a).post(f"/api/v1/automation/scheduled-posts/{post.id}/dry-run/")
 
@@ -252,9 +277,11 @@ def test_manual_dry_run_works_while_paused_and_enforces_rbac_and_isolation(
 
 
 @pytest.mark.django_db
-def test_validation_blocks_incomplete_or_unauthorized_schedules(workspace_a, user_a):
+def test_validation_blocks_incomplete_or_unauthorized_schedules(workspace_a, user_a, amazon_network):
     # Case 1: unapproved draft + missing disclosure + no IG connection
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a, approved=False, disclosure="", with_ig=False)
+    product, draft, asset, _ = _seed_ready_bundle(
+        workspace_a, amazon_network, approved=False, disclosure="", with_ig=False
+    )
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -275,7 +302,9 @@ def test_validation_blocks_incomplete_or_unauthorized_schedules(workspace_a, use
         payload={"scheduled_post_id": str(post.id), "is_dry_run": True},
     )
 
-    with patch("apps.automation.publisher._publish_to_meta") as mock_meta:
+    with patch("apps.automation.publisher._publish_to_meta") as mock_meta, patch(
+        "apps.automation.publisher.send_workspace_telegram_message", return_value=True
+    ):
         resp = _make_worker_client().post(
             "/api/v1/automation/worker/tick/",
             {"worker_id": "cf-val-worker", "dispatch_render_jobs": False},
@@ -302,6 +331,7 @@ def test_validation_blocks_incomplete_or_unauthorized_schedules(workspace_a, use
         workspace=workspace_a,
         provider=SocialAccountConnection.Provider.INSTAGRAM,
         external_account_id="17841400000000099",
+        account_name="Alpha Deals",
         username="alpha_deals",
         status=SocialAccountConnection.Status.CONNECTED,
         can_publish=True,
@@ -311,14 +341,18 @@ def test_validation_blocks_incomplete_or_unauthorized_schedules(workspace_a, use
     ig.set_access_token("valid-token")
     ig.save()
 
-    rights_resp = _make_client(user_a).post(f"/api/v1/automation/scheduled-posts/{post.id}/dry-run/")
+    with patch("apps.automation.publisher._publish_to_meta") as mock_meta, patch(
+        "apps.automation.publisher.send_workspace_telegram_message", return_value=True
+    ):
+        rights_resp = _make_client(user_a).post(f"/api/v1/automation/scheduled-posts/{post.id}/dry-run/")
     assert rights_resp.status_code == 200
+    assert mock_meta.call_count == 0
     assert rights_resp.data["ok"] is False
     assert any("rights" in err.lower() for err in rights_resp.data["errors"])
 
 
 @pytest.mark.django_db
-def test_duplicate_prevention_and_live_gate_enforcement(workspace_a, settings):
+def test_duplicate_prevention_and_live_gate_enforcement(workspace_a, amazon_network, settings):
     # Even if post.is_dry_run=False, global ALLOW_LIVE_PUBLISHING=False keeps execution dry-run.
     settings.DRY_RUN = False
     settings.ALLOW_LIVE_PUBLISHING = False
@@ -327,7 +361,7 @@ def test_duplicate_prevention_and_live_gate_enforcement(workspace_a, settings):
     workspace_a.automation_enabled = True
     workspace_a.save()
 
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a)
+    product, draft, asset, _ = _seed_ready_bundle(workspace_a, amazon_network)
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -348,7 +382,7 @@ def test_duplicate_prevention_and_live_gate_enforcement(workspace_a, settings):
         payload={"scheduled_post_id": str(post.id)},
     )
     with patch("apps.automation.publisher._publish_to_meta") as mock_meta, patch(
-        "apps.analytics.services.send_workspace_telegram_message", return_value=True
+        "apps.automation.publisher.send_workspace_telegram_message", return_value=True
     ) as mock_tg:
         _make_worker_client().post(
             "/api/v1/automation/worker/tick/",
@@ -375,7 +409,9 @@ def test_duplicate_prevention_and_live_gate_enforcement(workspace_a, settings):
 
 
 @pytest.mark.django_db
-def test_uncertain_live_publish_flags_reconciliation_and_blocks_retry(workspace_a, user_a, settings):
+def test_uncertain_live_publish_flags_reconciliation_and_blocks_retry(
+    workspace_a, user_a, amazon_network, settings
+):
     settings.DRY_RUN = False
     settings.ALLOW_LIVE_PUBLISHING = True
     settings.ENABLE_SCHEDULED_LIVE_PUBLISHING = True
@@ -384,7 +420,7 @@ def test_uncertain_live_publish_flags_reconciliation_and_blocks_retry(workspace_
     workspace_a.global_pause = False
     workspace_a.save()
 
-    product, draft, asset, _ = _seed_ready_bundle(workspace_a)
+    product, draft, asset, _ = _seed_ready_bundle(workspace_a, amazon_network)
     post = ScheduledPost.objects.create(
         workspace=workspace_a,
         product=product,
@@ -408,7 +444,7 @@ def test_uncertain_live_publish_flags_reconciliation_and_blocks_retry(workspace_
     with patch(
         "apps.automation.publisher._publish_to_meta",
         side_effect=ConnectionError("Meta media_publish timed out"),
-    ), patch("apps.analytics.services.send_workspace_telegram_message", return_value=True):
+    ), patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True):
         resp = _make_worker_client().post(
             "/api/v1/automation/worker/tick/",
             {"worker_id": "cf-live-uncertain", "dispatch_render_jobs": False},
