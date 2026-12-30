@@ -221,17 +221,28 @@ def test_worker_blocks_copyrighted_music_hosts(blocked_url: str, tmp_path: Path)
 
 @pytest.mark.django_db
 def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: Path):
-    from apps.accounts.models import Workspace
+    from django.contrib.auth import get_user_model
+    from apps.accounts.models import BrandKit, Workspace
     from apps.automation.models import AutomationJob
-    from apps.commerce.models import AffiliateNetworkAccount, Product
+    from apps.commerce.models import AffiliateNetwork, Product
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.worker import execute_video_render
 
-    ws = Workspace.objects.create(name="MusicTestWS", slug=f"music-{uuid.uuid4().hex[:8]}")
-    net = AffiliateNetworkAccount.objects.create(workspace=ws, name="Custom", slug="custom")
+    User = get_user_model()
+    owner = User.objects.create_user(email="worker-music@example.com", password="Password123!")
+    ws = Workspace.objects.create(
+        name="MusicTestWS",
+        slug=f"music-{uuid.uuid4().hex[:8]}",
+        owner=owner,
+    )
+    BrandKit.objects.create(workspace=ws, store_name="MusicTestWS")
+    net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="custom",
+        defaults={"name": "Custom", "region": "India"},
+    )
     product = Product.objects.create(
         workspace=ws,
-        network_account=net,
+        network=net,
         title="Pro Wireless Headphones X5",
         merchant="BrandStore",
         category="electronics",
@@ -267,14 +278,23 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
 
     fake_frame = tmp_path / "frame.png"
     fake_frame.write_bytes(b"\x89PNG\r\n\x1a\n")
-    fake_mp4 = tmp_path / "out.mp4"
-    fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    fake_storyboard = {
+        "scenes": [
+            {"name": "reveal", "window": "0-3s", "path": str(fake_frame)},
+            {"name": "hero_feature", "window": "3-8s", "path": str(fake_frame)},
+            {"name": "specs", "window": "8-14s", "path": str(fake_frame)},
+            {"name": "cta", "window": "14-20s", "path": str(fake_frame)},
+        ],
+        "scene_count": 4,
+        "used_text_only_fallback": True,
+        "structure": "0-3s reveal | 3-8s hero_feature | 8-14s specs | 14-20s cta",
+    }
 
     with (
-        patch("apps.media_pipeline.tts.synthesize_narration") as mock_tts,
+        patch("apps.media_pipeline.tts_service.synthesize_narration") as mock_tts,
         patch(
             "apps.media_pipeline.image_renderer.render_tech_showcase_frames",
-            return_value=[fake_frame] * 4,
+            return_value=fake_storyboard,
         ) as mock_frames,
         patch(
             "apps.media_pipeline.video_renderer.render_music_showcase_reel",
@@ -299,7 +319,7 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
             },
         ),
     ):
-        execute_video_render(job)
+        execute_video_render(job=job)
 
     mock_tts.assert_not_called()
     mock_frames.assert_called_once()
@@ -328,24 +348,35 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
 def test_studio_render_reel_defaults_to_music_only_and_validates_inputs():
     from django.contrib.auth import get_user_model
     from rest_framework.test import APIClient
-    from apps.accounts.models import Membership, Workspace
-    from apps.commerce.models import AffiliateNetworkAccount, Product
+    from apps.accounts.models import Workspace, WorkspaceMember
+    from apps.commerce.models import AffiliateNetwork, Product
     from apps.content.models import MediaAsset
 
     User = get_user_model()
     user = User.objects.create_user(email="studio@example.com", password="Password123!")
+    other_owner = User.objects.create_user(email="other-owner@example.com", password="Password123!")
     ws = Workspace.objects.create(
         name="StudioWS",
         slug=f"studio-{uuid.uuid4().hex[:8]}",
+        owner=user,
         block_render_without_media_rights=False,
     )
-    Membership.objects.create(user=user, workspace=ws, role="owner", is_active=True)
-    other_ws = Workspace.objects.create(name="OtherWS", slug=f"other-{uuid.uuid4().hex[:8]}")
+    WorkspaceMember.objects.create(
+        user=user, workspace=ws, role=WorkspaceMember.Role.OWNER, is_active=True
+    )
+    other_ws = Workspace.objects.create(
+        name="OtherWS",
+        slug=f"other-{uuid.uuid4().hex[:8]}",
+        owner=other_owner,
+    )
 
-    net = AffiliateNetworkAccount.objects.create(workspace=ws, name="Custom", slug="custom")
+    net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="custom",
+        defaults={"name": "Custom", "region": "India"},
+    )
     product = Product.objects.create(
         workspace=ws,
-        network_account=net,
+        network=net,
         title="Ultra 4K Monitor",
         merchant="BrandStore",
         category="computers",
@@ -419,15 +450,23 @@ def test_music_track_upload_rbac_rights_and_isolation():
     from django.contrib.auth import get_user_model
     from django.core.files.uploadedfile import SimpleUploadedFile
     from rest_framework.test import APIClient
-    from apps.accounts.models import Membership, Workspace
+    from apps.accounts.models import Workspace, WorkspaceMember
 
     User = get_user_model()
     editor = User.objects.create_user(email="editor@example.com", password="Password123!")
     viewer = User.objects.create_user(email="viewer@example.com", password="Password123!")
     outsider = User.objects.create_user(email="outsider@example.com", password="Password123!")
-    ws = Workspace.objects.create(name="AudioWS", slug=f"audio-{uuid.uuid4().hex[:8]}")
-    Membership.objects.create(user=editor, workspace=ws, role="editor", is_active=True)
-    Membership.objects.create(user=viewer, workspace=ws, role="viewer", is_active=True)
+    ws = Workspace.objects.create(
+        name="AudioWS",
+        slug=f"audio-{uuid.uuid4().hex[:8]}",
+        owner=editor,
+    )
+    WorkspaceMember.objects.create(
+        user=editor, workspace=ws, role=WorkspaceMember.Role.EDITOR, is_active=True
+    )
+    WorkspaceMember.objects.create(
+        user=viewer, workspace=ws, role=WorkspaceMember.Role.VIEWER, is_active=True
+    )
 
     # Minimal valid WAV header bytes
     buf = io.BytesIO()
@@ -475,6 +514,20 @@ def test_music_track_upload_rbac_rights_and_isolation():
     )
     assert r_no_rights.status_code == 400
 
+    # Editor blocked without license/rights source/evidence
+    r_no_evidence = editor_client.post(
+        "/api/v1/content/music-tracks/upload/",
+        {
+            "workspace": str(ws.id),
+            "file": make_wav(),
+            "title": "No Evidence",
+            "style": "upbeat_tech",
+            "commercial_use_allowed": "true",
+        },
+        format="multipart",
+    )
+    assert r_no_evidence.status_code == 400
+
     # Editor succeeds with commercial rights + evidence
     with patch(
         "apps.media_pipeline.cloudinary_storage.upload_media_asset",
@@ -509,10 +562,11 @@ def test_music_track_upload_rbac_rights_and_isolation():
     assert len(r_list.json()["styles"]) == 6
     assert len(r_list.json()["uploaded_tracks"]) == 1
 
-    # Outsider cannot delete
+    # Outsider cannot delete and viewer cannot delete
     outsider_client = APIClient()
     outsider_client.force_authenticate(user=outsider)
     assert outsider_client.delete(f"/api/v1/content/music-tracks/{track_id}/").status_code in (403, 404)
+    assert viewer_client.delete(f"/api/v1/content/music-tracks/{track_id}/").status_code == 403
 
     # Editor can delete
     assert editor_client.delete(f"/api/v1/content/music-tracks/{track_id}/").status_code == 204
@@ -527,20 +581,32 @@ def test_render_tech_showcase_frames_four_pngs(tmp_path: Path):
     from PIL import Image
     from apps.media_pipeline.image_renderer import render_tech_showcase_frames
 
-    frames = render_tech_showcase_frames(
+    result = render_tech_showcase_frames(
         output_dir=tmp_path,
+        preset_key="electronics_spotlight",
         product_title="SoundCore Ultra ANC Headphones",
         merchant="Authorized Store",
-        description="Active noise cancellation, 45h battery, spatial audio, USB-C fast charging",
-        price_label="₹6,999",
-        language="en",
-        disclosure_text="Affiliate link disclosure: We may earn a commission.",
-        preset_key="electronics_spotlight",
+        price_text="INR 6,999",
+        disclosure="Affiliate link disclosure: We may earn a commission.",
+        has_media_rights=False,
         product_image_path=None,
         brand_name="AffiliatePilot",
+        specs=[
+            "Active noise cancellation",
+            "45h battery life",
+            "Spatial audio",
+            "USB-C fast charging",
+        ],
+        language="en",
+        category="Electronics",
     )
-    assert len(frames) == 4
-    for f in frames:
-        assert f.exists()
-        with Image.open(f) as im:
+    assert result["scene_count"] == 4
+    assert len(result["scenes"]) == 4
+    assert [s["name"] for s in result["scenes"]] == ["reveal", "hero_feature", "specs", "cta"]
+    assert result["used_text_only_fallback"] is True
+    for scene in result["scenes"]:
+        frame_path = Path(scene["path"])
+        assert frame_path.exists()
+        with Image.open(frame_path) as im:
             assert im.size == (REEL_WIDTH, REEL_HEIGHT)
+

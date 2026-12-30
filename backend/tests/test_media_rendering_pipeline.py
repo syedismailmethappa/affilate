@@ -246,12 +246,28 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
     client = APIClient()
     client.force_authenticate(user=editor)
 
-    # Mismatched voice and language rejected
+    # Default mode is music-only showcase (no narration script required)
+    with patch("apps.content.views.dispatch_github_workflow", return_value=(False, "deferred")):
+        music_default = client.post(
+            "/api/v1/content/studio/render-reel/",
+            {
+                "workspace": str(workspace_a.id),
+                "product": str(product.id),
+                "language": "ta",
+            },
+            format="json",
+        )
+    assert music_default.status_code == 201
+    assert music_default.data["music_only"] is True
+    assert music_default.data["job"]["payload"]["music_only"] is True
+
+    # Mismatched voice and language rejected in explicit narration mode
     bad_voice = client.post(
         "/api/v1/content/studio/render-reel/",
         {
             "workspace": str(workspace_a.id),
             "product": str(product.id),
+            "music_only": False,
             "language": "ta",
             "voice_name": "en-IN-NeerjaNeural",
             "narration_script": "தமிழ் குரல்வழி உரை சரிபார்ப்பு.",
@@ -260,12 +276,13 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
     )
     assert bad_voice.status_code == 400
 
-    # Devanagari characters rejected for Tamil narration
+    # Devanagari characters rejected for Tamil narration in explicit narration mode
     bad_script = client.post(
         "/api/v1/content/studio/render-reel/",
         {
             "workspace": str(workspace_a.id),
             "product": str(product.id),
+            "music_only": False,
             "language": "ta",
             "voice_name": "ta-IN-ValluvarNeural",
             "narration_script": "தமிழ் மற்றும் नमस्ते கலப்பு",
@@ -274,7 +291,7 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
     )
     assert bad_script.status_code == 400
 
-    # Valid Tamil script creates VideoProject + AutomationJob and deduplicates retries
+    # Valid Tamil script creates VideoProject + AutomationJob and deduplicates retries in explicit narration mode
     good_script = "இன்று தயாரிப்பின் சரிபார்க்கப்பட்ட விவரங்களைப் பார்க்கலாம். தற்போதைய விலையை தளத்தில் சரிபார்க்கவும்."
     with patch("apps.content.views.dispatch_github_workflow", return_value=(False, "deferred")):
         created = client.post(
@@ -282,6 +299,7 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
             {
                 "workspace": str(workspace_a.id),
                 "product": str(product.id),
+                "music_only": False,
                 "language": "ta",
                 "voice_name": "ta-IN-ValluvarNeural",
                 "narration_script": good_script,
@@ -293,6 +311,7 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
             {
                 "workspace": str(workspace_a.id),
                 "product": str(product.id),
+                "music_only": False,
                 "language": "ta",
                 "voice_name": "ta-IN-ValluvarNeural",
                 "narration_script": good_script,
@@ -300,6 +319,7 @@ def test_studio_render_reel_validation_and_creation(workspace_a):
             format="json",
         )
     assert created.status_code == 201
+    assert created.data["music_only"] is False
     assert VideoProject.objects.filter(id=created.data["project"]["id"], product=product).exists()
     assert dup.status_code == 200
     assert dup.data["duplicate"] is True
