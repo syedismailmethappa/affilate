@@ -1,0 +1,6 @@
+{
+  "name": "AffiliatePilot AI",
+  "description": "Automated 24/7 affiliate marketing SaaS platform with Tamil and English AI content studio, Reel rendering pipeline, cloud scheduling, and verified commission analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

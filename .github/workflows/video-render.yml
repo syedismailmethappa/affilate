@@ -1,0 +1,35 @@
+name: Video Render Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: "VideoProject UUID to render"
+        required: true
+
+jobs:
+  render-reel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Ensure FFmpeg and Tamil fonts (reuse if compatible)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          sudo apt-get install -y --no-install-recommends fonts-noto-core libharfbuzz0b libfribidi0 libraqm0
+          ffmpeg -version | head -n 1
+      - name: Install Python dependencies
+        working-directory: backend
+        run: timeout 300 pip install -r requirements.txt
+      - name: Run Tamil shaping and subtitle preflight
+        working-directory: backend
+        env:
+          PYTHONPATH: .
+        run: python -m apps.media_pipeline.preflight

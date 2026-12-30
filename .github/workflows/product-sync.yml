@@ -1,0 +1,22 @@
+name: Product Sync Worker
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Notify backend product sync tick
+        if: ${{ secrets.BACKEND_API_URL != '' && secrets.WORKER_SERVICE_TOKEN != '' }}
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+        run: |
+          curl -fsSL -X POST "$BACKEND_API_URL/api/v1/automation/worker/tick/" \
+            -H "Content-Type: application/json" \
+            -H "X-Worker-Token: $WORKER_SERVICE_TOKEN" \
+            -d '{"worker_id":"github-actions-product-sync"}'

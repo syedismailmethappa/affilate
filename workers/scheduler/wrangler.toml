@@ -1,0 +1,19 @@
+name = "affiliatepilot-scheduler"
+main = "src/index.ts"
+compatibility_date = "2025-10-01"
+
+[triggers]
+# Every 10 minutes: due publishing checks, rendering jobs, offer expiry, and daily report dispatch
+crons = ["*/10 * * * *", "30 16 * * *"]
+
+[[durable_objects.bindings]]
+name = "SCHEDULER_LOCK"
+class_name = "SchedulerLock"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["SchedulerLock"]
+
+[vars]
+BACKEND_API_URL = "https://your-render-service.onrender.com"
+# Set WORKER_SERVICE_TOKEN via: npx wrangler secret put WORKER_SERVICE_TOKEN

@@ -1,0 +1,22 @@
+name: Scheduled Publish Tick
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  tick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Trigger backend worker tick
+        if: ${{ secrets.BACKEND_API_URL != '' && secrets.WORKER_SERVICE_TOKEN != '' }}
+        env:
+          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+        run: |
+          curl -fsSL -X POST "$BACKEND_API_URL/api/v1/automation/worker/tick/" \
+            -H "Content-Type: application/json" \
+            -H "X-Worker-Token: $WORKER_SERVICE_TOKEN" \
+            -d '{"worker_id":"github-actions-schedule"}'

@@ -1,0 +1,24 @@
+name: Frontend CI
+
+on:
+  push:
+    paths: ["src/**", "package.json", "package-lock.json", "index.html"]
+  pull_request:
+    paths: ["src/**", "package.json", "package-lock.json", "index.html"]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Clean install with npm ci
+        run: timeout 240 npm ci
+      - name: TypeScript check
+        run: npm run lint
+      - name: Production build
+        run: npm run build
