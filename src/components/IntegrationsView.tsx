@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   CloudinaryTestResponse,
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
+  NotificationChannelRecord,
   SocialConnectionInfo,
   TelegramTestResponse,
   WorkspaceConfig,
@@ -28,9 +29,11 @@ import {
   disconnectInstagram,
   discoverFacebookPages,
   fetchIntegrationsStatus,
+  fetchTelegramChannel,
   getAccessToken,
   loginToDjango,
   refreshInstagramStatus,
+  saveTelegramChannel,
   selectFacebookPage,
   selectInstagramAccount,
   sendTelegramTestMessage,
@@ -152,6 +155,15 @@ export function IntegrationsView({
   const [cloudinaryResult, setCloudinaryResult] = useState<CloudinaryTestResponse | null>(null);
   const [telegramResult, setTelegramResult] = useState<TelegramTestResponse | null>(null);
   const [telegramConfirmOpen, setTelegramConfirmOpen] = useState(false);
+  const [telegramSaveFeedback, setTelegramSaveFeedback] = useState<{
+    tone: 'emerald' | 'rose';
+    text: string;
+  } | null>(null);
+  const [tgChatId, setTgChatId] = useState('');
+  const [tgEnabled, setTgEnabled] = useState(true);
+  const [tgReportTime, setTgReportTime] = useState('22:00');
+  const [tgDirty, setTgDirty] = useState(false);
+  const [tgSyncedWorkspaceId, setTgSyncedWorkspaceId] = useState<string | null>(null);
 
   // Inline live Django login form state (when not signed in yet)
   const [email, setEmail] = useState('');
@@ -166,6 +178,56 @@ export function IntegrationsView({
     staleTime: 15_000,
     retry: 1,
   });
+
+  const telegramChannelQuery = useQuery<NotificationChannelRecord | null, Error>({
+    queryKey: ['telegram-channel', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchTelegramChannel(baseUrl, liveWorkspaceId!),
+    enabled: hasLiveSession,
+    staleTime: 15_000,
+    retry: 1,
+  });
+
+  // Reset Telegram form when switching workspaces and hydrate from API when clean.
+  useEffect(() => {
+    if (!hasLiveSession || !liveWorkspaceId) {
+      setTgChatId('');
+      setTgEnabled(true);
+      setTgReportTime('22:00');
+      setTgDirty(false);
+      setTgSyncedWorkspaceId(null);
+      setTelegramSaveFeedback(null);
+      setTelegramResult(null);
+      return;
+    }
+    if (tgSyncedWorkspaceId !== liveWorkspaceId) {
+      setTgDirty(false);
+      setTelegramSaveFeedback(null);
+      setTelegramResult(null);
+      setTgSyncedWorkspaceId(liveWorkspaceId);
+    }
+  }, [hasLiveSession, liveWorkspaceId, tgSyncedWorkspaceId]);
+
+  useEffect(() => {
+    if (!hasLiveSession || !liveWorkspaceId || telegramChannelQuery.isPending || tgDirty) return;
+    if (telegramChannelQuery.isError) return;
+    const ch = telegramChannelQuery.data;
+    if (ch) {
+      setTgChatId(ch.destination_id || '');
+      setTgEnabled(Boolean(ch.is_enabled));
+      setTgReportTime(ch.daily_report_time_ist || '22:00');
+    } else {
+      setTgChatId('');
+      setTgEnabled(true);
+      setTgReportTime('22:00');
+    }
+  }, [
+    hasLiveSession,
+    liveWorkspaceId,
+    telegramChannelQuery.data,
+    telegramChannelQuery.isPending,
+    telegramChannelQuery.isError,
+    tgDirty,
+  ]);
 
   const invalidateStatus = () => {
     queryClient.invalidateQueries({ queryKey: ['integrations-status', baseUrl, liveWorkspaceId] });
@@ -288,6 +350,61 @@ export function IntegrationsView({
       setCloudinaryResult({ ok: false, message: err.message });
     },
   });
+
+  const telegramSaveMutation = useMutation({
+    mutationFn: () =>
+      saveTelegramChannel(baseUrl, {
+        id: telegramChannelQuery.data?.id || statusQuery.data?.telegram.channel_id || undefined,
+        workspace: liveWorkspaceId!,
+        destination_id: tgChatId,
+        is_enabled: tgEnabled,
+        daily_report_time_ist: tgReportTime || '22:00',
+      }),
+    onSuccess: (saved) => {
+      setTgChatId(saved.destination_id || '');
+      setTgEnabled(Boolean(saved.is_enabled));
+      setTgReportTime(saved.daily_report_time_ist || '22:00');
+      setTgDirty(false);
+      setTelegramResult(null);
+      setTelegramSaveFeedback({
+        tone: 'emerald',
+        text: saved.is_enabled
+          ? 'Telegram configuration saved. No test message was sent automatically — click Send Test Message when ready.'
+          : 'Telegram configuration saved with notifications disabled.',
+      });
+      queryClient.setQueryData(['telegram-channel', baseUrl, liveWorkspaceId], saved);
+      invalidateStatus();
+    },
+    onError: (err: Error) => {
+      setTelegramSaveFeedback({ tone: 'rose', text: err.message });
+    },
+  });
+
+  const handleSaveTelegram = (e: React.FormEvent) => {
+    e.preventDefault();
+    setTelegramSaveFeedback(null);
+    const cleanedChatId = tgChatId.trim();
+    const cleanedTime = (tgReportTime || '').trim() || '22:00';
+    if (!cleanedChatId) {
+      setTelegramSaveFeedback({ tone: 'rose', text: 'Enter a Telegram Chat ID before saving.' });
+      return;
+    }
+    if (!/^(@[A-Za-z][A-Za-z0-9_]{4,31}|-?\d{4,20})$/.test(cleanedChatId)) {
+      setTelegramSaveFeedback({
+        tone: 'rose',
+        text: 'Enter a valid numeric Telegram Chat ID (e.g., 123456789 or -1001234567890) or @channelusername.',
+      });
+      return;
+    }
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanedTime)) {
+      setTelegramSaveFeedback({
+        tone: 'rose',
+        text: 'Daily report time must be in 24-hour HH:MM format (e.g., 22:00).',
+      });
+      return;
+    }
+    telegramSaveMutation.mutate();
+  };
 
   const telegramMutation = useMutation({
     mutationFn: () => sendTelegramTestMessage(baseUrl, liveWorkspaceId!, true),
@@ -881,7 +998,13 @@ export function IntegrationsView({
             <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs border-y border-slate-200 dark:border-slate-800/70 py-3">
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Token source</span>
-                <span className="font-mono text-[11px]">{tg.token_source}</span>
+                <span className="font-mono text-[11px]">
+                  {tg.token_source === 'server_default'
+                    ? 'server_default (env)'
+                    : tg.token_source === 'workspace_override'
+                      ? 'workspace_override (encrypted)'
+                      : 'missing'}
+                </span>
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Destination</span>
@@ -895,41 +1018,156 @@ export function IntegrationsView({
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Daily report time</span>
-                <span>{tg.daily_report_time_ist ? `${tg.daily_report_time_ist} IST` : 'Not scheduled'}</span>
+                <span>{tg.daily_report_time_ist ? `${tg.daily_report_time_ist} IST` : '22:00 IST'}</span>
               </div>
             </div>
 
-            {telegramResult && (
-              <div
-                className={`p-3 rounded-lg border text-xs ${
-                  telegramResult.ok
-                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                    : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                {telegramResult.message}
+            {telegramChannelQuery.isError && (
+              <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs">
+                {telegramChannelQuery.error?.message ||
+                  'Workspace owner or admin access is required to edit Telegram destination settings.'}
               </div>
             )}
 
-            <div className="flex items-center gap-2 pt-1 mt-auto">
-              <button
-                onClick={() => setTelegramConfirmOpen(true)}
-                disabled={!tg.ready || telegramMutation.isPending}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
-              >
-                {telegramMutation.isPending ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Send className="w-3.5 h-3.5" />
+            <form onSubmit={handleSaveTelegram} className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="telegram-chat-id"
+                    className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                  >
+                    Telegram Chat ID
+                  </label>
+                  <input
+                    id="telegram-chat-id"
+                    type="text"
+                    value={tgChatId}
+                    onChange={(e) => {
+                      setTgChatId(e.target.value);
+                      setTgDirty(true);
+                      setTelegramSaveFeedback(null);
+                    }}
+                    placeholder="-1001234567890 or @channel"
+                    disabled={telegramChannelQuery.isError || telegramSaveMutation.isPending}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-50"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="telegram-report-time"
+                    className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+                  >
+                    Daily report time (IST)
+                  </label>
+                  <input
+                    id="telegram-report-time"
+                    type="time"
+                    value={tgReportTime}
+                    onChange={(e) => {
+                      setTgReportTime(e.target.value);
+                      setTgDirty(true);
+                      setTelegramSaveFeedback(null);
+                    }}
+                    disabled={telegramChannelQuery.isError || telegramSaveMutation.isPending}
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-50"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 py-1">
+                <div className="inline-flex items-center gap-2.5">
+                  <button
+                    id="telegram-enabled-toggle"
+                    type="button"
+                    role="switch"
+                    aria-checked={tgEnabled}
+                    disabled={telegramChannelQuery.isError || telegramSaveMutation.isPending}
+                    onClick={() => {
+                      setTgEnabled((prev) => !prev);
+                      setTgDirty(true);
+                      setTelegramSaveFeedback(null);
+                    }}
+                    className={`relative inline-flex h-5 w-9 shrink-0 rounded-full border border-transparent transition-colors disabled:opacity-50 ${
+                      tgEnabled ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow transform transition-transform mt-0.5 ${
+                        tgEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                  <label
+                    htmlFor="telegram-enabled-toggle"
+                    className="text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer select-none"
+                  >
+                    Enable Telegram notifications
+                  </label>
+                </div>
+                {tg.token_source === 'workspace_override' && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Existing encrypted override preserved
+                  </span>
                 )}
-                Send Test Message
-              </button>
-              {!tg.ready && (
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Requires enabled workspace destination and bot token.
-                </span>
+              </div>
+
+              {tgDirty && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  Unsaved changes — click Save Configuration before sending a test message.
+                </p>
               )}
-            </div>
+
+              {telegramSaveFeedback && (
+                <div
+                  className={`p-3 rounded-lg border text-xs ${
+                    telegramSaveFeedback.tone === 'emerald'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {telegramSaveFeedback.text}
+                </div>
+              )}
+
+              {telegramResult && (
+                <div
+                  className={`p-3 rounded-lg border text-xs ${
+                    telegramResult.ok
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {telegramResult.message}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={telegramChannelQuery.isError || telegramSaveMutation.isPending}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                >
+                  {telegramSaveMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Save Configuration
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTelegramConfirmOpen(true)}
+                  disabled={!tg.ready || tgDirty || telegramMutation.isPending}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+                >
+                  {telegramMutation.isPending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  Send Test Message
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Uses server-side <code className="font-mono">TELEGRAM_BOT_TOKEN</code> by default. Bot tokens are never sent to or shown in the browser.
+              </p>
+            </form>
           </section>
         </div>
       )}

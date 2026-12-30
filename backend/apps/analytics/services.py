@@ -127,10 +127,14 @@ def generate_pdf_report(workspace, summary: dict[str, Any]) -> bytes:
 
 def get_telegram_workspace_status(workspace) -> dict[str, Any]:
     """Return workspace-scoped Telegram readiness without exposing tokens."""
-    channel = NotificationChannel.objects.filter(
-        workspace=workspace,
-        channel_type=NotificationChannel.ChannelType.TELEGRAM,
-    ).first()
+    channel = (
+        NotificationChannel.objects.filter(
+            workspace=workspace,
+            channel_type=NotificationChannel.ChannelType.TELEGRAM,
+        )
+        .order_by("-is_enabled", "-updated_at")
+        .first()
+    )
     has_server_token = bool((settings.TELEGRAM_BOT_TOKEN or "").strip())
     has_workspace_token = bool(channel and channel.encrypted_token)
     has_destination = bool(channel and (channel.destination_id or "").strip())
@@ -149,6 +153,7 @@ def get_telegram_workspace_status(workspace) -> dict[str, Any]:
         raw = channel.destination_id.strip()
         masked_dest = f"•••{raw[-4:]}" if len(raw) > 4 else "••••"
     return {
+        "channel_id": str(channel.id) if channel else None,
         "configured": token_source != "missing",
         "destination_configured": has_destination,
         "masked_destination": masked_dest,
@@ -161,11 +166,15 @@ def get_telegram_workspace_status(workspace) -> dict[str, Any]:
 
 def send_workspace_telegram_message(workspace, text: str) -> bool:
     """Send a Telegram notification strictly scoped to the target workspace's configured chat."""
-    channel = NotificationChannel.objects.filter(
-        workspace=workspace,
-        channel_type=NotificationChannel.ChannelType.TELEGRAM,
-        is_enabled=True,
-    ).first()
+    channel = (
+        NotificationChannel.objects.filter(
+            workspace=workspace,
+            channel_type=NotificationChannel.ChannelType.TELEGRAM,
+            is_enabled=True,
+        )
+        .order_by("-updated_at")
+        .first()
+    )
     if not channel:
         return False
 
@@ -186,11 +195,15 @@ def send_workspace_telegram_test(workspace) -> dict[str, Any]:
     """Send a harmless workspace-isolated connectivity test message via Telegram Bot API."""
     from apps.core.security import sanitize_error_message
 
-    channel = NotificationChannel.objects.filter(
-        workspace=workspace,
-        channel_type=NotificationChannel.ChannelType.TELEGRAM,
-        is_enabled=True,
-    ).first()
+    channel = (
+        NotificationChannel.objects.filter(
+            workspace=workspace,
+            channel_type=NotificationChannel.ChannelType.TELEGRAM,
+            is_enabled=True,
+        )
+        .order_by("-updated_at")
+        .first()
+    )
     if not channel or not (channel.destination_id or "").strip():
         return {
             "ok": False,

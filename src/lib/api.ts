@@ -5,6 +5,7 @@ import type {
   CloudinaryTestResponse,
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
+  NotificationChannelRecord,
   SocialConnectionInfo,
   TelegramTestResponse,
 } from '../types';
@@ -222,6 +223,48 @@ export function sendTelegramTestMessage(
   return apiRequest<TelegramTestResponse>(baseUrl, '/publishing/telegram/test/', {
     method: 'POST',
     body: JSON.stringify({ workspace: workspaceId, confirm }),
+  });
+}
+
+export async function fetchTelegramChannel(
+  baseUrl: string,
+  workspaceId: string
+): Promise<NotificationChannelRecord | null> {
+  const qs = new URLSearchParams({ workspace: workspaceId, channel_type: 'telegram' }).toString();
+  const payload = await apiRequest<
+    NotificationChannelRecord[] | { results?: NotificationChannelRecord[] }
+  >(baseUrl, `/analytics/notification-channels/?${qs}`, { method: 'GET' });
+  const rows = Array.isArray(payload) ? payload : payload?.results ?? [];
+  return rows.find((row) => row.channel_type === 'telegram' && row.workspace === workspaceId) ?? null;
+}
+
+export function saveTelegramChannel(
+  baseUrl: string,
+  payload: {
+    id?: string;
+    workspace: string;
+    destination_id: string;
+    is_enabled: boolean;
+    daily_report_time_ist: string;
+  }
+): Promise<NotificationChannelRecord> {
+  const body = JSON.stringify({
+    workspace: payload.workspace,
+    channel_type: 'telegram',
+    destination_id: payload.destination_id.trim(),
+    is_enabled: payload.is_enabled,
+    daily_report_time_ist: payload.daily_report_time_ist.trim() || '22:00',
+  });
+  if (payload.id) {
+    return apiRequest<NotificationChannelRecord>(
+      baseUrl,
+      `/analytics/notification-channels/${encodeURIComponent(payload.id)}/`,
+      { method: 'PATCH', body }
+    );
+  }
+  return apiRequest<NotificationChannelRecord>(baseUrl, '/analytics/notification-channels/', {
+    method: 'POST',
+    body,
   });
 }
 

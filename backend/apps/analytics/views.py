@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models import Sum
 from django.http import HttpResponse
 from rest_framework import permissions, status, viewsets
@@ -5,7 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.models import Workspace
+from apps.accounts.models import AuditLog, Workspace
 from apps.automation.models import AutomationJob, PublishedPost, ScheduledPost
 from apps.commerce.models import AffiliateAccount, AffiliateNetwork, Product
 from apps.content.models import MediaAsset
@@ -144,12 +145,95 @@ class NotificationViewSet(viewsets.ModelViewSet):
         ).distinct()
 
 
+def _mask_destination(raw_dest: str) -> str:
+    cleaned = (raw_dest or "").strip()
+    if not cleaned:
+        return ""
+    return f"•••{cleaned[-4:]}" if len(cleaned) > 4 else "••••"
+
+
 class NotificationChannelViewSet(viewsets.ModelViewSet):
     serializer_class = NotificationChannelSerializer
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
     required_role = "admin"
 
     def get_queryset(self):
-        return NotificationChannel.objects.filter(
-            workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
+        qs = NotificationChannel.objects.filter(
+            workspace__memberships__user=self.request.user,
+            workspace__memberships__is_active=True,
+            workspace__memberships__role__in=["admin", "owner"],
         ).distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        channel_type = self.request.query_params.get("channel_type")
+        if channel_type:
+            qs = qs.filter(channel_type=channel_type)
+        return qs.order_by("-is_enabled", "-updated_at")
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        ws = serializer.validated_data["workspace"]
+        channel_type = serializer.validated_data.get("channel_type", NotificationChannel.ChannelType.TELEGRAM)
+
+        if channel_type == NotificationChannel.ChannelType.TELEGRAM:
+            with transaction.atomic():
+                # Lock workspace row so concurrent saves never create duplicate Telegram channels.
+                Workspace.objects.select_for_update().get(id=ws.id)
+                existing = (
+                    NotificationChannel.objects.filter(
+                        workspace=ws,
+                        channel_type=NotificationChannel.ChannelType.TELEGRAM,
+                    )
+                    .order_by("-is_enabled", "-updated_at")
+                    .first()
+                )
+                if existing:
+                    update_serializer = self.get_serializer(existing, data=request.data, partial=True)
+                    update_serializer.is_valid(raise_exception=True)
+                    obj = update_serializer.save()
+                    AuditLog.objects.create(
+                        workspace=ws,
+                        actor=request.user,
+                        action="notification.telegram.updated",
+                        resource_type="NotificationChannel",
+                        resource_id=str(obj.id),
+                        summary=(
+                            f"Updated Telegram destination ({_mask_destination(obj.destination_id)}), "
+                            f"enabled={obj.is_enabled}, report_time={obj.daily_report_time_ist} IST."
+                        ),
+                    )
+                    return Response(update_serializer.data, status=status.HTTP_200_OK)
+
+                obj = serializer.save()
+                AuditLog.objects.create(
+                    workspace=ws,
+                    actor=request.user,
+                    action="notification.telegram.configured",
+                    resource_type="NotificationChannel",
+                    resource_id=str(obj.id),
+                    summary=(
+                        f"Configured Telegram destination ({_mask_destination(obj.destination_id)}), "
+                        f"enabled={obj.is_enabled}, report_time={obj.daily_report_time_ist} IST."
+                    ),
+                )
+                return Response(self.get_serializer(obj).data, status=status.HTTP_201_CREATED)
+
+        obj = serializer.save()
+        return Response(self.get_serializer(obj).data, status=status.HTTP_201_CREATED)
+
+    def perform_update(self, serializer):
+        obj = serializer.save()
+        if obj.channel_type == NotificationChannel.ChannelType.TELEGRAM:
+            AuditLog.objects.create(
+                workspace=obj.workspace,
+                actor=self.request.user,
+                action="notification.telegram.updated",
+                resource_type="NotificationChannel",
+                resource_id=str(obj.id),
+                summary=(
+                    f"Updated Telegram destination ({_mask_destination(obj.destination_id)}), "
+                    f"enabled={obj.is_enabled}, report_time={obj.daily_report_time_ist} IST."
+                ),
+            )

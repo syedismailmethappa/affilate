@@ -244,6 +244,7 @@ export interface CloudinaryIntegrationStatus {
 }
 
 export interface TelegramIntegrationStatus {
+  channel_id?: string | null;
   configured: boolean;
   destination_configured: boolean;
   masked_destination: string;
@@ -251,6 +252,16 @@ export interface TelegramIntegrationStatus {
   ready: boolean;
   token_source: 'workspace_override' | 'server_default' | 'missing';
   daily_report_time_ist: string;
+}
+
+export interface NotificationChannelRecord {
+  id: string;
+  workspace: string;
+  channel_type: 'telegram' | 'email' | 'webhook';
+  destination_id: string;
+  is_enabled: boolean;
+  daily_report_time_ist: string;
+  has_token_override?: boolean;
 }
 
 export interface IntegrationsStatusResponse {
