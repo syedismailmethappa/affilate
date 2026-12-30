@@ -416,3 +416,247 @@ def test_existing_dry_run_post_is_never_converted_to_live(
 
     post = ScheduledPost.objects.get(id=post_id)
     assert post.is_dry_run is True
+
+
+def _seed_reel_asset(workspace, product):
+    return MediaAsset.objects.create(
+        workspace=workspace,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/reel.mp4",
+        cloudinary_public_id=f"demo/{product.id}-video",
+        width=1080,
+        height=1920,
+        duration_seconds=18.5,
+        verified_by_ffprobe=True,
+        codec_info={"kind": "rendered_reel", "rights_verified": True},
+    )
+
+
+@pytest.mark.django_db
+def test_workspace_detail_exposes_owner_role_and_live_permitted_safeguards(
+    workspace_a, user_a, settings
+):
+    _open_server_live_gates(settings)
+    workspace_a.preview_mode = False
+    workspace_a.automation_enabled = True
+    workspace_a.global_pause = False
+    workspace_a.save(update_fields=["preview_mode", "automation_enabled", "global_pause"])
+
+    client = _make_client(user_a)
+    resp = client.get(f"/api/v1/auth/workspaces/{workspace_a.id}/")
+    assert resp.status_code == 200
+    assert resp.data["role"] == "owner"
+    assert resp.data["preview_mode"] is False
+    assert resp.data["automation_enabled"] is True
+    assert resp.data["global_pause"] is False
+    sg = resp.data["publishing_safeguards"]
+    assert sg["live_publishing_allowed"] is True
+    assert sg["effective_mode"] == "live_permitted"
+    assert sg["blockers"] == []
+
+
+@pytest.mark.django_db
+def test_cancelled_dry_run_reels_do_not_consume_daily_quota_and_preserve_real_limit(
+    workspace_a, user_a, amazon_network, settings
+):
+    from apps.automation.queue import check_daily_quota
+
+    _open_server_live_gates(settings)
+    workspace_a.preview_mode = False
+    workspace_a.automation_enabled = True
+    workspace_a.global_pause = False
+    workspace_a.max_reels_per_day = 2
+    workspace_a.save(
+        update_fields=["preview_mode", "automation_enabled", "global_pause", "max_reels_per_day"]
+    )
+
+    product, draft, _ = _seed_approved_content(workspace_a, amazon_network, title="Wireless Mic Reel")
+    reel = _seed_reel_asset(workspace_a, product)
+    base_time = timezone.now() + timedelta(hours=2)
+
+    # Seed two pre-existing dry-run Reel posts stuck in READY/PLANNED with CANCELLED jobs
+    for idx, st in enumerate((ScheduledPost.Status.READY, ScheduledPost.Status.PLANNED)):
+        when = (base_time + timedelta(minutes=15 * idx)).replace(second=0, microsecond=0)
+        old_post = ScheduledPost.objects.create(
+            workspace=workspace_a,
+            product=product,
+            draft=draft,
+            media_asset=reel,
+            channel="instagram",
+            content_kind="reel",
+            scheduled_for=when,
+            idempotency_key=f"legacy-dry-reel-{idx}-{when.timestamp()}",
+            status=st,
+            is_dry_run=True,
+        )
+        AutomationJob.objects.create(
+            workspace=workspace_a,
+            job_type=AutomationJob.JobType.PUBLISH_POST,
+            status=AutomationJob.Status.CANCELLED,
+            idempotency_key=f"publish_post:{old_post.id}",
+            payload={"scheduled_post_id": str(old_post.id), "is_dry_run": True},
+            scheduled_for=when,
+        )
+
+    allowed, count, limit = check_daily_quota(workspace_a, "reel", target_dt=base_time)
+    assert allowed is True
+    assert count == 0
+    assert limit == 2
+
+    client = _make_client(user_a)
+    list_resp = client.get(f"/api/v1/automation/scheduled-posts/?workspace={workspace_a.id}")
+    assert list_resp.status_code == 200
+    rows = list_resp.data["results"] if isinstance(list_resp.data, dict) else list_resp.data
+    assert len(rows) == 2
+    assert all(r["execution_summary"]["mode"] == "cancelled" for r in rows)
+    assert all(r["execution_summary"]["counts_toward_quota"] is False for r in rows)
+
+    # Schedule two legitimate active live Reels -> allowed (reaches 2/2)
+    for offset in (60, 90):
+        slot_dt = (base_time + timedelta(minutes=offset)).replace(second=0, microsecond=0)
+        r = client.post(
+            "/api/v1/content/studio/schedule-post/",
+            {
+                "workspace": str(workspace_a.id),
+                "product": str(product.id),
+                "draft": str(draft.id),
+                "media_asset": str(reel.id),
+                "channel": "instagram",
+                "content_kind": "reel",
+                "scheduled_for": slot_dt.isoformat(),
+                "is_dry_run": False,
+                "confirm_live_publish": True,
+            },
+            format="json",
+        )
+        assert r.status_code == 201
+        assert r.data["is_dry_run"] is False
+
+    # Third active Reel on the same IST day MUST still be blocked by the legitimate 2/day quota
+    third_dt = (base_time + timedelta(minutes=120)).replace(second=0, microsecond=0)
+    r3 = client.post(
+        "/api/v1/content/studio/schedule-post/",
+        {
+            "workspace": str(workspace_a.id),
+            "product": str(product.id),
+            "draft": str(draft.id),
+            "media_asset": str(reel.id),
+            "channel": "instagram",
+            "content_kind": "reel",
+            "scheduled_for": third_dt.isoformat(),
+            "is_dry_run": False,
+            "confirm_live_publish": True,
+        },
+        format="json",
+    )
+    assert r3.status_code == 429
+
+
+@pytest.mark.django_db
+def test_job_and_post_cancellation_stay_synchronized_and_free_quota(
+    workspace_a, workspace_b, user_a, user_b, amazon_network, settings
+):
+    from apps.automation.queue import check_daily_quota
+
+    _open_server_live_gates(settings)
+    workspace_a.preview_mode = False
+    workspace_a.automation_enabled = True
+    workspace_a.global_pause = False
+    workspace_a.max_reels_per_day = 2
+    workspace_a.save(
+        update_fields=["preview_mode", "automation_enabled", "global_pause", "max_reels_per_day"]
+    )
+
+    product, draft, _ = _seed_approved_content(workspace_a, amazon_network, title="Sync Cancel Reel")
+    reel = _seed_reel_asset(workspace_a, product)
+    owner_client = _make_client(user_a)
+    viewer = _make_member(workspace_a, "viewer_cancel@example.com", WorkspaceMember.Role.VIEWER)
+    viewer_client = _make_client(viewer)
+    other_client = _make_client(user_b)
+
+    t1 = (timezone.now() + timedelta(hours=3)).replace(second=0, microsecond=0)
+    t2 = (timezone.now() + timedelta(hours=4)).replace(second=0, microsecond=0)
+
+    r1 = owner_client.post(
+        "/api/v1/content/studio/schedule-post/",
+        {
+            "workspace": str(workspace_a.id),
+            "product": str(product.id),
+            "draft": str(draft.id),
+            "media_asset": str(reel.id),
+            "channel": "instagram",
+            "content_kind": "reel",
+            "scheduled_for": t1.isoformat(),
+            "is_dry_run": True,
+        },
+        format="json",
+    )
+    assert r1.status_code == 201
+    post1_id = r1.data["scheduled_post"]["id"]
+    job1_id = r1.data["automation_job"]["id"]
+
+    # Cancelling job syncs linked ScheduledPost -> SKIPPED and frees quota
+    jc = owner_client.post(f"/api/v1/automation/jobs/{job1_id}/cancel/")
+    assert jc.status_code == 200
+    post1 = ScheduledPost.objects.get(id=post1_id)
+    assert post1.status == ScheduledPost.Status.SKIPPED
+    assert "cancel" in post1.skip_reason.lower()
+    assert check_daily_quota(workspace_a, "reel", target_dt=t1) == (True, 0, 2)
+
+    # Schedule second Reel, verify viewer/other workspace cannot cancel it
+    r2 = owner_client.post(
+        "/api/v1/content/studio/schedule-post/",
+        {
+            "workspace": str(workspace_a.id),
+            "product": str(product.id),
+            "draft": str(draft.id),
+            "media_asset": str(reel.id),
+            "channel": "instagram",
+            "content_kind": "reel",
+            "scheduled_for": t2.isoformat(),
+            "is_dry_run": True,
+        },
+        format="json",
+    )
+    assert r2.status_code == 201
+    post2_id = r2.data["scheduled_post"]["id"]
+    job2_id = r2.data["automation_job"]["id"]
+
+    assert viewer_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/").status_code == 403
+    assert other_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/").status_code == 404
+
+    # Cancelling ScheduledPost cancels linked queued job and frees quota
+    pc = owner_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/")
+    assert pc.status_code == 200
+    assert pc.data["cancelled_jobs"] == 1
+    assert pc.data["scheduled_post"]["execution_summary"]["mode"] == "cancelled"
+    assert pc.data["scheduled_post"]["execution_summary"]["counts_toward_quota"] is False
+    job2 = AutomationJob.objects.get(id=job2_id)
+    assert job2.status == AutomationJob.Status.CANCELLED
+    assert check_daily_quota(workspace_a, "reel", target_dt=t2) == (True, 0, 2)
+
+    # Published posts cannot be cancelled and still count toward quota even with a cancelled stray job
+    pub_post = ScheduledPost.objects.create(
+        workspace=workspace_a,
+        product=product,
+        draft=draft,
+        media_asset=reel,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=t2 + timedelta(minutes=20),
+        idempotency_key=f"pub-reel-guard-{t2.timestamp()}",
+        status=ScheduledPost.Status.PUBLISHED,
+        is_dry_run=False,
+    )
+    AutomationJob.objects.create(
+        workspace=workspace_a,
+        job_type=AutomationJob.JobType.PUBLISH_POST,
+        status=AutomationJob.Status.CANCELLED,
+        idempotency_key=f"publish_post:{pub_post.id}",
+        payload={"scheduled_post_id": str(pub_post.id), "is_dry_run": False},
+        scheduled_for=pub_post.scheduled_for,
+    )
+    assert owner_client.post(f"/api/v1/automation/scheduled-posts/{pub_post.id}/cancel/").status_code == 409
+    assert check_daily_quota(workspace_a, "reel", target_dt=t2) == (True, 1, 2)
+

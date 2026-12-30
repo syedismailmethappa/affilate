@@ -1395,7 +1395,14 @@ export function MediaStudioView({
         } as MediaAssetRecord)
       : undefined);
 
-  const approvedDrafts = activeDrafts.filter((d) => d.status === 'approved');
+  const approvedDrafts = useMemo(
+    () => activeDrafts.filter((d) => d.status === 'approved'),
+    [activeDrafts]
+  );
+  const scheduleApprovedDrafts = useMemo(
+    () => approvedDrafts.filter((d) => !selectedProduct || d.productId === selectedProduct.id),
+    [approvedDrafts, selectedProduct]
+  );
   const productDrafts = selectedProduct
     ? activeDrafts.filter((d) => d.productId === selectedProduct.id)
     : [];
@@ -3187,7 +3194,7 @@ export function MediaStudioView({
         workspaceId={liveWorkspaceId}
         productId={selectedProduct?.id || ''}
         productTitle={selectedProduct?.title || 'Selected product'}
-        approvedDrafts={approvedDrafts.filter((d) => !selectedProduct || d.productId === selectedProduct.id)}
+        approvedDrafts={scheduleApprovedDrafts}
         mediaAssets={productAssets}
         defaultAssetId={scheduleDefaultAssetId}
         defaultContentKind={scheduleDefaultKind}

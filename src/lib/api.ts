@@ -810,6 +810,18 @@ export async function runScheduledPostDryRun(
   );
 }
 
+export async function cancelScheduledPost(
+  baseUrl: string,
+  scheduledPostId: string,
+  reason = ''
+): Promise<{ ok: boolean; cancelled_jobs: number; scheduled_post: ScheduledPostRecord }> {
+  return apiRequest<{ ok: boolean; cancelled_jobs: number; scheduled_post: ScheduledPostRecord }>(
+    baseUrl,
+    `/automation/scheduled-posts/${encodeURIComponent(scheduledPostId)}/cancel/`,
+    { method: 'POST', body: JSON.stringify({ reason }) }
+  );
+}
+
 export async function fetchDashboardSummary(
   baseUrl: string,
   workspaceId: string

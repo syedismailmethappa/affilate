@@ -94,6 +94,9 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
         }
 
     def get_execution_summary(self, obj):
+        from django.db.models import Q
+
+        pid = str(obj.id)
         job = (
             AutomationJob.objects.filter(
                 workspace_id=obj.workspace_id,
@@ -101,19 +104,39 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
                     AutomationJob.JobType.PREPARE_PUBLISHING,
                     AutomationJob.JobType.PUBLISH_POST,
                 ),
-                payload__scheduled_post_id=str(obj.id),
             )
-            .order_by("-updated_at")
+            .filter(
+                Q(payload__scheduled_post_id=pid)
+                | Q(idempotency_key=f"publish_post:{pid}")
+                | Q(idempotency_key=f"prepare_publishing:{pid}")
+            )
+            .order_by("-updated_at", "-created_at")
             .first()
         )
-        payload = (job.payload if job and isinstance(job.payload, dict) else {})
+        payload = job.payload if job and isinstance(job.payload, dict) else {}
         simulated = bool(
             payload.get("simulated")
             or (obj.skip_reason or "").startswith("DRY_RUN_SIMULATED:")
         )
         published_live = bool(obj.status == ScheduledPost.Status.PUBLISHED and not obj.is_dry_run)
+        is_job_cancelled = bool(job and job.status == AutomationJob.Status.CANCELLED)
+        is_post_skipped = obj.status == ScheduledPost.Status.SKIPPED
+        is_cancelled = bool(
+            obj.status != ScheduledPost.Status.PUBLISHED
+            and (
+                is_job_cancelled
+                or (is_post_skipped and "cancel" in (obj.skip_reason or "").lower())
+            )
+        )
+        counts_toward_quota = bool(
+            obj.status == ScheduledPost.Status.PUBLISHED
+            or (not is_post_skipped and not is_job_cancelled)
+        )
+
         if published_live:
             mode = "live_published"
+        elif is_cancelled:
+            mode = "cancelled"
         elif obj.status == ScheduledPost.Status.RECONCILING or (job and job.requires_reconciliation):
             mode = "reconciliation_required"
         elif obj.status == ScheduledPost.Status.FAILED or (job and job.status == AutomationJob.Status.FAILED):
@@ -129,6 +152,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "mode": mode,
             "simulated": simulated,
             "published_to_meta": published_live,
+            "counts_toward_quota": counts_toward_quota,
             "simulation_completed_at": payload.get("simulation_completed_at"),
             "last_job_id": str(job.id) if job else None,
             "last_job_type": job.job_type if job else None,

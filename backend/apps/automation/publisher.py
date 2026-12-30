@@ -77,21 +77,14 @@ def _compose_caption_with_disclosure(draft: ContentDraft) -> str:
 
 
 def _check_post_daily_quota(post: ScheduledPost) -> tuple[bool, int, int]:
-    """Check IST daily publishing quota excluding SKIPPED posts and this post itself."""
-    ref = post.scheduled_for.astimezone(IST)
-    start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
-    end_ist = start_ist + timedelta(days=1)
+    """Check IST daily publishing quota excluding skipped/cancelled posts and this post itself."""
+    from .queue import count_active_scheduled_posts
 
-    count = (
-        ScheduledPost.objects.filter(
-            workspace=post.workspace,
-            content_kind=post.content_kind,
-            scheduled_for__gte=start_ist,
-            scheduled_for__lt=end_ist,
-        )
-        .exclude(status=ScheduledPost.Status.SKIPPED)
-        .exclude(id=post.id)
-        .count()
+    count = count_active_scheduled_posts(
+        post.workspace,
+        post.content_kind,
+        target_dt=post.scheduled_for,
+        exclude_post_id=post.id,
     )
     limit = (
         post.workspace.max_reels_per_day

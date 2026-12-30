@@ -18,6 +18,8 @@ from .queue import (
     record_job_failure,
     recover_stale_jobs,
     seed_default_schedule,
+    sync_cancelled_jobs_for_post,
+    sync_cancelled_post_for_job,
 )
 from .serializers import (
     AutomationJobSerializer,
@@ -96,10 +98,14 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
                 {"detail": "Completed jobs cannot be cancelled."},
                 status=status.HTTP_409_CONFLICT,
             )
-        job.status = AutomationJob.Status.CANCELLED
-        job.lease_expires_at = None
-        job.worker_id = ""
-        job.save(update_fields=["status", "lease_expires_at", "worker_id", "updated_at"])
+        from django.db import transaction
+
+        with transaction.atomic():
+            job.status = AutomationJob.Status.CANCELLED
+            job.lease_expires_at = None
+            job.worker_id = ""
+            job.save(update_fields=["status", "lease_expires_at", "worker_id", "updated_at"])
+            sync_cancelled_post_for_job(job, reason="Cancelled: automation job cancelled.")
         return Response(AutomationJobSerializer(job).data)
 
     @action(detail=True, methods=["post"])
@@ -186,6 +192,10 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
                 "updated_at",
             ]
         )
+        sync_cancelled_post_for_job(
+            job,
+            reason=f"Cancelled after manual reconciliation. {note}".strip(),
+        )
         AuditLog.objects.create(
             workspace=job.workspace,
             actor=request.user,
@@ -270,16 +280,69 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         effective_dry_run = self._enforce_editor_and_draft_gate(serializer, existing=serializer.instance)
-        serializer.save(is_dry_run=effective_dry_run)
+        post = serializer.save(is_dry_run=effective_dry_run)
+        if post.status == ScheduledPost.Status.SKIPPED:
+            sync_cancelled_jobs_for_post(post, reason=post.skip_reason or "Cancelled: scheduled post skipped.")
 
     def perform_destroy(self, instance):
-        from rest_framework.exceptions import PermissionDenied
+        from rest_framework.exceptions import PermissionDenied, ValidationError
         from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         role = get_workspace_role(self.request.user, str(instance.workspace_id))
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
             raise PermissionDenied("Requires editor permission in this workspace to delete scheduled posts.")
+        if instance.status == ScheduledPost.Status.PUBLISHED or hasattr(instance, "publication"):
+            raise ValidationError("Published posts cannot be deleted.")
+        sync_cancelled_jobs_for_post(instance, reason="Cancelled: scheduled post deleted.")
         instance.delete()
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        """Cancel a scheduled post and synchronize all linked publishing jobs."""
+        from django.db import transaction
+        from apps.accounts.models import AuditLog
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        post = self.get_object()
+        role = get_workspace_role(request.user, str(post.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response(
+                {"detail": "Editor, admin, or owner role is required to cancel scheduled posts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if post.status == ScheduledPost.Status.PUBLISHED or hasattr(post, "publication"):
+            return Response(
+                {"detail": "Published posts cannot be cancelled."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if post.status == ScheduledPost.Status.RECONCILING:
+            return Response(
+                {"detail": "Posts requiring manual reconciliation must be reconciled in Jobs first."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        note = str(request.data.get("reason", "")).strip()[:240]
+        reason = f"Cancelled by user: {note}" if note else "Cancelled by user."
+        with transaction.atomic():
+            post.status = ScheduledPost.Status.SKIPPED
+            post.skip_reason = reason
+            post.save(update_fields=["status", "skip_reason", "updated_at"])
+            cancelled_jobs = sync_cancelled_jobs_for_post(post, reason=reason)
+            AuditLog.objects.create(
+                workspace=post.workspace,
+                actor=request.user,
+                action="automation.scheduled_post.cancelled",
+                resource_type="ScheduledPost",
+                resource_id=str(post.id),
+                summary=f"Cancelled scheduled {post.content_kind} ({cancelled_jobs} linked job(s) cancelled).",
+                metadata={"reason": reason, "cancelled_jobs": cancelled_jobs},
+            )
+        return Response(
+            {
+                "ok": True,
+                "cancelled_jobs": cancelled_jobs,
+                "scheduled_post": ScheduledPostSerializer(post).data,
+            }
+        )
 
     @action(detail=True, methods=["post"], url_path="dry-run")
     def dry_run(self, request, pk=None):

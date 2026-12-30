@@ -458,13 +458,128 @@ def dispatch_github_workflow(workflow_file: str, inputs: dict[str, str], ref: st
         return False, sanitize_error_message(str(exc))
 
 
-def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[bool, int, int]:
-    """Enforce daily image (default 6) and Reel (default 2) limits in Asia/Kolkata."""
+def _extract_scheduled_post_id_from_job(job: AutomationJob) -> str | None:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    raw = payload.get("scheduled_post_id")
+    if raw:
+        return str(raw)
+    idem = str(job.idempotency_key or "")
+    for prefix in ("publish_post:", "prepare_publishing:"):
+        if idem.startswith(prefix):
+            return idem[len(prefix):]
+    return None
+
+
+def get_cancelled_post_ids_for_workspace(workspace, post_ids: list[str] | None = None) -> set[str]:
+    """Return ScheduledPost IDs whose latest publishing job is CANCELLED.
+
+    Ensures previously cancelled dry-run jobs do not keep consuming daily quota
+    even if an older linked ScheduledPost row remained in planned/ready status.
+    """
+    target_set = {str(pid) for pid in post_ids} if post_ids is not None else None
+    if target_set is not None and not target_set:
+        return set()
+
+    jobs = (
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type__in=PUBLISHING_JOB_TYPES,
+        )
+        .order_by("updated_at", "created_at")
+        .only("id", "status", "idempotency_key", "payload", "updated_at", "created_at")
+    )
+    latest_status_by_post: dict[str, str] = {}
+    for job in jobs:
+        pid = _extract_scheduled_post_id_from_job(job)
+        if not pid:
+            continue
+        if target_set is not None and pid not in target_set:
+            continue
+        latest_status_by_post[pid] = job.status
+
+    return {
+        pid
+        for pid, latest_status in latest_status_by_post.items()
+        if latest_status == AutomationJob.Status.CANCELLED
+    }
+
+
+def find_publishing_jobs_for_post(post: ScheduledPost):
+    """Return publishing AutomationJobs linked to a ScheduledPost by payload or idempotency key."""
+    pid = str(post.id)
+    return AutomationJob.objects.filter(
+        workspace_id=post.workspace_id,
+        job_type__in=PUBLISHING_JOB_TYPES,
+    ).filter(
+        Q(payload__scheduled_post_id=pid)
+        | Q(idempotency_key=f"publish_post:{pid}")
+        | Q(idempotency_key=f"prepare_publishing:{pid}")
+    )
+
+
+def sync_cancelled_post_for_job(job: AutomationJob, reason: str = "Cancelled: automation job cancelled.") -> ScheduledPost | None:
+    """Mark the linked non-published ScheduledPost as SKIPPED when its publishing job is cancelled."""
+    if job.job_type not in PUBLISHING_JOB_TYPES:
+        return None
+    pid = _extract_scheduled_post_id_from_job(job)
+    if not pid:
+        return None
+    post = ScheduledPost.objects.filter(id=pid, workspace_id=job.workspace_id).first()
+    if not post:
+        return None
+    if post.status == ScheduledPost.Status.PUBLISHED or hasattr(post, "publication"):
+        return None
+
+    has_other_active = (
+        find_publishing_jobs_for_post(post)
+        .exclude(id=job.id)
+        .filter(status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING])
+        .exists()
+    )
+    if has_other_active:
+        return None
+
+    clean_reason = (reason or "Cancelled: automation job cancelled.").strip()[:300]
+    if post.status != ScheduledPost.Status.SKIPPED or post.skip_reason != clean_reason:
+        post.status = ScheduledPost.Status.SKIPPED
+        post.skip_reason = clean_reason
+        post.save(update_fields=["status", "skip_reason", "updated_at"])
+    return post
+
+
+def sync_cancelled_jobs_for_post(post: ScheduledPost, reason: str = "Cancelled: scheduled post cancelled.") -> int:
+    """Cancel linked queued/failed/awaiting publishing jobs when a ScheduledPost is cancelled or deleted."""
+    jobs = list(
+        find_publishing_jobs_for_post(post).filter(
+            status__in=[
+                AutomationJob.Status.QUEUED,
+                AutomationJob.Status.FAILED,
+                AutomationJob.Status.AWAITING_REVIEW,
+            ]
+        )
+    )
+    clean_reason = (reason or "Cancelled: scheduled post cancelled.").strip()[:300]
+    cancelled_count = 0
+    for job in jobs:
+        payload = dict(job.payload or {})
+        payload["cancelled_reason"] = clean_reason
+        payload["stage"] = "cancelled"
+        job.status = AutomationJob.Status.CANCELLED
+        job.lease_expires_at = None
+        job.worker_id = ""
+        job.payload = payload
+        job.save(update_fields=["status", "lease_expires_at", "worker_id", "payload", "updated_at"])
+        cancelled_count += 1
+    return cancelled_count
+
+
+def count_active_scheduled_posts(workspace, content_kind: str, target_dt=None, *, exclude_post_id=None) -> int:
+    """Count scheduled posts in Asia/Kolkata IST day that legitimately consume daily quota."""
     ref = (target_dt or timezone.now()).astimezone(IST)
     start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     end_ist = start_ist + timedelta(days=1)
 
-    count = (
+    qs = (
         ScheduledPost.objects.filter(
             workspace=workspace,
             content_kind=content_kind,
@@ -472,9 +587,27 @@ def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[boo
             scheduled_for__lt=end_ist,
         )
         .exclude(status=ScheduledPost.Status.SKIPPED)
-        .count()
+    )
+    if exclude_post_id is not None:
+        qs = qs.exclude(id=exclude_post_id)
+
+    rows = list(qs.values_list("id", "status"))
+    if not rows:
+        return 0
+
+    non_published_ids = [str(pid) for pid, st in rows if st != ScheduledPost.Status.PUBLISHED]
+    cancelled_ids = get_cancelled_post_ids_for_workspace(workspace, non_published_ids)
+
+    return sum(
+        1
+        for pid, st in rows
+        if st == ScheduledPost.Status.PUBLISHED or str(pid) not in cancelled_ids
     )
 
+
+def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[bool, int, int]:
+    """Enforce daily image (default 6) and Reel (default 2) limits in Asia/Kolkata."""
+    count = count_active_scheduled_posts(workspace, content_kind, target_dt=target_dt)
     limit = workspace.max_reels_per_day if content_kind == "reel" else workspace.max_images_per_day
     return count < limit, count, limit
 

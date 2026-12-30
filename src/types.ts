@@ -471,9 +471,11 @@ export interface ScheduledPostExecutionSummary {
     | 'dry_run_pending'
     | 'live_pending'
     | 'failed'
+    | 'cancelled'
     | 'reconciliation_required';
   simulated: boolean;
   published_to_meta: boolean;
+  counts_toward_quota?: boolean;
   simulation_completed_at?: string | null;
   last_job_id?: string | null;
   last_job_type?: string | null;

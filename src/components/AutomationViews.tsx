@@ -45,6 +45,7 @@ import {
 import {
   approveWorkspaceDraft,
   cancelAutomationJob,
+  cancelScheduledPost,
   fetchAutomationJobs,
   fetchMediaAssets,
   fetchScheduledPosts,
@@ -1022,6 +1023,7 @@ export function PublishingQueueView({
   const [noteText, setNoteText] = useState('');
   const [scheduleDraftTarget, setScheduleDraftTarget] = useState<ContentDraft | null>(null);
   const [dryRunBusyId, setDryRunBusyId] = useState<string | null>(null);
+  const [cancelBusyId, setCancelBusyId] = useState<string | null>(null);
 
   // Automation Jobs tab state
   const [search, setSearch] = useState('');
@@ -1109,6 +1111,32 @@ export function PublishingQueueView({
     }
   };
 
+  const handleCancelScheduledPost = async (post: ScheduledPostRecord) => {
+    if (!isLive || !apiBaseUrl) {
+      setActionFeedback({
+        tone: 'err',
+        text: 'Sign in to a Django workspace in Integrations to cancel scheduled posts.',
+      });
+      return;
+    }
+    setCancelBusyId(post.id);
+    setActionFeedback(null);
+    try {
+      const res = await cancelScheduledPost(apiBaseUrl, post.id);
+      await invalidateAll();
+      const msg = `Scheduled ${post.content_kind} cancelled (${res.cancelled_jobs} linked job(s) cancelled). Daily quota freed.`;
+      setActionFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setActionFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to cancel scheduled post.',
+      });
+    } finally {
+      setCancelBusyId(null);
+    }
+  };
+
   const invalidateJobs = () => {
     queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
   };
@@ -1189,8 +1217,8 @@ export function PublishingQueueView({
   const cancelMutation = useMutation({
     mutationFn: (id: string) => cancelAutomationJob(apiBaseUrl!, id),
     onSuccess: () => {
-      invalidateJobs();
-      setActionFeedback({ tone: 'ok', text: 'Job cancelled safely.' });
+      invalidateAll();
+      setActionFeedback({ tone: 'ok', text: 'Job cancelled and linked scheduled post synced.' });
     },
     onError: (err: Error) => {
       setActionFeedback({ tone: 'err', text: err.message });
@@ -1201,7 +1229,7 @@ export function PublishingQueueView({
     mutationFn: ({ id, note }: { id: string; note: string }) =>
       reconcileAutomationJob(apiBaseUrl!, id, note),
     onSuccess: () => {
-      invalidateJobs();
+      invalidateAll();
       setReconcileNote('');
       setActionFeedback({
         tone: 'ok',
@@ -1717,9 +1745,14 @@ export function PublishingQueueView({
                       const exec = post.execution_summary;
                       const isSimulated = exec?.mode === 'simulated_dry_run';
                       const isLivePub = exec?.mode === 'live_published';
+                      const isCancelled =
+                        exec?.mode === 'cancelled' ||
+                        post.status === 'skipped' ||
+                        exec?.last_job_status === 'cancelled';
                       const isRecon = exec?.mode === 'reconciliation_required';
                       const isFailed = exec?.mode === 'failed' || post.status === 'failed';
                       const isBusy = dryRunBusyId === post.id;
+                      const isCancelling = cancelBusyId === post.id;
                       return (
                         <tr key={post.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                           <td className="px-5 py-3.5">
@@ -1767,33 +1800,39 @@ export function PublishingQueueView({
                                 className={`font-semibold text-[11px] ${
                                   isLivePub
                                     ? 'text-emerald-600 dark:text-emerald-400'
-                                    : isSimulated
-                                      ? 'text-blue-600 dark:text-blue-400'
-                                      : isRecon
-                                        ? 'text-amber-600 dark:text-amber-400'
-                                        : isFailed
-                                          ? 'text-rose-600 dark:text-rose-400'
-                                          : 'text-slate-700 dark:text-slate-300'
+                                    : isCancelled
+                                      ? 'text-slate-500 dark:text-slate-400'
+                                      : isSimulated
+                                        ? 'text-blue-600 dark:text-blue-400'
+                                        : isRecon
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : isFailed
+                                            ? 'text-rose-600 dark:text-rose-400'
+                                            : 'text-slate-700 dark:text-slate-300'
                                 }`}
                               >
                                 {isLivePub
                                   ? 'Live published'
-                                  : isSimulated
-                                    ? 'Simulated (DRY_RUN)'
-                                    : isRecon
-                                      ? 'Needs reconciliation'
-                                      : isFailed
-                                        ? 'Failed validation'
-                                        : `${post.status.charAt(0).toUpperCase()}${post.status.slice(1)}`}
+                                  : isCancelled
+                                    ? 'Cancelled'
+                                    : isSimulated
+                                      ? 'Simulated (DRY_RUN)'
+                                      : isRecon
+                                        ? 'Needs reconciliation'
+                                        : isFailed
+                                          ? 'Failed validation'
+                                          : `${post.status.charAt(0).toUpperCase()}${post.status.slice(1)}`}
                               </span>
                               <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
                                 {isLivePub
                                   ? 'Meta post verified'
-                                  : isSimulated
-                                    ? `No Meta API call${exec?.telegram_notified ? ' · TG sent' : ''}`
-                                    : post.is_dry_run
-                                      ? 'DRY_RUN safeguard'
-                                      : 'Live gated'}
+                                  : isCancelled
+                                    ? 'Quota released'
+                                    : isSimulated
+                                      ? `No Meta API call${exec?.telegram_notified ? ' · TG sent' : ''}`
+                                      : post.is_dry_run
+                                        ? 'DRY_RUN safeguard'
+                                        : 'Live scheduled'}
                               </p>
                             </div>
                           </td>
@@ -1806,17 +1845,32 @@ export function PublishingQueueView({
                               <span className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
                                 Reconcile in Jobs
                               </span>
+                            ) : isCancelled ? (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                Cancelled
+                              </span>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                title="Owner/Admin: Run safe validation & DRY_RUN simulation without unpausing automation"
-                                onClick={() => handleManualDryRun(post)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-blue-500/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
-                              >
-                                <Play className="w-3 h-3" />
-                                {isBusy ? 'Simulating...' : 'Run DRY_RUN'}
-                              </button>
+                              <div className="inline-flex items-center gap-1.5 justify-end">
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isCancelling}
+                                  title="Owner/Admin: Run safe validation & DRY_RUN simulation without unpausing automation"
+                                  onClick={() => handleManualDryRun(post)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-blue-500/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                                >
+                                  <Play className="w-3 h-3" />
+                                  {isBusy ? 'Simulating...' : 'Run DRY_RUN'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || isCancelling}
+                                  title="Cancel scheduled post and linked automation jobs (frees daily quota)"
+                                  onClick={() => handleCancelScheduledPost(post)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                                >
+                                  {isCancelling ? 'Cancelling...' : 'Cancel'}
+                                </button>
+                              </div>
                             )}
                           </td>
                         </tr>
