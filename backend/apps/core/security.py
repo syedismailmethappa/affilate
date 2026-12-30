@@ -111,7 +111,7 @@ def csv_safe_cell(value: object) -> str:
 
 
 _SECRET_PATTERN = re.compile(
-    r"(bearer\s+[A-Za-z0-9._\-]+|token=[A-Za-z0-9._\-]+|key=[A-Za-z0-9._\-]+|secret=[A-Za-z0-9._\-]+)",
+    r"(bearer\s+[A-Za-z0-9._\-]+|access_token=[A-Za-z0-9._\-]+|fb_exchange_token=[A-Za-z0-9._\-]+|appsecret_proof=[A-Za-z0-9._\-]+|token=[A-Za-z0-9._\-]+|key=[A-Za-z0-9._\-]+|secret=[A-Za-z0-9._\-]+|\bcode=[A-Za-z0-9._\-]+|\bstate=[A-Za-z0-9._\-]+)",
     re.IGNORECASE,
 )
 

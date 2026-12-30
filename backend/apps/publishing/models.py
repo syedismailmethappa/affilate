@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -82,3 +83,42 @@ class SocialAccountConnection(TimeStampedUUIDModel):
     def __str__(self) -> str:
         label = self.username or self.account_name or self.external_account_id or "unlinked"
         return f"{self.provider}:{label} ({self.status})"
+
+
+class OAuthState(TimeStampedUUIDModel):
+    """Database-backed, single-use OAuth state record shared across all Gunicorn workers.
+
+    Stores strictly the SHA-256 hex digest of the state token — never the raw state value.
+    """
+
+    token_hash = models.CharField(max_length=64, unique=True, db_index=True)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="oauth_states"
+    )
+    workspace = models.ForeignKey(
+        Workspace, on_delete=models.CASCADE, related_name="oauth_states"
+    )
+    provider = models.CharField(
+        max_length=24, choices=SocialAccountConnection.Provider.choices, db_index=True
+    )
+    mode = models.CharField(max_length=24, default="connect")
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["expires_at", "consumed_at"], name="publishing_oauth_exp_idx"),
+            models.Index(fields=["workspace", "provider", "created_at"], name="publishing_oauth_ws_idx"),
+        ]
+
+    @property
+    def is_expired(self) -> bool:
+        return self.expires_at <= timezone.now()
+
+    @property
+    def is_consumed(self) -> bool:
+        return self.consumed_at is not None
+
+    def __str__(self) -> str:
+        return f"OAuthState({self.provider}, ws={self.workspace_id}, consumed={self.is_consumed})"

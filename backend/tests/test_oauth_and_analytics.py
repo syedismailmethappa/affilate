@@ -11,10 +11,12 @@ from apps.analytics.services import (
 from apps.publishing.oauth import consume_oauth_state, create_oauth_state, replace_token_safely
 
 
-def test_oauth_state_is_single_use():
-    state = create_oauth_state("ws-1", "u-1", provider="instagram")
+@pytest.mark.django_db
+def test_oauth_state_is_single_use(workspace_a, user_a):
+    state = create_oauth_state(str(workspace_a.id), str(user_a.id), provider="instagram")
     rec = consume_oauth_state(state, expected_provider="instagram")
-    assert rec["workspace_id"] == "ws-1"
+    assert rec["workspace_id"] == str(workspace_a.id)
+    assert rec["user_id"] == str(user_a.id)
     with pytest.raises(ValueError):
         consume_oauth_state(state, expected_provider="instagram")
 

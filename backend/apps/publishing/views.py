@@ -18,6 +18,7 @@ from apps.media_pipeline.cloudinary_storage import (
 )
 from .models import SocialAccountConnection
 from .oauth import (
+    STATE_TTL_SECONDS,
     build_instagram_auth_url,
     consume_oauth_state,
     create_oauth_state,
@@ -106,7 +107,7 @@ class InstagramOAuthStartView(APIView):
         return Response(
             {
                 "authorization_url": url,
-                "state_expires_in": 600,
+                "state_expires_in": STATE_TTL_SECONDS,
                 "mode": mode,
                 "login_mode": get_meta_config_status()["login_mode"],
             }
@@ -160,11 +161,17 @@ class InstagramOAuthCallbackView(APIView):
                 http_status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Ensure the initiating user still belongs to the workspace with admin/owner authority.
-        membership = WorkspaceMember.objects.filter(
-            workspace=workspace, user_id=record["user_id"], is_active=True
-        ).first()
-        if not membership or ROLE_RANK.get(membership.role, 0) < ROLE_RANK["admin"]:
+        # Ensure the initiating user account is still active and holds admin/owner authority.
+        membership = (
+            WorkspaceMember.objects.select_related("user")
+            .filter(workspace=workspace, user_id=record["user_id"], is_active=True)
+            .first()
+        )
+        if (
+            not membership
+            or not membership.user.is_active
+            or ROLE_RANK.get(membership.role, 0) < ROLE_RANK["admin"]
+        ):
             return _callback_redirect_or_json(
                 request,
                 {"status": "error", "detail": "Initiating user no longer has permission to connect this workspace."},

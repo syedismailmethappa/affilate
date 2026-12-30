@@ -6,6 +6,7 @@ asset-scoped permission evaluation. Never exposes raw access tokens or mixes inc
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
@@ -14,12 +15,14 @@ from urllib.parse import urlencode
 
 import requests
 from django.conf import settings
-from django.core.cache import cache
+from django.db import transaction
 from django.utils import timezone
 
 from apps.core.security import decrypt_secret, encrypt_secret, sanitize_error_message
+from .models import OAuthState
 
 STATE_TTL_SECONDS = 600
+CLEANUP_BATCH_SIZE = 200
 REQUEST_TIMEOUT = 15
 
 INSTAGRAM_PUBLISH_SCOPES = {"instagram_basic", "instagram_content_publish"}
@@ -31,55 +34,116 @@ def _graph_base() -> str:
     return f"https://graph.facebook.com/{version}"
 
 
+def hash_oauth_state(raw_state: str) -> str:
+    """Return the SHA-256 hex digest of a raw OAuth state token. Raw values are never persisted."""
+    return hashlib.sha256(raw_state.encode("utf-8")).hexdigest()
+
+
+def cleanup_expired_oauth_states(batch_size: int = CLEANUP_BATCH_SIZE) -> int:
+    """Delete expired OAuth state records in a bounded batch to avoid unbounded table scans."""
+    safe_batch = max(1, min(int(batch_size), 1000))
+    now = timezone.now()
+    with transaction.atomic():
+        expired_ids = list(
+            OAuthState.objects.filter(expires_at__lte=now)
+            .order_by("expires_at")
+            .values_list("id", flat=True)[:safe_batch]
+        )
+        if not expired_ids:
+            return 0
+        deleted_count, _ = OAuthState.objects.filter(id__in=expired_ids).delete()
+    return deleted_count
+
+
 def create_oauth_state(
     workspace_id: str,
     user_id: str,
     provider: str = "instagram",
     mode: str = "connect",
 ) -> str:
-    """Issue a single-use, expiring OAuth state token bound to workspace, user, and provider."""
-    state = secrets.token_urlsafe(32)
-    cache.set(
-        f"oauth_state:{state}",
-        {
-            "workspace_id": str(workspace_id),
-            "user_id": str(user_id),
-            "provider": provider,
-            "mode": mode,
-            "issued_at": timezone.now().isoformat(),
-        },
-        timeout=STATE_TTL_SECONDS,
+    """Issue a persistent, single-use, expiring OAuth state token stored hashed in PostgreSQL."""
+    # Opportunistic bounded cleanup so expired records do not accumulate indefinitely.
+    try:
+        cleanup_expired_oauth_states(batch_size=50)
+    except Exception:
+        # Cleanup must never block initiating a valid OAuth flow.
+        pass
+
+    raw_state = secrets.token_urlsafe(32)
+    token_hash = hash_oauth_state(raw_state)
+    expires_at = timezone.now() + timedelta(seconds=STATE_TTL_SECONDS)
+
+    OAuthState.objects.create(
+        token_hash=token_hash,
+        workspace_id=workspace_id,
+        user_id=user_id,
+        provider=provider,
+        mode="reauthorize" if mode == "reauthorize" else "connect",
+        expires_at=expires_at,
     )
-    return state
+    return raw_state
 
 
 def consume_oauth_state(state: str, expected_provider: str = "instagram") -> dict:
-    """Validate and atomically consume an OAuth state token to prevent replay or stale callbacks."""
-    if not state or not isinstance(state, str):
+    """Atomically validate and consume a hashed OAuth state row inside a database transaction."""
+    if not state or not isinstance(state, str) or not state.strip():
         raise ValueError("Missing OAuth state parameter.")
-    key = f"oauth_state:{state}"
-    record = cache.get(key)
-    if not record:
-        raise ValueError("Invalid or expired OAuth state token.")
-    cache.delete(key)
 
-    issued_raw = record.get("issued_at")
-    if issued_raw:
-        try:
-            issued_dt = datetime.fromisoformat(issued_raw)
-            if issued_dt.tzinfo is None:
-                issued_dt = issued_dt.replace(tzinfo=dt_timezone.utc)
-            age = (timezone.now() - issued_dt).total_seconds()
-            if age < 0 or age > STATE_TTL_SECONDS:
+    token_hash = hash_oauth_state(state.strip())
+    now = timezone.now()
+
+    with transaction.atomic():
+        # Atomic conditional UPDATE guarantees exactly one worker/request can consume the state.
+        updated = OAuthState.objects.filter(
+            token_hash=token_hash,
+            provider=expected_provider,
+            consumed_at__isnull=True,
+            expires_at__gt=now,
+        ).update(consumed_at=now)
+
+        if updated != 1:
+            existing = (
+                OAuthState.objects.filter(token_hash=token_hash)
+                .only("provider", "consumed_at", "expires_at")
+                .first()
+            )
+            if not existing:
+                raise ValueError("Invalid OAuth state token.")
+            if not hmac.compare_digest(existing.provider or "", expected_provider):
+                raise ValueError("OAuth provider mismatch.")
+            if existing.consumed_at is not None:
+                raise ValueError("OAuth state token has already been used.")
+            if existing.expires_at <= now:
                 raise ValueError("OAuth state token has expired.")
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
+            raise ValueError("Invalid or expired OAuth state token.")
 
-    if not hmac.compare_digest(record.get("provider", ""), expected_provider):
-        raise ValueError("OAuth provider mismatch.")
-    if not record.get("workspace_id") or not record.get("user_id"):
+        record = (
+            OAuthState.objects.only(
+                "id",
+                "workspace_id",
+                "user_id",
+                "provider",
+                "mode",
+                "created_at",
+                "expires_at",
+                "consumed_at",
+            )
+            .get(token_hash=token_hash)
+        )
+
+    if not record.workspace_id or not record.user_id:
         raise ValueError("OAuth state is missing workspace or user binding.")
-    return record
+
+    return {
+        "id": str(record.id),
+        "workspace_id": str(record.workspace_id),
+        "user_id": str(record.user_id),
+        "provider": record.provider,
+        "mode": record.mode,
+        "issued_at": record.created_at.isoformat() if record.created_at else now.isoformat(),
+        "expires_at": record.expires_at.isoformat(),
+        "consumed_at": record.consumed_at.isoformat() if record.consumed_at else now.isoformat(),
+    }
 
 
 def get_meta_config_status() -> dict[str, Any]:
