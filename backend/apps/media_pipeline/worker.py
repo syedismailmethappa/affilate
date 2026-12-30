@@ -39,7 +39,8 @@ def _bootstrap_django() -> None:
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
     import django
 
-    if not django.apps.apps.ready:
+    from django.apps import apps
+    if not apps.ready:
         django.setup()
 
 
