@@ -6,6 +6,7 @@ from rest_framework.views import APIView
 
 from apps.core.permissions import IsWorkerOrAdmin, IsWorkspaceMember
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
+from .publisher import execute_due_publishing_jobs, run_manual_dry_run_for_scheduled_post
 from .queue import (
     claim_job_by_id,
     claim_next_job,
@@ -256,6 +257,30 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Requires editor permission in this workspace to delete scheduled posts.")
         instance.delete()
 
+    @action(detail=True, methods=["post"], url_path="dry-run")
+    def dry_run(self, request, pk=None):
+        """Explicit owner/admin manual DRY_RUN execution without unpausing automation."""
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        post = self.get_object()
+        role = get_workspace_role(request.user, str(post.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["admin"]:
+            return Response(
+                {"detail": "Owner or admin role is required to run a manual dry-run publish."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        worker_id = f"manual-dry-run:{request.user.id}"[:120]
+        result = run_manual_dry_run_for_scheduled_post(post, request.user, worker_id=worker_id)
+        http_code = result.pop("status_code", status.HTTP_200_OK)
+        post.refresh_from_db()
+        return Response(
+            {
+                **result,
+                "scheduled_post": ScheduledPostSerializer(post).data,
+            },
+            status=http_code,
+        )
+
 
 class PublishedPostViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = PublishedPostSerializer
@@ -280,6 +305,15 @@ class WorkerTickView(APIView):
         recovered = recover_stale_jobs()
         worker_id = str(request.data.get("worker_id", "cloudflare-cron"))[:120]
         auto_dispatch = bool(request.data.get("dispatch_render_jobs", True))
+        execute_publishing = bool(request.data.get("execute_publishing_jobs", True))
+        max_publishing = max(1, min(int(request.data.get("max_publishing_jobs", 5) or 5), 20))
+
+        executed_publishing = (
+            execute_due_publishing_jobs(worker_id=worker_id, max_jobs=max_publishing)
+            if execute_publishing
+            else []
+        )
+
         claimed = claim_next_job(worker_id=worker_id) if request.data.get("claim_inline", False) else None
 
         candidates = get_render_dispatch_candidates(max_dispatches=3) if auto_dispatch else []
@@ -297,6 +331,7 @@ class WorkerTickView(APIView):
         return Response(
             {
                 "recovered_stale_jobs": recovered,
+                "executed_publishing_jobs": executed_publishing,
                 "claimed_job": AutomationJobSerializer(claimed).data if claimed else None,
                 "dispatched_render_jobs": dispatched,
                 "dispatch_candidates": deferred_candidates,

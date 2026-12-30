@@ -43,6 +43,22 @@ class DashboardSummaryView(APIView):
             workspace=ws, reported_clicks__isnull=False
         ).exists()
 
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from django.utils import timezone
+
+        ist_now = timezone.now().astimezone(ZoneInfo("Asia/Kolkata"))
+        ist_start = ist_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        ist_end = ist_start + timedelta(days=1)
+
+        live_published_qs = PublishedPost.objects.filter(workspace=ws, is_dry_run=False)
+        dry_run_jobs_qs = AutomationJob.objects.filter(
+            workspace=ws,
+            job_type=AutomationJob.JobType.PUBLISH_POST,
+            status=AutomationJob.Status.COMPLETED,
+            payload__simulated=True,
+        )
+
         return Response(
             {
                 "workspace": str(ws.id),
@@ -51,9 +67,19 @@ class DashboardSummaryView(APIView):
                 "networks_connected": AffiliateAccount.objects.filter(
                     workspace=ws, status=AffiliateAccount.Status.CONNECTED
                 ).count(),
-                "posts_published_today": PublishedPost.objects.filter(workspace=ws).count(),
+                "posts_published_today": live_published_qs.filter(
+                    published_at__gte=ist_start, published_at__lt=ist_end
+                ).count(),
+                "live_published_total": live_published_qs.count(),
+                "dry_run_simulations_today": dry_run_jobs_qs.filter(
+                    updated_at__gte=ist_start, updated_at__lt=ist_end
+                ).count(),
+                "dry_run_simulations_total": dry_run_jobs_qs.count(),
                 "scheduled_posts": ScheduledPost.objects.filter(
                     workspace=ws, status__in=[ScheduledPost.Status.PLANNED, ScheduledPost.Status.READY]
+                ).count(),
+                "reconciliation_required": AutomationJob.objects.filter(
+                    workspace=ws, requires_reconciliation=True
                 ).count(),
                 "rendered_reels": MediaAsset.objects.filter(
                     workspace=ws, asset_type=MediaAsset.AssetType.VIDEO

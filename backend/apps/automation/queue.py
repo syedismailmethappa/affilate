@@ -16,6 +16,7 @@ from .models import AutomationJob, PublishingSlot, ScheduledPost
 
 IST = ZoneInfo("Asia/Kolkata")
 RENDER_JOB_TYPES = (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO)
+PUBLISHING_JOB_TYPES = (AutomationJob.JobType.PREPARE_PUBLISHING, AutomationJob.JobType.PUBLISH_POST)
 DISPATCH_COOLDOWN_SECONDS = 300
 
 DEFAULT_IST_SCHEDULE = [
@@ -85,21 +86,33 @@ def find_duplicate_active_render_job(workspace, job_type: str, dedupe_key: str) 
     return None
 
 
-def claim_next_job(worker_id: str, lease_seconds: int = 180) -> AutomationJob | None:
-    """Atomically claim the next eligible queued job while honoring global pause and manual renders."""
+def claim_next_job(
+    worker_id: str,
+    lease_seconds: int = 180,
+    job_types: tuple[str, ...] | None = None,
+    include_future_manual_dry_run: bool = False,
+) -> AutomationJob | None:
+    """Atomically claim the next eligible queued job while honoring global pause, manual renders, and manual dry-runs."""
     now = timezone.now()
     with transaction.atomic():
-        qs = (
-            AutomationJob.objects.filter(
-                status=AutomationJob.Status.QUEUED,
-                scheduled_for__lte=now,
-            )
-            .filter(
-                Q(workspace__global_pause=False)
-                | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
-            )
-            .order_by("scheduled_for", "created_at")
+        qs = AutomationJob.objects.filter(
+            status=AutomationJob.Status.QUEUED,
         )
+        if job_types:
+            qs = qs.filter(job_type__in=job_types)
+        if include_future_manual_dry_run:
+            qs = qs.filter(
+                Q(scheduled_for__lte=now)
+                | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
+            )
+        else:
+            qs = qs.filter(scheduled_for__lte=now)
+
+        qs = qs.filter(
+            Q(workspace__global_pause=False)
+            | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
+            | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
+        ).order_by("scheduled_for", "created_at")
 
         if connection.features.has_select_for_update_skip_locked:
             qs = qs.select_for_update(skip_locked=True)
@@ -154,7 +167,10 @@ def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> Au
         is_manual_render = bool(
             job.job_type in RENDER_JOB_TYPES and (job.payload or {}).get("manual_render") is True
         )
-        if job.workspace.global_pause and not is_manual_render:
+        is_manual_dry_run = bool(
+            job.job_type in PUBLISHING_JOB_TYPES and (job.payload or {}).get("manual_dry_run") is True
+        )
+        if job.workspace.global_pause and not is_manual_render and not is_manual_dry_run:
             return None
 
         payload = dict(job.payload or {})
@@ -262,8 +278,9 @@ def record_job_failure(
     error_class: str,
     reason: str,
     uncertain_publish: bool = False,
+    non_retryable: bool = False,
 ) -> AutomationJob:
-    """Apply exponential backoff retries, or halt for manual reconciliation on uncertain social publishes."""
+    """Apply exponential backoff retries, fail immediately on validation errors, or halt for reconciliation on uncertain publishes."""
     payload = dict(job.payload or {})
     payload["stage"] = "failed"
     payload["last_failed_at"] = timezone.now().isoformat()
@@ -274,9 +291,11 @@ def record_job_failure(
     job.worker_id = ""
     job.payload = payload
 
-    if uncertain_publish or (job.job_type == AutomationJob.JobType.PUBLISH_POST and uncertain_publish):
+    if uncertain_publish:
         job.status = AutomationJob.Status.AWAITING_REVIEW
         job.requires_reconciliation = True
+    elif non_retryable:
+        job.status = AutomationJob.Status.FAILED
     elif job.attempt_count < job.max_retries:
         backoff_minutes = 2 ** job.attempt_count
         job.status = AutomationJob.Status.QUEUED
@@ -461,12 +480,14 @@ def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[boo
 
 
 def is_live_publishing_allowed(workspace) -> tuple[bool, str]:
-    """Double-gated publishing safeguard checking both server env and workspace state."""
-    if settings.DRY_RUN:
+    """Double-gated publishing safeguard checking server env flags and workspace state."""
+    if getattr(settings, "DRY_RUN", True):
         return False, "DRY_RUN is enabled globally."
-    if not settings.ALLOW_LIVE_PUBLISHING:
+    if not getattr(settings, "ALLOW_LIVE_PUBLISHING", False):
         return False, "ALLOW_LIVE_PUBLISHING is disabled."
-    if not settings.AUTOMATION_ENABLED or not workspace.automation_enabled:
+    if not getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False):
+        return False, "ENABLE_SCHEDULED_LIVE_PUBLISHING is disabled."
+    if not getattr(settings, "AUTOMATION_ENABLED", False) or not workspace.automation_enabled:
         return False, "Automation is paused."
     if workspace.global_pause:
         return False, "Workspace global pause is active."

@@ -52,6 +52,7 @@ import {
   rejectWorkspaceDraft,
   requestDraftChanges,
   retryAutomationJob,
+  runScheduledPostDryRun,
   submitDraftForReview,
 } from '../lib/api';
 import {
@@ -431,8 +432,18 @@ export function ContentCalendarView({
                         {post.product_title || post.draft_caption || 'Scheduled post'}
                       </p>
                       <p className="text-[10px] opacity-80 capitalize truncate mt-0.5">
-                        {post.channel.replace('_', ' ')} · {post.status}
-                        {post.is_dry_run ? ' · DRY_RUN' : ''}
+                        {post.channel.replace('_', ' ')} ·{' '}
+                        {post.execution_summary?.mode === 'simulated_dry_run'
+                          ? 'Simulated (DRY_RUN)'
+                          : post.execution_summary?.mode === 'live_published'
+                            ? 'Live published'
+                            : post.execution_summary?.mode === 'reconciliation_required'
+                              ? 'Reconcile'
+                              : post.execution_summary?.mode === 'failed'
+                                ? 'Failed'
+                                : post.is_dry_run
+                                  ? `${post.status} · DRY_RUN`
+                                  : post.status}
                       </p>
                     </div>
                   ))}
@@ -511,8 +522,15 @@ export function ContentCalendarView({
                             {post.content_kind}
                           </td>
                           <td className="px-5 py-3 capitalize font-medium">
-                            {post.status}
-                            {post.is_dry_run ? ' · DRY_RUN' : ''}
+                            {post.execution_summary?.mode === 'simulated_dry_run'
+                              ? 'Simulated (DRY_RUN)'
+                              : post.execution_summary?.mode === 'live_published'
+                                ? 'Live published'
+                                : post.execution_summary?.mode === 'reconciliation_required'
+                                  ? 'Reconciliation required'
+                                  : post.execution_summary?.mode === 'failed'
+                                    ? 'Failed'
+                                    : `${post.status}${post.is_dry_run ? ' · DRY_RUN' : ''}`}
                           </td>
                         </tr>
                       ))}
@@ -853,6 +871,7 @@ export function PublishingQueueView({
   const [noteAction, setNoteAction] = useState<{ draftId: string; mode: 'reject' | 'changes' } | null>(null);
   const [noteText, setNoteText] = useState('');
   const [scheduleDraftTarget, setScheduleDraftTarget] = useState<ContentDraft | null>(null);
+  const [dryRunBusyId, setDryRunBusyId] = useState<string | null>(null);
 
   // Automation Jobs tab state
   const [search, setSearch] = useState('');
@@ -901,7 +920,43 @@ export function PublishingQueueView({
       queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
       queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
       queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+      queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] }),
     ]);
+  };
+
+  const handleManualDryRun = async (post: ScheduledPostRecord) => {
+    if (!isLive || !apiBaseUrl) {
+      setActionFeedback({
+        tone: 'err',
+        text: 'Sign in to a Django workspace in Integrations to run a dry-run simulation.',
+      });
+      return;
+    }
+    setDryRunBusyId(post.id);
+    setActionFeedback(null);
+    try {
+      const res = await runScheduledPostDryRun(apiBaseUrl, post.id);
+      await invalidateAll();
+      if (res.ok) {
+        const msg = `DRY_RUN simulated safely (${post.content_kind} · ${post.channel}). Meta API was NOT called. Global pause remains ${res.global_pause_unchanged ? 'ON' : 'unchanged'}.`;
+        setActionFeedback({ tone: 'ok', text: msg });
+        onNotify?.(msg);
+      } else {
+        const errText =
+          (res.errors && res.errors.join(' ')) ||
+          res.error ||
+          'Dry-run validation failed for this scheduled post.';
+        setActionFeedback({ tone: 'err', text: `DRY_RUN blocked: ${errText}` });
+        onNotify?.(`DRY_RUN blocked: ${errText}`);
+      }
+    } catch (err) {
+      setActionFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to run manual dry-run simulation.',
+      });
+    } finally {
+      setDryRunBusyId(null);
+    }
   };
 
   const invalidateJobs = () => {
@@ -1503,57 +1558,120 @@ export function PublishingQueueView({
                       <th className="text-left font-medium px-3 py-3">Channel</th>
                       <th className="text-left font-medium px-3 py-3">Type</th>
                       <th className="text-left font-medium px-3 py-3">Scheduled (IST)</th>
-                      <th className="text-left font-medium px-3 py-3">Status</th>
-                      <th className="text-right font-medium px-5 py-3">Safeguard</th>
+                      <th className="text-left font-medium px-3 py-3">Status / Mode</th>
+                      <th className="text-right font-medium px-5 py-3">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-                    {scheduledPosts.map((post) => (
-                      <tr key={post.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                        <td className="px-5 py-3.5">
-                          <div className="flex items-center gap-3 min-w-[220px]">
-                            {post.media_asset_detail?.storage_url ? (
-                              post.media_asset_detail.asset_type === 'video' ? (
-                                <span className="w-10 h-10 rounded-lg bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
-                                  <Film className="w-4 h-4" />
-                                </span>
+                    {scheduledPosts.map((post) => {
+                      const exec = post.execution_summary;
+                      const isSimulated = exec?.mode === 'simulated_dry_run';
+                      const isLivePub = exec?.mode === 'live_published';
+                      const isRecon = exec?.mode === 'reconciliation_required';
+                      const isFailed = exec?.mode === 'failed' || post.status === 'failed';
+                      const isBusy = dryRunBusyId === post.id;
+                      return (
+                        <tr key={post.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                          <td className="px-5 py-3.5">
+                            <div className="flex items-center gap-3 min-w-[220px]">
+                              {post.media_asset_detail?.storage_url ? (
+                                post.media_asset_detail.asset_type === 'video' ? (
+                                  <span className="w-10 h-10 rounded-lg bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
+                                    <Film className="w-4 h-4" />
+                                  </span>
+                                ) : (
+                                  <SafeImage
+                                    src={post.media_asset_detail.storage_url}
+                                    alt={post.product_title || 'Scheduled media'}
+                                    className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                                  />
+                                )
                               ) : (
-                                <SafeImage
-                                  src={post.media_asset_detail.storage_url}
-                                  alt={post.product_title || 'Scheduled media'}
-                                  className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
-                                />
-                              )
-                            ) : (
-                              <span className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center shrink-0">
-                                <ImageIcon className="w-4 h-4" />
+                                <span className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center shrink-0">
+                                  <ImageIcon className="w-4 h-4" />
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[260px]">
+                                  {post.product_title || 'Scheduled post'}
+                                </p>
+                                <p className="text-[11px] font-tamil text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
+                                  {post.draft_caption || 'No caption'}
+                                </p>
+                                {(exec?.last_job_error || (isFailed && post.skip_reason)) && (
+                                  <p className="text-[10px] text-rose-600 dark:text-rose-400 truncate max-w-[280px] mt-0.5">
+                                    {exec?.last_job_error || post.skip_reason}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3 py-3.5 capitalize">{post.channel.replace('_', ' ')}</td>
+                          <td className="px-3 py-3.5 uppercase font-mono">{post.content_kind}</td>
+                          <td className="px-3 py-3.5 font-mono tabular-nums whitespace-nowrap text-emerald-600 dark:text-emerald-400">
+                            {formatIst(post.scheduled_for)}
+                          </td>
+                          <td className="px-3 py-3.5">
+                            <div className="space-y-0.5">
+                              <span
+                                className={`font-semibold text-[11px] ${
+                                  isLivePub
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : isSimulated
+                                      ? 'text-blue-600 dark:text-blue-400'
+                                      : isRecon
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : isFailed
+                                          ? 'text-rose-600 dark:text-rose-400'
+                                          : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {isLivePub
+                                  ? 'Live published'
+                                  : isSimulated
+                                    ? 'Simulated (DRY_RUN)'
+                                    : isRecon
+                                      ? 'Needs reconciliation'
+                                      : isFailed
+                                        ? 'Failed validation'
+                                        : `${post.status.charAt(0).toUpperCase()}${post.status.slice(1)}`}
                               </span>
-                            )}
-                            <div className="min-w-0">
-                              <p className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[260px]">
-                                {post.product_title || 'Scheduled post'}
-                              </p>
-                              <p className="text-[11px] font-tamil text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
-                                {post.draft_caption || 'No caption'}
+                              <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                {isLivePub
+                                  ? 'Meta post verified'
+                                  : isSimulated
+                                    ? `No Meta API call${exec?.telegram_notified ? ' · TG sent' : ''}`
+                                    : post.is_dry_run
+                                      ? 'DRY_RUN safeguard'
+                                      : 'Live gated'}
                               </p>
                             </div>
-                          </div>
-                        </td>
-                        <td className="px-3 py-3.5 capitalize">{post.channel.replace('_', ' ')}</td>
-                        <td className="px-3 py-3.5 uppercase font-mono">{post.content_kind}</td>
-                        <td className="px-3 py-3.5 font-mono tabular-nums whitespace-nowrap text-emerald-600 dark:text-emerald-400">
-                          {formatIst(post.scheduled_for)}
-                        </td>
-                        <td className="px-3 py-3.5 capitalize font-semibold">{post.status}</td>
-                        <td className="px-5 py-3.5 text-right font-mono text-[11px]">
-                          {post.is_dry_run ? (
-                            <span className="text-amber-600 dark:text-amber-400">DRY_RUN</span>
-                          ) : (
-                            <span className="text-emerald-600 dark:text-emerald-400">LIVE</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                          <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                            {isLivePub ? (
+                              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">
+                                Published
+                              </span>
+                            ) : isRecon ? (
+                              <span className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                                Reconcile in Jobs
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                title="Owner/Admin: Run safe validation & DRY_RUN simulation without unpausing automation"
+                                onClick={() => handleManualDryRun(post)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-blue-500/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                              >
+                                <Play className="w-3 h-3" />
+                                {isBusy ? 'Simulating...' : 'Run DRY_RUN'}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

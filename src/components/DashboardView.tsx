@@ -41,6 +41,7 @@ import {
 import { PREVIEW_CHART_SERIES } from '../data/previewData';
 import {
   fetchAutomationJobs,
+  fetchDashboardSummary,
   fetchIntegrationsStatus,
   fetchMediaAssets,
   fetchVideoProjects,
@@ -121,12 +122,19 @@ export function DashboardView({
     retry: 1,
   });
 
+  const liveSummaryQuery = useQuery({
+    queryKey: ['dashboard-summary', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchDashboardSummary(baseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
   const approvedProducts = activeProducts.filter((p) => p.status === 'approved').length;
 
   const liveAssets = liveAssetsQuery.data ?? [];
   const liveProjects = liveProjectsQuery.data ?? [];
   const liveJobs = liveJobsQuery.data ?? [];
+  const liveSummary = liveSummaryQuery.data;
 
   const generatedImagesCount = isLive
     ? liveAssets.filter((a) => a.asset_type === 'image' && Boolean(a.storage_url)).length
@@ -136,10 +144,17 @@ export function DashboardView({
     : 1;
 
   const scheduledCount = isLive
-    ? liveJobs.filter((j) => j.status === 'queued').length
+    ? (liveSummary?.scheduled_posts ?? liveJobs.filter((j) => j.status === 'queued').length)
     : slots.filter((s) => s.active).length;
-  const publishedCount = isLive
-    ? liveJobs.filter((j) => j.status === 'completed' && j.job_type.includes('publish')).length
+  const livePublishedCount = isLive ? (liveSummary?.live_published_total ?? 0) : 0;
+  const dryRunSimCount = isLive
+    ? (liveSummary?.dry_run_simulations_total ??
+        liveJobs.filter(
+          (j) =>
+            j.status === 'completed' &&
+            j.job_type === 'publish_post' &&
+            Boolean((j.payload as Record<string, unknown> | undefined)?.simulated)
+        ).length)
     : 0;
   const failedJobsCount = isLive
     ? liveJobs.filter((j) => j.status === 'failed').length
@@ -306,9 +321,15 @@ export function DashboardView({
             tone="violet"
           />
           <StatCard
-            label="Scheduled & published"
-            value={`${scheduledCount} / ${publishedCount}`}
-            sub={workspace.dryRun ? 'DRY_RUN safeguard active' : 'Live publishing enabled'}
+            label="Scheduled / Live published"
+            value={`${scheduledCount} / ${livePublishedCount}`}
+            sub={
+              dryRunSimCount > 0
+                ? `${dryRunSimCount} simulated (DRY_RUN) · no fake Meta posts`
+                : workspace.dryRun
+                  ? 'DRY_RUN safeguard active'
+                  : 'Live publishing enabled'
+            }
             icon={<Clock className="w-4 h-4" />}
             tone="amber"
           />

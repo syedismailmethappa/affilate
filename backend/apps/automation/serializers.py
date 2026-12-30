@@ -39,6 +39,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
     draft_status = serializers.CharField(source="draft.approval_status", read_only=True, default="")
     draft_language = serializers.CharField(source="draft.language", read_only=True, default="")
     media_asset_detail = serializers.SerializerMethodField(read_only=True)
+    execution_summary = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = ScheduledPost
@@ -62,6 +63,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "status",
             "skip_reason",
             "is_dry_run",
+            "execution_summary",
             "created_at",
             "updated_at",
         ]
@@ -71,6 +73,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "draft_status",
             "draft_language",
             "media_asset_detail",
+            "execution_summary",
             "created_at",
             "updated_at",
         ]
@@ -88,6 +91,52 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "duration_seconds": asset.duration_seconds,
             "used_text_only_fallback": asset.used_text_only_fallback,
             "verified_by_ffprobe": asset.verified_by_ffprobe,
+        }
+
+    def get_execution_summary(self, obj):
+        job = (
+            AutomationJob.objects.filter(
+                workspace_id=obj.workspace_id,
+                job_type__in=(
+                    AutomationJob.JobType.PREPARE_PUBLISHING,
+                    AutomationJob.JobType.PUBLISH_POST,
+                ),
+                payload__scheduled_post_id=str(obj.id),
+            )
+            .order_by("-updated_at")
+            .first()
+        )
+        payload = (job.payload if job and isinstance(job.payload, dict) else {})
+        simulated = bool(
+            payload.get("simulated")
+            or (obj.skip_reason or "").startswith("DRY_RUN_SIMULATED:")
+        )
+        published_live = bool(obj.status == ScheduledPost.Status.PUBLISHED and not obj.is_dry_run)
+        if published_live:
+            mode = "live_published"
+        elif obj.status == ScheduledPost.Status.RECONCILING or (job and job.requires_reconciliation):
+            mode = "reconciliation_required"
+        elif obj.status == ScheduledPost.Status.FAILED or (job and job.status == AutomationJob.Status.FAILED):
+            mode = "failed"
+        elif simulated:
+            mode = "simulated_dry_run"
+        elif obj.is_dry_run:
+            mode = "dry_run_pending"
+        else:
+            mode = "live_pending"
+
+        return {
+            "mode": mode,
+            "simulated": simulated,
+            "published_to_meta": published_live,
+            "simulation_completed_at": payload.get("simulation_completed_at"),
+            "last_job_id": str(job.id) if job else None,
+            "last_job_type": job.job_type if job else None,
+            "last_job_status": job.status if job else None,
+            "last_job_error": job.failure_reason if job else "",
+            "requires_reconciliation": bool(job.requires_reconciliation) if job else False,
+            "telegram_notified": bool(payload.get("telegram_notified", False)),
+            "checks": payload.get("checks") if isinstance(payload.get("checks"), dict) else None,
         }
 
 

@@ -5,6 +5,7 @@ import type {
   AutomationJobRecord,
   CloudinaryTestResponse,
   ContentDraft,
+  DashboardSummaryResponse,
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
   MediaAssetRecord,
@@ -749,6 +750,43 @@ export async function fetchScheduledPosts(
     { method: 'GET' }
   );
   return unwrapList(payload);
+}
+
+export interface ManualDryRunResult {
+  ok: boolean;
+  status?: string;
+  dry_run?: boolean;
+  simulated?: boolean;
+  published_to_meta?: boolean;
+  telegram_notified?: boolean;
+  global_pause_unchanged?: boolean;
+  errors?: string[];
+  error?: string;
+  checks?: Record<string, unknown>;
+  scheduled_post?: ScheduledPostRecord;
+}
+
+export async function runScheduledPostDryRun(
+  baseUrl: string,
+  scheduledPostId: string
+): Promise<ManualDryRunResult> {
+  return apiRequest<ManualDryRunResult>(
+    baseUrl,
+    `/automation/scheduled-posts/${encodeURIComponent(scheduledPostId)}/dry-run/`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
+}
+
+export async function fetchDashboardSummary(
+  baseUrl: string,
+  workspaceId: string
+): Promise<DashboardSummaryResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<DashboardSummaryResponse>(
+    baseUrl,
+    `/analytics/dashboard/?${qs}`,
+    { method: 'GET' }
+  );
 }
 
 export async function fetchMediaAssets(

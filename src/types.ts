@@ -420,6 +420,26 @@ export interface AutomationJobRecord {
   updated_at: string;
 }
 
+export interface ScheduledPostExecutionSummary {
+  mode:
+    | 'live_published'
+    | 'simulated_dry_run'
+    | 'dry_run_pending'
+    | 'live_pending'
+    | 'failed'
+    | 'reconciliation_required';
+  simulated: boolean;
+  published_to_meta: boolean;
+  simulation_completed_at?: string | null;
+  last_job_id?: string | null;
+  last_job_type?: string | null;
+  last_job_status?: string | null;
+  last_job_error?: string;
+  requires_reconciliation?: boolean;
+  telegram_notified?: boolean;
+  checks?: Record<string, unknown> | null;
+}
+
 export interface ScheduledPostRecord {
   id: string;
   workspace: string;
@@ -438,8 +458,29 @@ export interface ScheduledPostRecord {
   status: string;
   skip_reason?: string;
   is_dry_run: boolean;
+  execution_summary?: ScheduledPostExecutionSummary;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface DashboardSummaryResponse {
+  workspace: string;
+  preview_mode: boolean;
+  active_products: number;
+  networks_connected: number;
+  posts_published_today: number;
+  live_published_total: number;
+  dry_run_simulations_today: number;
+  dry_run_simulations_total: number;
+  scheduled_posts: number;
+  reconciliation_required: number;
+  rendered_reels: number;
+  failed_jobs: number;
+  outbound_link_clicks_local: number;
+  reported_clicks_merchant: number | string;
+  reported_conversions: number;
+  pending_commissions: string;
+  confirmed_commissions: string;
 }
 
 export interface MusicStyleOption {

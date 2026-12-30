@@ -90,7 +90,19 @@ export function AnalyticsView({
       'job_type' in j ? j.job_type : j.jobType;
 
     const renderJobs = activeJobs.filter((j) => getType(j).includes('render'));
-    const publishJobs = activeJobs.filter((j) => getType(j).includes('publish'));
+    const publishJobs = activeJobs.filter((j) => getType(j) === 'publish_post');
+    const simulatedDryRunCount = publishJobs.filter(
+      (j) =>
+        'payload' in j &&
+        getStatus(j) === 'completed' &&
+        Boolean((j.payload as Record<string, unknown> | undefined)?.simulated)
+    ).length;
+    const livePublishedJobs = publishJobs.filter(
+      (j) =>
+        'payload' in j &&
+        getStatus(j) === 'completed' &&
+        Boolean((j.payload as Record<string, unknown> | undefined)?.published_to_meta)
+    ).length;
     const calcRate = (list: typeof activeJobs) => {
       if (!list.length) return null;
       const done = list.filter((j) => getStatus(j) === 'completed').length;
@@ -109,6 +121,8 @@ export function AnalyticsView({
       renderTotal: renderJobs.length,
       publishRate: calcRate(publishJobs),
       publishTotal: publishJobs.length,
+      simulatedDryRunCount,
+      livePublishedJobs,
       byStatus: byStatus.filter((x) => x.count > 0),
     };
   }, [activeJobs]);
@@ -229,9 +243,9 @@ export function AnalyticsView({
           tone="blue"
         />
         <StatCard
-          label="Publishing success rate"
-          value={jobMetrics.publishRate === null ? 'No jobs' : `${jobMetrics.publishRate}%`}
-          sub={`${jobMetrics.publishTotal} publish job(s)`}
+          label="Live / Simulated publishes"
+          value={`${jobMetrics.livePublishedJobs} / ${jobMetrics.simulatedDryRunCount}`}
+          sub={`${jobMetrics.publishTotal} publish job(s) · DRY_RUN separated`}
           tone="violet"
         />
         <StatCard
