@@ -41,18 +41,56 @@ interface ContentStudioProps {
   workspace: WorkspaceConfig;
   products: Product[];
   drafts: ContentDraft[];
+  liveWorkspaceId?: string | null;
+  onNavigate?: (route: AppRoute) => void;
   onSaveDraft: (draft: ContentDraft) => void;
   onApproveDraft: (id: string) => void;
 }
 
-export function ContentStudioView({ workspace, products, drafts, onSaveDraft, onApproveDraft }: ContentStudioProps) {
-  const [productId, setProductId] = useState(products[0]?.id || '');
+export function ContentStudioView({
+  workspace,
+  products,
+  drafts,
+  liveWorkspaceId,
+  onNavigate,
+  onSaveDraft,
+  onApproveDraft,
+}: ContentStudioProps) {
+  const baseUrl = workspace.apiBaseUrl;
+  const isLive = Boolean(liveWorkspaceId && baseUrl);
+
+  const liveProductsQuery = useQuery({
+    queryKey: ['workspace-products', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceProducts(baseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveDraftsQuery = useQuery({
+    queryKey: ['workspace-drafts', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceDrafts(baseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
+  const activeDrafts = isLive ? (liveDraftsQuery.data ?? []) : drafts;
+
+  const [productId, setProductId] = useState('');
   const [language, setLanguage] = useState<'ta' | 'en'>('ta');
   const [caption, setCaption] = useState('');
   const [narration, setNarration] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
 
-  const selectedProduct = products.find((p) => p.id === productId) || products[0];
+  useEffect(() => {
+    if (activeProducts.length === 0) {
+      if (productId) setProductId('');
+      return;
+    }
+    if (!activeProducts.some((p) => p.id === productId)) {
+      setProductId(activeProducts[0].id);
+    }
+  }, [activeProducts, productId]);
+
+  const selectedProduct = activeProducts.find((p) => p.id === productId) || activeProducts[0];
   const taCheck = language === 'ta' ? validateTamilScript(narration || caption) : null;
 
   const generateDraftFromFacts = () => {
@@ -120,6 +158,43 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
         subtitle="Generates original copy strictly from verified product facts with automatic affiliate disclosures and Tamil script validation."
       />
 
+      {isLive && liveProductsQuery.isLoading && (
+        <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1527] text-xs text-slate-500 dark:text-slate-400">
+          Loading persisted workspace products from Django...
+        </div>
+      )}
+
+      {isLive && liveProductsQuery.isError && (
+        <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+          <span>
+            {liveProductsQuery.error instanceof Error
+              ? liveProductsQuery.error.message
+              : 'Unable to load workspace products.'}
+          </span>
+          <button
+            onClick={() => liveProductsQuery.refetch()}
+            className="inline-flex items-center gap-1 font-semibold underline shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Retry
+          </button>
+        </div>
+      )}
+
+      {isLive && !liveProductsQuery.isLoading && !liveProductsQuery.isError && activeProducts.length === 0 && (
+        <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-3 flex-wrap">
+          <span>No persisted products exist in this workspace yet. Add a product in Product Catalog first.</span>
+          {onNavigate && (
+            <button
+              onClick={() => onNavigate('catalog')}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+            >
+              Go to Product Catalog
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -128,11 +203,18 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
               <select
                 value={productId}
                 onChange={(e) => setProductId(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                disabled={activeProducts.length === 0}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-60"
               >
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>{p.title}</option>
-                ))}
+                {activeProducts.length === 0 ? (
+                  <option value="">No products available</option>
+                ) : (
+                  activeProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title} ({p.status})
+                    </option>
+                  ))
+                )}
               </select>
             </div>
             <div>
@@ -157,7 +239,8 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
 
           <button
             onClick={generateDraftFromFacts}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-purple-600 hover:bg-purple-500 text-white"
+            disabled={!selectedProduct}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-purple-600 hover:bg-purple-500 text-white disabled:opacity-50"
           >
             <Sparkles className="w-3.5 h-3.5" />
             Draft Verified Copy
@@ -202,7 +285,11 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
           {notice && <p className="text-xs text-slate-500 dark:text-slate-400">{notice}</p>}
 
           <div className="flex justify-end">
-            <button onClick={handleSave} className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white">
+            <button
+              onClick={handleSave}
+              disabled={!selectedProduct}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+            >
               Save Draft for Review
             </button>
           </div>
@@ -221,27 +308,33 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
           </div>
 
           <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
-            <h2 className="text-sm font-semibold">Saved drafts ({drafts.length})</h2>
-            <div className="divide-y divide-slate-200 dark:divide-slate-800/60">
-              {drafts.map((d) => (
-                <div key={d.id} className="py-3 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold truncate">{d.productTitle}</span>
-                    <span className="text-[11px] uppercase text-slate-500">{d.language} · {d.status}</span>
+            <h2 className="text-sm font-semibold">Saved drafts ({activeDrafts.length})</h2>
+            {isLive && liveDraftsQuery.isLoading ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">Loading workspace drafts...</p>
+            ) : activeDrafts.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">No drafts saved in this workspace yet.</p>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                {activeDrafts.map((d) => (
+                  <div key={d.id} className="py-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold truncate">{d.productTitle}</span>
+                      <span className="text-[11px] uppercase text-slate-500">{d.language} · {d.status}</span>
+                    </div>
+                    <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-3">{d.shortCaption}</p>
+                    {d.status !== 'approved' && (
+                      <button
+                        onClick={() => onApproveDraft(d.id)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Approve draft
+                      </button>
+                    )}
                   </div>
-                  <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-3">{d.shortCaption}</p>
-                  {d.status !== 'approved' && (
-                    <button
-                      onClick={() => onApproveDraft(d.id)}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      Approve draft
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -401,8 +494,8 @@ export function MediaStudioView({
     },
   });
 
-  const activeProducts = isLive && liveProductsQuery.data ? liveProductsQuery.data : products;
-  const activeDrafts = isLive && liveDraftsQuery.data ? liveDraftsQuery.data : drafts;
+  const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
+  const activeDrafts = isLive ? (liveDraftsQuery.data ?? []) : drafts;
   const mediaAssets: MediaAssetRecord[] = assetsQuery.data ?? [];
   const videoProjects: VideoProjectRecord[] = projectsQuery.data ?? [];
   const renderJobs: AutomationJobRecord[] = useMemo(
@@ -414,7 +507,11 @@ export function MediaStudioView({
   );
 
   useEffect(() => {
-    if (activeProducts.length > 0 && !activeProducts.some((p) => p.id === productId)) {
+    if (activeProducts.length === 0) {
+      if (productId) setProductId('');
+      return;
+    }
+    if (!activeProducts.some((p) => p.id === productId)) {
       setProductId(activeProducts[0].id);
     }
   }, [activeProducts, productId]);
@@ -856,6 +953,43 @@ export function MediaStudioView({
         </div>
       )}
 
+      {isLive && liveProductsQuery.isLoading && (
+        <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1527] text-xs text-slate-500 dark:text-slate-400">
+          Loading persisted workspace products from Django...
+        </div>
+      )}
+
+      {isLive && liveProductsQuery.isError && (
+        <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3">
+          <span>
+            {liveProductsQuery.error instanceof Error
+              ? liveProductsQuery.error.message
+              : 'Unable to load workspace products.'}
+          </span>
+          <button
+            onClick={() => liveProductsQuery.refetch()}
+            className="inline-flex items-center gap-1 font-semibold underline shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Retry
+          </button>
+        </div>
+      )}
+
+      {isLive && !liveProductsQuery.isLoading && !liveProductsQuery.isError && activeProducts.length === 0 && (
+        <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-center justify-between gap-3 flex-wrap">
+          <span>No persisted products exist in this workspace yet. Add a product in Product Catalog to generate images or Reels.</span>
+          {onNavigate && (
+            <button
+              onClick={() => onNavigate('catalog')}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+            >
+              Go to Product Catalog
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 space-y-4">
           {/* Graphic configuration */}
@@ -866,13 +1000,18 @@ export function MediaStudioView({
               <select
                 value={productId}
                 onChange={(e) => setProductId(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                disabled={activeProducts.length === 0}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-60"
               >
-                {activeProducts.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.title}
-                  </option>
-                ))}
+                {activeProducts.length === 0 ? (
+                  <option value="">No products available</option>
+                ) : (
+                  activeProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title} ({p.status})
+                    </option>
+                  ))
+                )}
               </select>
             </div>
             {productDrafts.length > 0 && (

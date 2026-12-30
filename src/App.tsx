@@ -433,6 +433,8 @@ function AffiliatePilotShell() {
               workspace={workspace}
               products={products}
               drafts={drafts}
+              liveWorkspaceId={liveWorkspaceId}
+              onNavigate={navigate}
               onSaveDraft={(d) => setDrafts((prev) => [d, ...prev])}
               onApproveDraft={(id) =>
                 setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, status: 'approved' } : d)))
@@ -513,6 +515,11 @@ function AffiliatePilotShell() {
                   name: workspaces[0]?.name || prev.name,
                   dataMode: 'production',
                 }));
+                queryClient.invalidateQueries({ queryKey: ['workspace-products'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
                 notify(`Connected to Django workspace: ${workspaces[0]?.name || email}`);
               }}
               onSelectLiveWorkspace={(id) => {
@@ -521,12 +528,22 @@ function AffiliatePilotShell() {
                 if (chosen) {
                   setWorkspace((prev) => ({ ...prev, name: chosen.name }));
                 }
+                queryClient.invalidateQueries({ queryKey: ['workspace-products'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
               }}
               onLiveSignOut={() => {
                 setAccessToken(null);
                 setLiveWorkspaces([]);
                 setLiveWorkspaceId(null);
                 setWorkspace((prev) => ({ ...prev, dataMode: 'preview' }));
+                queryClient.removeQueries({ queryKey: ['workspace-products'] });
+                queryClient.removeQueries({ queryKey: ['workspace-drafts'] });
+                queryClient.removeQueries({ queryKey: ['workspace-media-assets'] });
+                queryClient.removeQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.removeQueries({ queryKey: ['workspace-render-jobs'] });
                 notify('Signed out of Django API session.');
               }}
             />

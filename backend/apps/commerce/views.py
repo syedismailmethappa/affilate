@@ -68,6 +68,8 @@ class ProductViewSet(viewsets.ModelViewSet):
     ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
     def get_queryset(self):
+        from django.db.models import Q
+
         qs = (
             Product.objects.filter(
                 workspace__memberships__user=self.request.user,
@@ -86,25 +88,63 @@ class ProductViewSet(viewsets.ModelViewSet):
         status_param = self.request.query_params.get("status")
         if status_param:
             qs = qs.filter(status=status_param)
-        search = self.request.query_params.get("q")
+        search = (self.request.query_params.get("q") or "").strip()
         if search:
-            qs = qs.filter(title__icontains=search) | qs.filter(merchant__icontains=search)
-        return qs
+            qs = qs.filter(Q(title__icontains=search) | Q(merchant__icontains=search))
+        return qs.order_by("-created_at")
 
-    def _require_editor(self, request, workspace_id: str):
+    def _require_editor(self, request, workspace_id: str, message: str | None = None):
         from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         role = get_workspace_role(request.user, workspace_id)
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
             return Response(
-                {"detail": "Editor, admin, or owner role is required to manage product media."},
+                {"detail": message or "Editor, admin, or owner role is required to manage products."},
                 status=status.HTTP_403_FORBIDDEN,
             )
         return None
 
+    def perform_create(self, serializer):
+        from rest_framework.exceptions import PermissionDenied, ValidationError
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        workspace = serializer.validated_data.get("workspace")
+        if not workspace:
+            raise ValidationError({"workspace": "Active workspace ID is required."})
+        role = get_workspace_role(self.request.user, str(workspace.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Editor, admin, or owner role is required to create products.")
+        # Allowed regardless of DRY_RUN or workspace.global_pause (publishing safeguards do not block catalog CRUD).
+        serializer.save()
+
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        instance = serializer.instance
+        target_workspace = serializer.validated_data.get("workspace") or instance.workspace
+        if str(target_workspace.id) != str(instance.workspace_id):
+            raise PermissionDenied("Moving a product to another workspace is not permitted.")
+        role = get_workspace_role(self.request.user, str(instance.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Editor, admin, or owner role is required to update products.")
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import PermissionDenied
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        role = get_workspace_role(self.request.user, str(instance.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Editor, admin, or owner role is required to delete products.")
+        instance.delete()
+
     @action(detail=True, methods=["post"])
     def verify(self, request, pk=None):
         product = self.get_object()
+        perm_err = self._require_editor(request, str(product.workspace_id))
+        if perm_err:
+            return perm_err
         product.verified_at = timezone.now()
         product.save(update_fields=["verified_at"])
         ProductPriceHistory.objects.create(
@@ -115,6 +155,18 @@ class ProductViewSet(viewsets.ModelViewSet):
             availability=product.availability,
             source="manual_verification",
         )
+        return Response(ProductSerializer(product).data)
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        product = self.get_object()
+        perm_err = self._require_editor(request, str(product.workspace_id))
+        if perm_err:
+            return perm_err
+        product.status = Product.Status.APPROVED
+        if not product.verified_at:
+            product.verified_at = timezone.now()
+        product.save(update_fields=["status", "verified_at", "updated_at"])
         return Response(ProductSerializer(product).data)
 
     @action(detail=True, methods=["post"], url_path="upload-media")
@@ -325,6 +377,9 @@ class ProductViewSet(viewsets.ModelViewSet):
         ).first()
         if not workspace:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        perm_err = self._require_editor(request, str(workspace.id))
+        if perm_err:
+            return perm_err
         network, _ = AffiliateNetwork.objects.get_or_create(
             slug=network_slug, defaults={"name": network_slug.title()}
         )

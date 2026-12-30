@@ -70,6 +70,25 @@ export async function probeDjangoBackend(baseUrl: string): Promise<HealthProbeRe
   }
 }
 
+function formatApiErrorPayload(payload: unknown, fallback: string): string {
+  if (!payload || typeof payload !== 'object') return fallback;
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim();
+  if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+  const parts: string[] = [];
+  for (const [field, value] of Object.entries(obj)) {
+    if (Array.isArray(value)) {
+      const joined = value.map((v) => String(v)).filter(Boolean).join(' ');
+      if (joined) {
+        parts.push(field === 'non_field_errors' ? joined : `${field.replace(/_/g, ' ')}: ${joined}`);
+      }
+    } else if (typeof value === 'string' && value.trim()) {
+      parts.push(field === 'non_field_errors' ? value.trim() : `${field.replace(/_/g, ' ')}: ${value.trim()}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' | ') : fallback;
+}
+
 export async function apiRequest<T>(
   baseUrl: string,
   path: string,
@@ -85,15 +104,20 @@ export async function apiRequest<T>(
   const res = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, { ...options, headers });
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
+    let payload: unknown = undefined;
     try {
-      const payload = await res.json();
-      message = payload.detail || payload.message || message;
+      payload = await res.json();
+      message = formatApiErrorPayload(payload, message);
     } catch {
       // keep fallback
     }
     const err = new Error(message) as Error & { status?: number; payload?: unknown };
     err.status = res.status;
+    err.payload = payload;
     throw err;
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return res.json() as Promise<T>;
 }
@@ -279,8 +303,16 @@ function unwrapList<T>(payload: T[] | { results?: T[] }): T[] {
   return Array.isArray(payload) ? payload : payload?.results ?? [];
 }
 
+interface PaginatedResponse<T> {
+  count?: number;
+  next?: string | null;
+  previous?: string | null;
+  results?: T[];
+}
+
 interface RawProduct {
   id: string;
+  workspace?: string;
   title: string;
   merchant: string;
   category: string;
@@ -295,11 +327,13 @@ interface RawProduct {
   verified_at?: string | null;
   offer_expires_at?: string | null;
   network_name?: string;
+  network_slug_display?: string;
   status?: Product['status'];
   is_favorite?: boolean;
   merchant_restricted?: boolean;
   is_price_authorized?: boolean;
   public_price_display?: string;
+  is_preview_fixture?: boolean;
   media_items?: ProductMediaItem[];
 }
 
@@ -323,8 +357,10 @@ export function mapApiProduct(raw: RawProduct): Product {
     imageRights: primary?.rights_status ?? 'unverified',
     verifiedAt: raw.verified_at ?? undefined,
     offerExpiresAt: raw.offer_expires_at ?? undefined,
-    networkSlug: (raw.network_name || 'direct').toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-    networkName: raw.network_name || 'Authorized Catalog',
+    networkSlug:
+      raw.network_slug_display ||
+      (raw.network_name || 'custom').toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+    networkName: raw.network_name || 'Manual Entry',
     status: raw.status || 'draft',
     favorite: Boolean(raw.is_favorite),
     merchantRestricted: Boolean(raw.merchant_restricted),
@@ -384,13 +420,126 @@ export function mapApiDraft(raw: RawDraft): ContentDraft {
 }
 
 export async function fetchWorkspaceProducts(baseUrl: string, workspaceId: string): Promise<Product[]> {
-  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
-  const payload = await apiRequest<RawProduct[] | { results?: RawProduct[] }>(
+  const all: RawProduct[] = [];
+  let page = 1;
+  const maxPages = 10;
+  while (page <= maxPages) {
+    const qs = new URLSearchParams({ workspace: workspaceId, page: String(page) }).toString();
+    const payload = await apiRequest<RawProduct[] | PaginatedResponse<RawProduct>>(
+      baseUrl,
+      `/commerce/products/?${qs}`,
+      { method: 'GET' }
+    );
+    if (Array.isArray(payload)) {
+      all.push(...payload);
+      break;
+    }
+    const pageRows = Array.isArray(payload?.results) ? payload.results : [];
+    all.push(...pageRows);
+    if (!payload?.next || pageRows.length === 0) break;
+    page += 1;
+  }
+  return all.map(mapApiProduct);
+}
+
+export interface ProductWritePayload {
+  workspace: string;
+  network_slug?: string;
+  title: string;
+  merchant: string;
+  category: Product['category'];
+  description?: string;
+  current_price: number;
+  original_price?: number | null;
+  currency?: string;
+  availability?: Product['availability'];
+  source_url: string;
+  affiliate_url: string;
+  status?: Product['status'];
+  is_favorite?: boolean;
+}
+
+export async function createWorkspaceProduct(
+  baseUrl: string,
+  payload: ProductWritePayload
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(baseUrl, '/commerce/products/', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...payload,
+      network_slug: payload.network_slug || 'custom',
+      currency: payload.currency || 'INR',
+      availability: payload.availability || 'in_stock',
+      status: payload.status || 'draft',
+      original_price: payload.original_price ?? null,
+    }),
+  });
+  return mapApiProduct(raw);
+}
+
+export async function updateWorkspaceProduct(
+  baseUrl: string,
+  productId: string,
+  payload: Partial<ProductWritePayload>
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(
     baseUrl,
-    `/commerce/products/?${qs}`,
-    { method: 'GET' }
+    `/commerce/products/${encodeURIComponent(productId)}/`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
   );
-  return unwrapList(payload).map(mapApiProduct);
+  return mapApiProduct(raw);
+}
+
+export async function deleteWorkspaceProduct(
+  baseUrl: string,
+  productId: string
+): Promise<void> {
+  await apiRequest<void>(baseUrl, `/commerce/products/${encodeURIComponent(productId)}/`, {
+    method: 'DELETE',
+  });
+}
+
+export async function verifyWorkspaceProduct(
+  baseUrl: string,
+  productId: string
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(
+    baseUrl,
+    `/commerce/products/${encodeURIComponent(productId)}/verify/`,
+    { method: 'POST' }
+  );
+  return mapApiProduct(raw);
+}
+
+export async function approveWorkspaceProduct(
+  baseUrl: string,
+  productId: string
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(
+    baseUrl,
+    `/commerce/products/${encodeURIComponent(productId)}/approve/`,
+    { method: 'POST' }
+  );
+  return mapApiProduct(raw);
+}
+
+export async function importWorkspaceProductsCsv(
+  baseUrl: string,
+  workspaceId: string,
+  file: File,
+  networkSlug = 'custom'
+): Promise<{ created?: number; updated?: number; skipped?: number; errors?: string[] }> {
+  const formData = new FormData();
+  formData.append('workspace', workspaceId);
+  formData.append('file', file);
+  formData.append('network_slug', networkSlug);
+  return apiRequest(baseUrl, '/commerce/products/import-csv/', {
+    method: 'POST',
+    body: formData,
+  });
 }
 
 export async function uploadProductMedia(

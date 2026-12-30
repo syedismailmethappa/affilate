@@ -99,7 +99,14 @@ class ProductPriceHistorySerializer(serializers.ModelSerializer):
 
 
 class ProductSerializer(serializers.ModelSerializer):
+    network = serializers.PrimaryKeyRelatedField(
+        queryset=AffiliateNetwork.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    network_slug = serializers.CharField(write_only=True, required=False, allow_blank=True)
     network_name = serializers.CharField(source="network.name", read_only=True)
+    network_slug_display = serializers.CharField(source="network.slug", read_only=True)
     media_items = ProductMediaSerializer(many=True, read_only=True)
     is_offer_expired = serializers.BooleanField(read_only=True)
     is_amazon_product = serializers.BooleanField(read_only=True)
@@ -112,6 +119,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "id",
             "workspace",
             "network",
+            "network_slug",
+            "network_slug_display",
             "network_name",
             "account",
             "external_sku",
@@ -148,15 +157,89 @@ class ProductSerializer(serializers.ModelSerializer):
             "is_amazon_product",
             "is_price_authorized",
             "public_price_display",
+            "is_preview_fixture",
             "created_at",
             "updated_at",
         ]
+
+    def validate_title(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Product title is required.")
+        return cleaned
+
+    def validate_merchant(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Merchant name is required.")
+        return cleaned
+
+    def validate_current_price(self, value):
+        if value is None or value <= 0:
+            raise serializers.ValidationError("Current price must be greater than zero.")
+        return value
 
     def validate_source_url(self, value):
         return validate_safe_external_url(value, resolve_dns=False)
 
     def validate_affiliate_url(self, value):
         return validate_safe_external_url(value, resolve_dns=False)
+
+    def validate(self, attrs):
+        current_price = attrs.get("current_price")
+        if current_price is None and self.instance is not None:
+            current_price = self.instance.current_price
+        original_price = attrs.get("original_price")
+        if original_price is not None and current_price is not None and original_price < current_price:
+            raise serializers.ValidationError(
+                {"original_price": "Original price cannot be lower than the current price."}
+            )
+        # Disallow attaching an AffiliateAccount that belongs to a different workspace.
+        account = attrs.get("account")
+        workspace = attrs.get("workspace") or (self.instance.workspace if self.instance else None)
+        if account and workspace and account.workspace_id != workspace.id:
+            raise serializers.ValidationError(
+                {"account": "Selected affiliate account does not belong to this workspace."}
+            )
+        return attrs
+
+    def _resolve_network(self, validated_data):
+        raw_slug = (validated_data.pop("network_slug", "") or "").strip().lower()
+        network = validated_data.get("network")
+        if network is not None:
+            return network
+        slug = raw_slug or "custom"
+        default_names = {
+            "custom": "Manual Entry",
+            "amazon": "Amazon Associates",
+            "flipkart": "Flipkart Affiliate",
+            "cuelinks": "Cuelinks",
+            "vcommission": "vCommission",
+            "earnkart": "EarnKaro",
+        }
+        # Only create safe slug values
+        import re
+
+        safe_slug = re.sub(r"[^a-z0-9_-]", "", slug)[:64] or "custom"
+        network, _ = AffiliateNetwork.objects.get_or_create(
+            slug=safe_slug,
+            defaults={"name": default_names.get(safe_slug, safe_slug.replace("_", " ").title())},
+        )
+        return network
+
+    def create(self, validated_data):
+        validated_data["network"] = self._resolve_network(validated_data)
+        validated_data["is_preview_fixture"] = False
+        validated_data.setdefault("status", Product.Status.DRAFT)
+        # Never mark manual original_price as verified automatically on create.
+        validated_data["original_price_verified"] = False
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        if "network_slug" in validated_data or ("network" in validated_data and validated_data["network"] is None):
+            validated_data["network"] = self._resolve_network(validated_data)
+        validated_data.pop("is_preview_fixture", None)
+        return super().update(instance, validated_data)
 
 
 class AffiliateLinkSerializer(serializers.ModelSerializer):

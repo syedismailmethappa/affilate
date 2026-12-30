@@ -1,14 +1,37 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, ImagePlus, Plus, Search, ShieldCheck, Star, Trash2, Upload, X } from 'lucide-react';
+import {
+  Check,
+  ImagePlus,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Star,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { AffiliateNetworkAccount, MediaRightsStatus, Product, ProductCategory } from '../types';
 import {
+  approveWorkspaceProduct,
+  createWorkspaceProduct,
   deleteProductMedia,
+  deleteWorkspaceProduct,
   fetchWorkspaceProducts,
+  importWorkspaceProductsCsv,
   setPrimaryProductMedia,
+  updateWorkspaceProduct,
   uploadProductMedia,
+  verifyWorkspaceProduct,
 } from '../lib/api';
-import { formatCurrency, isSafeHttpUrl } from '../lib/validators';
+import {
+  formatCurrency,
+  getPublicPriceLabel,
+  isProductPriceRestricted,
+  isSafeHttpUrl,
+} from '../lib/validators';
 import { PageHeader, SafeImage } from './ui';
 
 interface CatalogProps {
@@ -51,12 +74,20 @@ export function ProductCatalogView({
   onVerifyProduct,
 }: CatalogProps) {
   const queryClient = useQueryClient();
+  const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
+
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'recent' | 'price_asc' | 'price_desc'>('recent');
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
   const [showCsvModal, setShowCsvModal] = useState(false);
-  const [csvFeedback, setCsvFeedback] = useState<string | null>(null);
+  const [csvFeedback, setCsvFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [csvBusy, setCsvBusy] = useState(false);
+  const [catalogBanner, setCatalogBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Media management modal state
   const [mediaProductId, setMediaProductId] = useState<string | null>(null);
@@ -73,22 +104,26 @@ export function ProductCatalogView({
   const liveProductsQuery = useQuery({
     queryKey: ['workspace-products', apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchWorkspaceProducts(apiBaseUrl!, liveWorkspaceId!),
-    enabled: Boolean(liveWorkspaceId && apiBaseUrl),
+    enabled: isLive,
   });
 
-  const activeProducts = liveWorkspaceId && liveProductsQuery.data ? liveProductsQuery.data : products;
+  // Never fall back to preview fixtures when authenticated in production mode.
+  const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
   const mediaProduct = activeProducts.find((p) => p.id === mediaProductId) ?? null;
 
-  // Manual entry form
+  // Manual entry / edit form
   const [title, setTitle] = useState('');
   const [merchant, setMerchant] = useState('');
+  const [networkSlug, setNetworkSlug] = useState('custom');
   const [price, setPrice] = useState('');
   const [origPrice, setOrigPrice] = useState('');
   const [cat, setCat] = useState<ProductCategory>('electronics');
+  const [availability, setAvailability] = useState<Product['availability']>('in_stock');
   const [sourceUrl, setSourceUrl] = useState('');
   const [affiliateUrl, setAffiliateUrl] = useState('');
   const [description, setDescription] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [formBusy, setFormBusy] = useState(false);
 
   const filtered = useMemo(() => {
     let list = activeProducts.filter((p) => {
@@ -96,6 +131,7 @@ export function ProductCatalogView({
         return false;
       }
       if (category !== 'all' && p.category !== category) return false;
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
       if (query.trim()) {
         const q = query.toLowerCase();
         return p.title.toLowerCase().includes(q) || p.merchant.toLowerCase().includes(q);
@@ -105,11 +141,52 @@ export function ProductCatalogView({
     if (sortBy === 'price_asc') list = [...list].sort((a, b) => a.currentPrice - b.currentPrice);
     if (sortBy === 'price_desc') list = [...list].sort((a, b) => b.currentPrice - a.currentPrice);
     return list;
-  }, [activeProducts, mode, category, query, sortBy]);
+  }, [activeProducts, mode, category, statusFilter, query, sortBy]);
+
+  const invalidateProductsCache = () => {
+    queryClient.invalidateQueries({ queryKey: ['workspace-products', apiBaseUrl, liveWorkspaceId] });
+    queryClient.invalidateQueries({ queryKey: ['workspace-products'] });
+  };
 
   const syncUpdatedProduct = (updated: Product) => {
-    queryClient.invalidateQueries({ queryKey: ['workspace-products', apiBaseUrl, liveWorkspaceId] });
+    invalidateProductsCache();
     onProductUpdated?.(updated);
+  };
+
+  const resetProductForm = () => {
+    setEditingProductId(null);
+    setTitle('');
+    setMerchant('');
+    setNetworkSlug('custom');
+    setPrice('');
+    setOrigPrice('');
+    setCat('electronics');
+    setAvailability('in_stock');
+    setSourceUrl('');
+    setAffiliateUrl('');
+    setDescription('');
+    setFormError(null);
+  };
+
+  const openAddModal = () => {
+    resetProductForm();
+    setShowAddModal(true);
+  };
+
+  const openEditModal = (product: Product) => {
+    setEditingProductId(product.id);
+    setTitle(product.title);
+    setMerchant(product.merchant);
+    setNetworkSlug(product.networkSlug || 'custom');
+    setPrice(String(product.currentPrice));
+    setOrigPrice(product.originalPrice != null ? String(product.originalPrice) : '');
+    setCat(product.category);
+    setAvailability(product.availability);
+    setSourceUrl(product.sourceUrl);
+    setAffiliateUrl(product.affiliateUrl);
+    setDescription(product.description);
+    setFormError(null);
+    setShowAddModal(true);
   };
 
   const handleOpenMedia = (productId: string) => {
@@ -127,7 +204,7 @@ export function ProductCatalogView({
   const handleUploadMedia = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mediaProduct) return;
-    if (!liveWorkspaceId || !apiBaseUrl) {
+    if (!isLive) {
       setMediaFeedback({
         kind: 'err',
         text: 'Sign in to a Django workspace in Integrations to upload permitted images to Cloudinary.',
@@ -163,7 +240,7 @@ export function ProductCatalogView({
       formData.append('allow_modification', String(allowModification));
       formData.append('is_primary', String(setAsPrimary));
 
-      const res = await uploadProductMedia(apiBaseUrl, mediaProduct.id, formData);
+      const res = await uploadProductMedia(apiBaseUrl!, mediaProduct.id, formData);
       syncUpdatedProduct(res.product);
       setMediaFile(null);
       setMediaSource('');
@@ -220,7 +297,7 @@ export function ProductCatalogView({
     }
   };
 
-  const handleManualSubmit = (e: React.FormEvent) => {
+  const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
     const numericPrice = Number(price);
@@ -232,53 +309,211 @@ export function ProductCatalogView({
       setFormError('Source URL and affiliate URL must use http:// or https://.');
       return;
     }
-    const parsedOrig = origPrice ? Number(origPrice) : undefined;
+    const parsedOrig = origPrice.trim() ? Number(origPrice) : null;
+    if (parsedOrig !== null && (Number.isNaN(parsedOrig) || parsedOrig < numericPrice)) {
+      setFormError('Original price must be a valid number greater than or equal to the current price.');
+      return;
+    }
+
+    if (isLive) {
+      setFormBusy(true);
+      setCatalogBanner(null);
+      try {
+        const payload = {
+          workspace: liveWorkspaceId!,
+          network_slug: networkSlug || 'custom',
+          title: title.trim(),
+          merchant: merchant.trim(),
+          category: cat,
+          description: description.trim() || '',
+          current_price: numericPrice,
+          original_price: parsedOrig,
+          currency: 'INR',
+          availability,
+          source_url: sourceUrl.trim(),
+          affiliate_url: affiliateUrl.trim(),
+        };
+        const saved = editingProductId
+          ? await updateWorkspaceProduct(apiBaseUrl!, editingProductId, payload)
+          : await createWorkspaceProduct(apiBaseUrl!, { ...payload, status: 'draft' });
+
+        syncUpdatedProduct(saved);
+        await liveProductsQuery.refetch();
+        const msg = editingProductId
+          ? `Updated "${saved.title}" in workspace catalog.`
+          : `Saved "${saved.title}" as draft in workspace catalog.`;
+        setCatalogBanner({ kind: 'ok', text: msg });
+        onNotify?.(msg);
+        resetProductForm();
+        setShowAddModal(false);
+      } catch (err) {
+        // Keep the modal OPEN so the user can see and fix backend validation errors.
+        const msg = err instanceof Error ? err.message : 'Unable to save product to Django API.';
+        setFormError(msg);
+      } finally {
+        setFormBusy(false);
+      }
+      return;
+    }
+
+    // Preview Mode only (unauthenticated local session)
     const newProduct: Product = {
-      id: `prod-${Date.now()}`,
+      id: editingProductId || `prod-${Date.now()}`,
       title: title.trim(),
       merchant: merchant.trim(),
       category: cat,
-      description: description.trim() || 'User-provided verified catalog entry.',
+      description: description.trim() || 'Preview-only manual catalog entry.',
       currentPrice: numericPrice,
-      originalPrice: parsedOrig && parsedOrig >= numericPrice ? parsedOrig : undefined,
+      originalPrice: parsedOrig ?? undefined,
       originalPriceVerified: false,
       currency: 'INR',
-      availability: 'in_stock',
+      availability,
       sourceUrl: sourceUrl.trim(),
       affiliateUrl: affiliateUrl.trim(),
       imageRights: 'unverified',
-      networkSlug: 'custom',
-      networkName: 'Manual Entry',
+      networkSlug: networkSlug || 'custom',
+      networkName: 'Manual Entry (Preview)',
       status: 'draft',
       favorite: false,
       merchantRestricted: false,
     };
-    onAddProduct(newProduct);
-    setTitle('');
-    setMerchant('');
-    setPrice('');
-    setOrigPrice('');
-    setSourceUrl('');
-    setAffiliateUrl('');
-    setDescription('');
+    if (editingProductId) {
+      onProductUpdated?.(newProduct);
+    } else {
+      onAddProduct(newProduct);
+    }
+    setCatalogBanner({
+      kind: 'ok',
+      text: `Saved "${newProduct.title}" in Preview Mode only. Sign in via Integrations to persist to Neon PostgreSQL.`,
+    });
+    resetProductForm();
     setShowAddModal(false);
+  };
+
+  const handleToggleFavoriteAction = async (product: Product) => {
+    if (!isLive) {
+      onToggleFavorite(product.id);
+      return;
+    }
+    setActionBusyId(product.id);
+    setCatalogBanner(null);
+    try {
+      const updated = await updateWorkspaceProduct(apiBaseUrl!, product.id, {
+        is_favorite: !product.favorite,
+      });
+      syncUpdatedProduct(updated);
+    } catch (err) {
+      setCatalogBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update favorite status.',
+      });
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleVerifyAction = async (product: Product) => {
+    if (!isLive) {
+      onVerifyProduct(product.id);
+      return;
+    }
+    setActionBusyId(product.id);
+    setCatalogBanner(null);
+    try {
+      const updated = await verifyWorkspaceProduct(apiBaseUrl!, product.id);
+      syncUpdatedProduct(updated);
+      setCatalogBanner({ kind: 'ok', text: `Verified "${updated.title}" timestamp recorded.` });
+      onNotify?.('Product verification timestamp saved.');
+    } catch (err) {
+      setCatalogBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to verify product.',
+      });
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleApproveAction = async (product: Product) => {
+    if (!isLive) {
+      onApproveProduct(product.id);
+      return;
+    }
+    setActionBusyId(product.id);
+    setCatalogBanner(null);
+    try {
+      const updated = await approveWorkspaceProduct(apiBaseUrl!, product.id);
+      syncUpdatedProduct(updated);
+      setCatalogBanner({ kind: 'ok', text: `Approved "${updated.title}" for catalog and studio use.` });
+      onNotify?.('Product approved.');
+    } catch (err) {
+      setCatalogBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to approve product.',
+      });
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleDeleteAction = async (product: Product) => {
+    if (!isLive) return;
+    setActionBusyId(product.id);
+    setCatalogBanner(null);
+    try {
+      await deleteWorkspaceProduct(apiBaseUrl!, product.id);
+      setConfirmDeleteId(null);
+      invalidateProductsCache();
+      setCatalogBanner({ kind: 'ok', text: `Deleted "${product.title}" from workspace catalog.` });
+      onNotify?.('Product deleted.');
+    } catch (err) {
+      setCatalogBanner({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to delete product.',
+      });
+    } finally {
+      setActionBusyId(null);
+    }
   };
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setCsvFeedback(null);
+
+    if (isLive) {
+      setCsvBusy(true);
+      try {
+        const summary = await importWorkspaceProductsCsv(apiBaseUrl!, liveWorkspaceId!, file, 'custom');
+        invalidateProductsCache();
+        await liveProductsQuery.refetch();
+        setCsvFeedback({
+          kind: 'ok',
+          text: `CSV imported to workspace: created ${summary.created ?? 0}, updated ${summary.updated ?? 0}, skipped ${summary.skipped ?? 0}.`,
+        });
+        onNotify?.('CSV products imported into Django catalog.');
+      } catch (err) {
+        setCsvFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'CSV import failed.',
+        });
+      } finally {
+        setCsvBusy(false);
+      }
+      return;
+    }
+
     const text = await file.text();
     const lines = text.split(/\r?\n/).filter((l) => l.trim());
     if (lines.length < 2) {
-      setCsvFeedback('CSV must include a header row and at least one product row.');
+      setCsvFeedback({ kind: 'err', text: 'CSV must include a header row and at least one product row.' });
       return;
     }
     const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
     const required = ['title', 'merchant', 'current_price', 'source_url', 'affiliate_url'];
     const missing = required.filter((r) => !headers.includes(r));
     if (missing.length > 0) {
-      setCsvFeedback(`Missing required columns: ${missing.join(', ')}`);
+      setCsvFeedback({ kind: 'err', text: `Missing required columns: ${missing.join(', ')}` });
       return;
     }
     const added: Product[] = [];
@@ -304,7 +539,7 @@ export function ProductCatalogView({
         affiliateUrl: row.affiliate_url,
         imageRights: 'unverified',
         networkSlug: 'custom',
-        networkName: 'CSV Import',
+        networkName: 'CSV Import (Preview)',
         status: 'draft',
         favorite: false,
         merchantRestricted: false,
@@ -312,9 +547,12 @@ export function ProductCatalogView({
     }
     if (added.length > 0) {
       onBulkAddProducts(added);
-      setCsvFeedback(`Imported ${added.length} draft product(s). Review rights and verify prices before approving.`);
+      setCsvFeedback({
+        kind: 'ok',
+        text: `Imported ${added.length} preview draft product(s). Sign in via Integrations to persist to Neon.`,
+      });
     } else {
-      setCsvFeedback('No valid product rows found in the uploaded CSV.');
+      setCsvFeedback({ kind: 'err', text: 'No valid product rows found in the uploaded CSV.' });
     }
   };
 
@@ -324,16 +562,29 @@ export function ProductCatalogView({
         title={mode === 'discovery' ? 'Product Discovery' : mode === 'deals' ? 'Deals & Offers' : 'Product Catalog'}
         subtitle="Only authorized feeds, official APIs, and user-provided entries. No scraping of protected catalogs."
         action={
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {isLive && (
+              <button
+                onClick={() => liveProductsQuery.refetch()}
+                disabled={liveProductsQuery.isFetching}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${liveProductsQuery.isFetching ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            )}
             <button
-              onClick={() => setShowCsvModal(true)}
+              onClick={() => {
+                setCsvFeedback(null);
+                setShowCsvModal(true);
+              }}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Upload className="w-3.5 h-3.5" />
               Import CSV
             </button>
             <button
-              onClick={() => setShowAddModal(true)}
+              onClick={openAddModal}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -342,6 +593,28 @@ export function ProductCatalogView({
           </div>
         }
       />
+
+      {!isLive && (
+        <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300">
+          Preview Mode is active — displaying local sample fixtures. Sign in to your Django workspace
+          in Integrations to view and save real products to Neon PostgreSQL.
+        </div>
+      )}
+
+      {catalogBanner && (
+        <div
+          className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border text-xs font-medium ${
+            catalogBanner.kind === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{catalogBanner.text}</span>
+          <button onClick={() => setCatalogBanner(null)} className="p-0.5 opacity-75 hover:opacity-100">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Filter Toolbar */}
       <div className="flex flex-col md:flex-row gap-3 md:items-center justify-between">
@@ -356,6 +629,18 @@ export function ProductCatalogView({
           />
         </div>
         <div className="flex items-center gap-2.5 flex-wrap">
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 capitalize"
+          >
+            <option value="all">All statuses</option>
+            <option value="draft">Draft</option>
+            <option value="approved">Approved</option>
+            <option value="paused">Paused</option>
+            <option value="expired">Expired</option>
+            <option value="unavailable">Unavailable</option>
+          </select>
           <select
             value={category}
             onChange={(e) => setCategory(e.target.value)}
@@ -380,88 +665,202 @@ export function ProductCatalogView({
         </div>
       </div>
 
-      {/* Product Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-        {filtered.map((product) => {
-          const rightsOk = ['authorized', 'licensed', 'user_owned'].includes(product.imageRights);
-          return (
-            <div
-              key={product.id}
-              className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden flex flex-col"
+      {/* Loading / Error / Empty states */}
+      {isLive && liveProductsQuery.isLoading ? (
+        <div className="p-10 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1527] text-center text-sm text-slate-500 dark:text-slate-400">
+          Loading workspace products from Django API...
+        </div>
+      ) : isLive && liveProductsQuery.isError ? (
+        <div className="p-8 rounded-xl border border-rose-500/30 bg-rose-500/10 text-center space-y-3">
+          <p className="text-sm font-medium text-rose-700 dark:text-rose-300">
+            {liveProductsQuery.error instanceof Error
+              ? liveProductsQuery.error.message
+              : 'Failed to load workspace products.'}
+          </p>
+          <button
+            onClick={() => liveProductsQuery.refetch()}
+            className="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-500"
+          >
+            Retry loading products
+          </button>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="p-10 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1527] text-center space-y-3">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {activeProducts.length === 0
+              ? isLive
+                ? 'No products saved in this workspace yet'
+                : 'No preview products available'
+              : mode === 'deals'
+                ? 'No verified deals match the current filters'
+                : 'No products match your filters'}
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            {activeProducts.length === 0
+              ? 'Click Add Product to save a draft entry directly to your workspace database, or import a CSV catalog.'
+              : 'Adjust the search, status, or category filters to view other items.'}
+          </p>
+          {activeProducts.length === 0 && (
+            <button
+              onClick={openAddModal}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
             >
-              <SafeImage
-                src={rightsOk ? product.imageUrl : undefined}
-                alt={product.title}
-                fallbackLabel={rightsOk ? product.title : 'Text-only mode (rights unverified)'}
-                className="w-full h-44 object-cover"
-              />
-              <div className="p-5 flex-1 flex flex-col gap-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {product.merchant} · {product.networkName}
+              <Plus className="w-3.5 h-3.5" />
+              Add First Product
+            </button>
+          )}
+        </div>
+      ) : (
+        /* Product Grid */
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+          {filtered.map((product) => {
+            const rightsOk = ['authorized', 'licensed', 'user_owned'].includes(product.imageRights);
+            const priceRestricted = isProductPriceRestricted(product);
+            const busy = actionBusyId === product.id;
+            return (
+              <div
+                key={product.id}
+                className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden flex flex-col"
+              >
+                <SafeImage
+                  src={rightsOk ? product.imageUrl : undefined}
+                  alt={product.title}
+                  fallbackLabel={rightsOk ? product.title : 'Text-only mode (rights unverified)'}
+                  className="w-full h-44 object-cover"
+                />
+                <div className="p-5 flex-1 flex flex-col gap-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {product.merchant} · {product.networkName}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => handleToggleFavoriteAction(product)}
+                        disabled={busy}
+                        aria-label={product.favorite ? 'Remove favorite' : 'Mark favorite'}
+                        className={`p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                          product.favorite ? 'text-amber-500' : 'text-slate-400'
+                        }`}
+                      >
+                        <Star className="w-4 h-4" fill={product.favorite ? 'currentColor' : 'none'} />
+                      </button>
+                      <button
+                        onClick={() => openEditModal(product)}
+                        disabled={busy}
+                        aria-label="Edit product"
+                        className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      {isLive && (
+                        <button
+                          onClick={() => setConfirmDeleteId(confirmDeleteId === product.id ? null : product.id)}
+                          disabled={busy}
+                          aria-label="Delete product"
+                          className="p-1 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-500/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <button
-                    onClick={() => onToggleFavorite(product.id)}
-                    aria-label={product.favorite ? 'Remove favorite' : 'Mark favorite'}
-                    className={`p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 ${
-                      product.favorite ? 'text-amber-500' : 'text-slate-400'
-                    }`}
-                  >
-                    <Star className="w-4 h-4" fill={product.favorite ? 'currentColor' : 'none'} />
-                  </button>
-                </div>
 
-                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-snug">
-                  {product.title}
-                </h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 flex-1">{product.description}</p>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                    {product.title}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 flex-1">
+                    {product.description || 'No specifications recorded yet.'}
+                  </p>
 
-                <div className="flex items-baseline gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800/80">
-                  <span className="text-lg font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                    {formatCurrency(product.currentPrice, product.currency)}
-                  </span>
-                  {product.originalPrice && product.originalPriceVerified && (
-                    <span className="text-xs font-mono tabular-nums text-slate-400 line-through">
-                      {formatCurrency(product.originalPrice, product.currency)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Status: <span className="capitalize text-slate-800 dark:text-slate-200">{product.status}</span>
-                  {' · '}
-                  Media: <span className="capitalize">{product.imageRights.replace('_', ' ')}</span>
-                </div>
-
-                <div className="flex items-center gap-2 pt-1 flex-wrap">
-                  <button
-                    onClick={() => handleOpenMedia(product.id)}
-                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                  >
-                    <ImagePlus className="w-3.5 h-3.5" />
-                    Media
-                  </button>
-                  <button
-                    onClick={() => onVerifyProduct(product.id)}
-                    className="flex-1 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                  >
-                    Verify price
-                  </button>
-                  {product.status !== 'approved' && (
-                    <button
-                      onClick={() => onApproveProduct(product.id)}
-                      className="flex-1 inline-flex items-center justify-center gap-1 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap"
+                  <div className="flex items-baseline gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800/80">
+                    <span
+                      className={`text-lg font-semibold tabular-nums ${
+                        priceRestricted
+                          ? 'text-amber-600 dark:text-amber-400 text-sm'
+                          : 'font-mono text-emerald-600 dark:text-emerald-400'
+                      }`}
                     >
-                      <Check className="w-3.5 h-3.5" />
-                      Approve
-                    </button>
+                      {priceRestricted
+                        ? getPublicPriceLabel(product)
+                        : formatCurrency(product.currentPrice, product.currency)}
+                    </span>
+                    {!priceRestricted && product.originalPrice && product.originalPriceVerified && (
+                      <span className="text-xs font-mono tabular-nums text-slate-400 line-through">
+                        {formatCurrency(product.originalPrice, product.currency)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Status:{' '}
+                    <span
+                      className={`capitalize font-medium ${
+                        product.status === 'approved'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : product.status === 'draft'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      {product.status}
+                    </span>
+                    {' · '}
+                    Media: <span className="capitalize">{product.imageRights.replace('_', ' ')}</span>
+                  </div>
+
+                  {confirmDeleteId === product.id && isLive ? (
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs">
+                      <span className="text-rose-700 dark:text-rose-300 font-medium">Delete permanently?</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          onClick={() => handleDeleteAction(product)}
+                          disabled={busy}
+                          className="px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-semibold disabled:opacity-50"
+                        >
+                          {busy ? 'Deleting...' : 'Confirm'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 pt-1 flex-wrap">
+                      <button
+                        onClick={() => handleOpenMedia(product.id)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        Media
+                      </button>
+                      <button
+                        onClick={() => handleVerifyAction(product)}
+                        disabled={busy}
+                        className="flex-1 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
+                      >
+                        Verify price
+                      </button>
+                      {product.status !== 'approved' && (
+                        <button
+                          onClick={() => handleApproveAction(product)}
+                          disabled={busy}
+                          className="flex-1 inline-flex items-center justify-center gap-1 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Approve
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Product Media Management Modal */}
       {mediaProduct && (
@@ -678,35 +1077,155 @@ export function ProductCatalogView({
         </div>
       )}
 
-      {/* Manual Add Product Modal */}
+      {/* Manual Add / Edit Product Modal */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
-              <h2 className="text-lg font-semibold">Add affiliate product manually</h2>
-              <button onClick={() => setShowAddModal(false)} className="p-1 text-slate-400 hover:text-slate-200">
+              <div>
+                <h2 className="text-lg font-semibold">
+                  {editingProductId ? 'Edit product' : 'Add affiliate product manually'}
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {isLive
+                    ? 'Saves directly to your authenticated Django workspace in Neon PostgreSQL.'
+                    : 'Preview Mode only — sign in via Integrations to persist products.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={formBusy}
+                onClick={() => {
+                  setShowAddModal(false);
+                  resetProductForm();
+                }}
+                className="p-1 text-slate-400 hover:text-slate-200 disabled:opacity-50"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
             <form onSubmit={handleManualSubmit} className="space-y-3.5 text-sm">
-              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Product title" required className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
+              <input
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Product title"
+                required
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
               <div className="grid grid-cols-2 gap-3">
-                <input value={merchant} onChange={(e) => setMerchant(e.target.value)} placeholder="Merchant name" required className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
-                <select value={cat} onChange={(e) => setCat(e.target.value as ProductCategory)} className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 capitalize">
-                  {CATEGORIES.map((c) => <option key={c} value={c}>{c.replace('_', ' ')}</option>)}
+                <input
+                  value={merchant}
+                  onChange={(e) => setMerchant(e.target.value)}
+                  placeholder="Merchant name"
+                  required
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+                <select
+                  value={cat}
+                  onChange={(e) => setCat(e.target.value as ProductCategory)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 capitalize"
+                >
+                  {CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c.replace('_', ' ')}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <input type="number" step="0.01" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="Current price (INR)" required className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
-                <input type="number" step="0.01" value={origPrice} onChange={(e) => setOrigPrice(e.target.value)} placeholder="Original price (optional)" className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
+                <select
+                  value={networkSlug}
+                  onChange={(e) => setNetworkSlug(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="custom">Manual Entry</option>
+                  <option value="amazon">Amazon Associates</option>
+                  <option value="flipkart">Flipkart Affiliate</option>
+                  <option value="cuelinks">Cuelinks</option>
+                  <option value="vcommission">vCommission</option>
+                  <option value="earnkart">EarnKaro</option>
+                </select>
+                <select
+                  value={availability}
+                  onChange={(e) => setAvailability(e.target.value as Product['availability'])}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="in_stock">In stock</option>
+                  <option value="low_stock">Low stock</option>
+                  <option value="out_of_stock">Out of stock</option>
+                  <option value="unknown">Unknown</option>
+                </select>
               </div>
-              <input value={sourceUrl} onChange={(e) => setSourceUrl(e.target.value)} placeholder="Source URL (https://...)" required className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
-              <input value={affiliateUrl} onChange={(e) => setAffiliateUrl(e.target.value)} placeholder="Approved affiliate URL (https://...)" required className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
-              <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Verified product specifications and details" className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700" />
-              {formError && <p className="text-xs text-rose-500">{formError}</p>}
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={price}
+                  onChange={(e) => setPrice(e.target.value)}
+                  placeholder="Current price (INR)"
+                  required
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={origPrice}
+                  onChange={(e) => setOrigPrice(e.target.value)}
+                  placeholder="Original price (optional)"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+              <input
+                value={sourceUrl}
+                onChange={(e) => setSourceUrl(e.target.value)}
+                placeholder="Source URL (https://...)"
+                required
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+              <input
+                value={affiliateUrl}
+                onChange={(e) => setAffiliateUrl(e.target.value)}
+                placeholder="Approved affiliate URL (https://...)"
+                required
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+              <textarea
+                rows={3}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Verified product specifications and details"
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+              {formError && (
+                <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-300 font-medium break-words">
+                  {formError}
+                </div>
+              )}
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setShowAddModal(false)} className="px-4 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700">Cancel</button>
-                <button type="submit" className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500">Save as Draft</button>
+                <button
+                  type="button"
+                  disabled={formBusy}
+                  onClick={() => {
+                    setShowAddModal(false);
+                    resetProductForm();
+                  }}
+                  className="px-4 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={formBusy}
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {formBusy
+                    ? 'Saving...'
+                    : editingProductId
+                      ? 'Save Changes'
+                      : 'Save as Draft'}
+                </button>
               </div>
             </form>
           </div>
@@ -726,8 +1245,25 @@ export function ProductCatalogView({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Required columns: <code className="font-mono">title, merchant, current_price, source_url, affiliate_url</code>
             </p>
-            <input type="file" accept=".csv" onChange={handleCsvUpload} className="block w-full text-xs text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-emerald-600 file:text-white file:text-xs file:font-semibold" />
-            {csvFeedback && <p className="text-xs text-emerald-600 dark:text-emerald-400">{csvFeedback}</p>}
+            <input
+              type="file"
+              accept=".csv"
+              disabled={csvBusy}
+              onChange={handleCsvUpload}
+              className="block w-full text-xs text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-emerald-600 file:text-white file:text-xs file:font-semibold"
+            />
+            {csvBusy && <p className="text-xs text-slate-500">Uploading CSV to Django workspace...</p>}
+            {csvFeedback && (
+              <p
+                className={`text-xs font-medium ${
+                  csvFeedback.kind === 'ok'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-rose-500'
+                }`}
+              >
+                {csvFeedback.text}
+              </p>
+            )}
           </div>
         </div>
       )}
