@@ -2,12 +2,19 @@
 // Tokens are kept strictly in JS memory rather than localStorage.
 
 import type {
+  AutomationJobRecord,
   CloudinaryTestResponse,
+  ContentDraft,
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
+  MediaAssetRecord,
   NotificationChannelRecord,
+  Product,
+  ProductMediaItem,
+  ScheduledPostRecord,
   SocialConnectionInfo,
   TelegramTestResponse,
+  VideoProjectRecord,
 } from '../types';
 
 let accessTokenMemory: string | null = null;
@@ -266,5 +273,338 @@ export function saveTelegramChannel(
     method: 'POST',
     body,
   });
+}
+
+function unwrapList<T>(payload: T[] | { results?: T[] }): T[] {
+  return Array.isArray(payload) ? payload : payload?.results ?? [];
+}
+
+interface RawProduct {
+  id: string;
+  title: string;
+  merchant: string;
+  category: string;
+  description?: string;
+  current_price: string | number;
+  original_price?: string | number | null;
+  original_price_verified?: boolean;
+  currency?: string;
+  availability?: Product['availability'];
+  affiliate_url: string;
+  source_url: string;
+  verified_at?: string | null;
+  offer_expires_at?: string | null;
+  network_name?: string;
+  status?: Product['status'];
+  is_favorite?: boolean;
+  merchant_restricted?: boolean;
+  is_price_authorized?: boolean;
+  public_price_display?: string;
+  media_items?: ProductMediaItem[];
+}
+
+export function mapApiProduct(raw: RawProduct): Product {
+  const mediaItems = Array.isArray(raw.media_items) ? raw.media_items : [];
+  const primary = mediaItems.find((m) => m.is_primary) ?? mediaItems[0];
+  return {
+    id: raw.id,
+    title: raw.title,
+    merchant: raw.merchant || '',
+    category: (raw.category || 'other') as Product['category'],
+    description: raw.description || '',
+    currentPrice: Number(raw.current_price ?? 0) || 0,
+    originalPrice: raw.original_price != null ? Number(raw.original_price) : undefined,
+    originalPriceVerified: Boolean(raw.original_price_verified),
+    currency: raw.currency || 'INR',
+    availability: raw.availability || 'unknown',
+    affiliateUrl: raw.affiliate_url || '',
+    sourceUrl: raw.source_url || '',
+    imageUrl: primary?.image_url,
+    imageRights: primary?.rights_status ?? 'unverified',
+    verifiedAt: raw.verified_at ?? undefined,
+    offerExpiresAt: raw.offer_expires_at ?? undefined,
+    networkSlug: (raw.network_name || 'direct').toLowerCase().replace(/[^a-z0-9]+/g, '_'),
+    networkName: raw.network_name || 'Authorized Catalog',
+    status: raw.status || 'draft',
+    favorite: Boolean(raw.is_favorite),
+    merchantRestricted: Boolean(raw.merchant_restricted),
+    priceAuthorized: raw.is_price_authorized,
+    mediaItems,
+    publicPriceDisplay: raw.public_price_display,
+  };
+}
+
+interface RawDraft {
+  id: string;
+  product: string;
+  product_title?: string;
+  language: 'en' | 'ta';
+  recommendation?: string;
+  short_caption?: string;
+  features_summary?: string[];
+  advantages_limitations?: { advantages?: string[]; limitations?: string[] };
+  call_to_action?: string;
+  hashtags?: string[];
+  reel_narration?: string;
+  story_content?: string;
+  affiliate_disclosure?: string;
+  script_validation_passed?: boolean;
+  script_validation_errors?: string[];
+  model_used?: string;
+  approval_status?: ContentDraft['status'];
+  created_at: string;
+}
+
+export function mapApiDraft(raw: RawDraft): ContentDraft {
+  return {
+    id: raw.id,
+    productId: raw.product,
+    productTitle: raw.product_title || 'Product',
+    language: raw.language === 'ta' ? 'ta' : 'en',
+    recommendation: raw.recommendation || '',
+    shortCaption: raw.short_caption || '',
+    features: Array.isArray(raw.features_summary) ? raw.features_summary : [],
+    advantages: Array.isArray(raw.advantages_limitations?.advantages)
+      ? raw.advantages_limitations!.advantages!
+      : [],
+    limitations: Array.isArray(raw.advantages_limitations?.limitations)
+      ? raw.advantages_limitations!.limitations!
+      : [],
+    callToAction: raw.call_to_action || '',
+    hashtags: Array.isArray(raw.hashtags) ? raw.hashtags : [],
+    reelNarration: raw.reel_narration || '',
+    storyContent: raw.story_content || '',
+    disclosure: raw.affiliate_disclosure || '',
+    validationPassed: Boolean(raw.script_validation_passed),
+    validationErrors: Array.isArray(raw.script_validation_errors) ? raw.script_validation_errors : [],
+    modelUsed: raw.model_used || '',
+    status: raw.approval_status || 'draft',
+    createdAt: raw.created_at,
+  };
+}
+
+export async function fetchWorkspaceProducts(baseUrl: string, workspaceId: string): Promise<Product[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<RawProduct[] | { results?: RawProduct[] }>(
+    baseUrl,
+    `/commerce/products/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload).map(mapApiProduct);
+}
+
+export async function uploadProductMedia(
+  baseUrl: string,
+  productId: string,
+  formData: FormData
+): Promise<{ media_item: ProductMediaItem; media_asset_id: string; product: Product }> {
+  const data = await apiRequest<{
+    media_item: ProductMediaItem;
+    media_asset_id: string;
+    product: RawProduct;
+  }>(baseUrl, `/commerce/products/${encodeURIComponent(productId)}/upload-media/`, {
+    method: 'POST',
+    body: formData,
+  });
+  return {
+    media_item: data.media_item,
+    media_asset_id: data.media_asset_id,
+    product: mapApiProduct(data.product),
+  };
+}
+
+export async function setPrimaryProductMedia(
+  baseUrl: string,
+  productId: string,
+  mediaId: string
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(
+    baseUrl,
+    `/commerce/products/${encodeURIComponent(productId)}/media/${encodeURIComponent(mediaId)}/set-primary/`,
+    { method: 'POST' }
+  );
+  return mapApiProduct(raw);
+}
+
+export async function deleteProductMedia(
+  baseUrl: string,
+  productId: string,
+  mediaId: string
+): Promise<Product> {
+  const raw = await apiRequest<RawProduct>(
+    baseUrl,
+    `/commerce/products/${encodeURIComponent(productId)}/media/${encodeURIComponent(mediaId)}/`,
+    { method: 'DELETE' }
+  );
+  return mapApiProduct(raw);
+}
+
+export async function fetchWorkspaceDrafts(
+  baseUrl: string,
+  workspaceId: string
+): Promise<ContentDraft[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<RawDraft[] | { results?: RawDraft[] }>(
+    baseUrl,
+    `/content/drafts/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload).map(mapApiDraft);
+}
+
+export async function fetchMediaAssets(
+  baseUrl: string,
+  workspaceId: string
+): Promise<MediaAssetRecord[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<MediaAssetRecord[] | { results?: MediaAssetRecord[] }>(
+    baseUrl,
+    `/content/assets/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload);
+}
+
+export async function fetchVideoProjects(
+  baseUrl: string,
+  workspaceId: string
+): Promise<VideoProjectRecord[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<VideoProjectRecord[] | { results?: VideoProjectRecord[] }>(
+    baseUrl,
+    `/content/video-projects/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload);
+}
+
+export async function fetchAutomationJobs(
+  baseUrl: string,
+  workspaceId: string,
+  jobType?: string
+): Promise<AutomationJobRecord[]> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (jobType) params.set('job_type', jobType);
+  const payload = await apiRequest<AutomationJobRecord[] | { results?: AutomationJobRecord[] }>(
+    baseUrl,
+    `/automation/jobs/?${params.toString()}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload);
+}
+
+export function enqueueImageRender(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    product: string;
+    draft?: string | null;
+    format_type: '1080x1080' | '1080x1350' | '1080x1920';
+    preset_key: string;
+    language: 'en' | 'ta';
+  }
+): Promise<{
+  duplicate: boolean;
+  job: AutomationJobRecord;
+  dispatch_status: string;
+  dispatch_note?: string;
+  text_only_expected?: boolean;
+  message?: string;
+}> {
+  return apiRequest(baseUrl, '/content/studio/render-image/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function enqueueReelRender(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    product: string;
+    draft?: string | null;
+    language: 'en' | 'ta';
+    voice_name: string;
+    narration_script: string;
+    duration_target_seconds?: number;
+  }
+): Promise<{
+  duplicate: boolean;
+  project?: VideoProjectRecord;
+  project_id?: string;
+  job: AutomationJobRecord;
+  dispatch_status: string;
+  dispatch_note?: string;
+  text_only_expected?: boolean;
+  message?: string;
+}> {
+  return apiRequest(baseUrl, '/content/studio/render-reel/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function retryAutomationJob(baseUrl: string, jobId: string): Promise<AutomationJobRecord> {
+  return apiRequest<AutomationJobRecord>(
+    baseUrl,
+    `/automation/jobs/${encodeURIComponent(jobId)}/retry/`,
+    { method: 'POST' }
+  );
+}
+
+export function cancelAutomationJob(baseUrl: string, jobId: string): Promise<AutomationJobRecord> {
+  return apiRequest<AutomationJobRecord>(
+    baseUrl,
+    `/automation/jobs/${encodeURIComponent(jobId)}/cancel/`,
+    { method: 'POST' }
+  );
+}
+
+export function scheduleApprovedContent(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    product: string;
+    draft?: string | null;
+    media_asset?: string | null;
+    content_kind: 'image' | 'reel';
+    channel: string;
+    scheduled_for: string;
+  }
+): Promise<{
+  duplicate: boolean;
+  scheduled_post: ScheduledPostRecord;
+  is_dry_run: boolean;
+}> {
+  return apiRequest(baseUrl, '/content/studio/schedule-post/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * Build a safe Cloudinary attachment download URL strictly for https://res.cloudinary.com assets.
+ */
+export function buildCloudinaryDownloadUrl(url: string, filename?: string): string | null {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') {
+      return null;
+    }
+    const marker = '/upload/';
+    const idx = parsed.pathname.indexOf(marker);
+    if (idx === -1) return parsed.toString();
+    const safeName = (filename || 'affiliatepilot_media')
+      .replace(/[^A-Za-z0-9_-]/g, '_')
+      .slice(0, 64);
+    const flag = `fl_attachment:${safeName}/`;
+    const before = parsed.pathname.slice(0, idx + marker.length);
+    const after = parsed.pathname.slice(idx + marker.length);
+    if (after.startsWith('fl_attachment')) return parsed.toString();
+    parsed.pathname = `${before}${flag}${after}`;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 

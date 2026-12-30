@@ -63,11 +63,20 @@ class ProductViewSet(viewsets.ModelViewSet):
     serializer_class = ProductSerializer
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
+    MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+    ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+    ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+
     def get_queryset(self):
-        qs = Product.objects.filter(
-            workspace__memberships__user=self.request.user,
-            workspace__memberships__is_active=True,
-        ).select_related("network").prefetch_related("media_items").distinct()
+        qs = (
+            Product.objects.filter(
+                workspace__memberships__user=self.request.user,
+                workspace__memberships__is_active=True,
+            )
+            .select_related("network", "account", "workspace")
+            .prefetch_related("media_items", "price_history")
+            .distinct()
+        )
         workspace_id = self.request.query_params.get("workspace")
         if workspace_id:
             qs = qs.filter(workspace_id=workspace_id)
@@ -82,6 +91,17 @@ class ProductViewSet(viewsets.ModelViewSet):
             qs = qs.filter(title__icontains=search) | qs.filter(merchant__icontains=search)
         return qs
 
+    def _require_editor(self, request, workspace_id: str):
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        role = get_workspace_role(request.user, workspace_id)
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response(
+                {"detail": "Editor, admin, or owner role is required to manage product media."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
     @action(detail=True, methods=["post"])
     def verify(self, request, pk=None):
         product = self.get_object()
@@ -95,6 +115,197 @@ class ProductViewSet(viewsets.ModelViewSet):
             availability=product.availability,
             source="manual_verification",
         )
+        return Response(ProductSerializer(product).data)
+
+    @action(detail=True, methods=["post"], url_path="upload-media")
+    def upload_media(self, request, pk=None):
+        import os
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from apps.accounts.models import AuditLog
+        from apps.content.models import MediaAsset
+        from apps.core.security import sanitize_error_message
+        from apps.media_pipeline.cloudinary_storage import upload_media_asset
+        from .models import ProductMedia
+        from .serializers import ProductMediaSerializer
+
+        product = self.get_object()
+        perm_err = self._require_editor(request, str(product.workspace_id))
+        if perm_err:
+            return perm_err
+
+        upload = request.FILES.get("file")
+        if not upload:
+            return Response({"detail": "Image file is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if upload.size <= 0 or upload.size > self.MAX_UPLOAD_BYTES:
+            return Response(
+                {"detail": "Image file must be between 1 byte and 10 MB."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ext = Path(upload.name or "").suffix.lower()
+        if ext not in self.ALLOWED_EXTENSIONS:
+            return Response(
+                {"detail": "Only PNG, JPEG, and WEBP images are permitted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        content_type = (getattr(upload, "content_type", "") or "").lower().split(";", 1)[0].strip()
+        if content_type and content_type not in self.ALLOWED_MIME_TYPES:
+            return Response(
+                {"detail": "Unsupported image MIME type. Use PNG, JPEG, or WEBP."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        rights_status = str(request.data.get("rights_status", ProductMedia.RightsStatus.UNVERIFIED)).strip().lower()
+        valid_rights = {c[0] for c in ProductMedia.RightsStatus.choices}
+        if rights_status not in valid_rights:
+            return Response({"detail": "Invalid rights_status."}, status=status.HTTP_400_BAD_REQUEST)
+
+        media_source = str(request.data.get("media_source", "")).strip()
+        license_type = str(request.data.get("license_type", "")).strip()
+        permission_evidence = str(request.data.get("permission_evidence", "")).strip()
+        allow_modification = str(request.data.get("allow_modification", "false")).strip().lower() in ("1", "true", "yes")
+        is_primary = str(request.data.get("is_primary", "true")).strip().lower() in ("1", "true", "yes")
+
+        if rights_status in (
+            ProductMedia.RightsStatus.AUTHORIZED,
+            ProductMedia.RightsStatus.LICENSED,
+            ProductMedia.RightsStatus.USER_OWNED,
+        ) and not (media_source or license_type or permission_evidence):
+            return Response(
+                {
+                    "detail": (
+                        "Provide media_source, license_type, or permission_evidence when marking "
+                        "media as authorized, licensed, or user-owned."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tmp_path: str | None = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="affiliatepilot_upload_", suffix=ext)
+            with os.fdopen(fd, "wb") as out_f:
+                for chunk in upload.chunks():
+                    out_f.write(chunk)
+
+            # Verify actual image integrity and capture dimensions via Pillow
+            with Image.open(tmp_path) as img:
+                img.verify()
+            with Image.open(tmp_path) as img:
+                width, height = img.size
+
+            folder = f"affiliatepilot/{product.workspace.slug}/products"
+            cloud_res = upload_media_asset(tmp_path, resource_type="image", folder=folder)
+        except RuntimeError as exc:
+            return Response(
+                {"detail": sanitize_error_message(str(exc))},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except Exception as exc:
+            return Response(
+                {"detail": sanitize_error_message(f"Invalid or corrupted image file: {exc}")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        summary_parts = [p for p in [media_source, f"License: {license_type}" if license_type else "", f"Evidence: {permission_evidence}" if permission_evidence else ""] if p]
+        rights_source_summary = " | ".join(summary_parts)[:240]
+
+        if is_primary or not product.media_items.exists():
+            product.media_items.update(is_primary=False)
+            is_primary = True
+
+        media_item = ProductMedia.objects.create(
+            product=product,
+            image_url=cloud_res["secure_url"],
+            rights_status=rights_status,
+            rights_source=rights_source_summary,
+            allow_modification=allow_modification,
+            is_primary=is_primary,
+        )
+        asset = MediaAsset.objects.create(
+            workspace=product.workspace,
+            product=product,
+            asset_type=MediaAsset.AssetType.IMAGE,
+            storage_url=cloud_res["secure_url"],
+            cloudinary_public_id=cloud_res["public_id"],
+            width=width,
+            height=height,
+            codec_info={
+                "kind": "product_media",
+                "product_media_id": str(media_item.id),
+                "format": cloud_res.get("format") or ext.lstrip("."),
+                "bytes": cloud_res.get("bytes"),
+                "rights_status": rights_status,
+                "media_source": media_source[:240],
+                "license_type": license_type[:120],
+                "permission_evidence": permission_evidence[:400],
+                "allow_modification": allow_modification,
+            },
+            used_text_only_fallback=False,
+            verified_by_ffprobe=False,
+        )
+        AuditLog.objects.create(
+            workspace=product.workspace,
+            actor=request.user,
+            action="product.media.uploaded",
+            resource_type="ProductMedia",
+            resource_id=str(media_item.id),
+            summary=f"Uploaded product media for '{product.title[:60]}' (rights={rights_status}).",
+        )
+        product.refresh_from_db()
+        return Response(
+            {
+                "media_item": ProductMediaSerializer(media_item).data,
+                "media_asset_id": str(asset.id),
+                "product": ProductSerializer(product).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=["post"], url_path=r"media/(?P<media_id>[^/.]+)/set-primary")
+    def set_primary_media(self, request, pk=None, media_id=None):
+        from .models import ProductMedia
+
+        product = self.get_object()
+        perm_err = self._require_editor(request, str(product.workspace_id))
+        if perm_err:
+            return perm_err
+        target = ProductMedia.objects.filter(id=media_id, product=product).first()
+        if not target:
+            return Response({"detail": "Media item not found."}, status=status.HTTP_404_NOT_FOUND)
+        product.media_items.update(is_primary=False)
+        target.is_primary = True
+        target.save(update_fields=["is_primary", "updated_at"])
+        product.refresh_from_db()
+        return Response(ProductSerializer(product).data)
+
+    @action(detail=True, methods=["delete"], url_path=r"media/(?P<media_id>[^/.]+)")
+    def delete_media(self, request, pk=None, media_id=None):
+        from .models import ProductMedia
+
+        product = self.get_object()
+        perm_err = self._require_editor(request, str(product.workspace_id))
+        if perm_err:
+            return perm_err
+        target = ProductMedia.objects.filter(id=media_id, product=product).first()
+        if not target:
+            return Response({"detail": "Media item not found."}, status=status.HTTP_404_NOT_FOUND)
+        was_primary = target.is_primary
+        target.delete()
+        if was_primary:
+            replacement = product.media_items.first()
+            if replacement:
+                replacement.is_primary = True
+                replacement.save(update_fields=["is_primary", "updated_at"])
+        product.refresh_from_db()
         return Response(ProductSerializer(product).data)
 
     @action(detail=False, methods=["post"], url_path="import-csv")

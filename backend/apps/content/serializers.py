@@ -36,10 +36,19 @@ class ContentDraftSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "script_validation_passed", "script_validation_errors", "model_used", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "script_validation_passed",
+            "script_validation_errors",
+            "model_used",
+            "created_at",
+            "updated_at",
+        ]
 
 
 class MediaAssetSerializer(serializers.ModelSerializer):
+    product_title = serializers.CharField(source="product.title", read_only=True)
+
     class Meta:
         model = MediaAsset
         fields = "__all__"
@@ -48,6 +57,7 @@ class MediaAssetSerializer(serializers.ModelSerializer):
 
 class VideoProjectSerializer(serializers.ModelSerializer):
     product_title = serializers.CharField(source="product.title", read_only=True)
+    video_asset_detail = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = VideoProject
@@ -63,10 +73,38 @@ class VideoProjectSerializer(serializers.ModelSerializer):
             "normalized_script",
             "duration_target_seconds",
             "video_asset",
+            "video_asset_detail",
             "srt_content",
             "ass_content",
             "render_status",
             "error_reason",
             "created_at",
+            "updated_at",
         ]
-        read_only_fields = ["id", "normalized_script", "video_asset", "srt_content", "ass_content", "render_status", "error_reason", "created_at"]
+        read_only_fields = [
+            "id",
+            "normalized_script",
+            "video_asset",
+            "video_asset_detail",
+            "srt_content",
+            "ass_content",
+            "render_status",
+            "error_reason",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_video_asset_detail(self, obj):
+        asset = obj.video_asset
+        if not asset:
+            return None
+        return {
+            "id": str(asset.id),
+            "storage_url": asset.storage_url,
+            "cloudinary_public_id": asset.cloudinary_public_id,
+            "width": asset.width,
+            "height": asset.height,
+            "duration_seconds": asset.duration_seconds,
+            "used_text_only_fallback": asset.used_text_only_fallback,
+            "verified_by_ffprobe": asset.verified_by_ffprobe,
+        }

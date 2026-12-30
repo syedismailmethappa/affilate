@@ -33,6 +33,16 @@ export type ProductCategory =
 
 export type MediaRightsStatus = 'authorized' | 'licensed' | 'user_owned' | 'unverified' | 'restricted';
 
+export interface ProductMediaItem {
+  id: string;
+  image_url: string;
+  rights_status: MediaRightsStatus;
+  rights_source: string;
+  allow_modification: boolean;
+  is_primary: boolean;
+  can_use_in_render: boolean;
+}
+
 export interface Product {
   id: string;
   title: string;
@@ -56,6 +66,8 @@ export interface Product {
   favorite: boolean;
   merchantRestricted: boolean;
   priceAuthorized?: boolean;
+  mediaItems?: ProductMediaItem[];
+  publicPriceDisplay?: string;
 }
 
 export interface AffiliateNetworkAccount {
@@ -306,5 +318,88 @@ export interface DjangoWorkspaceSummary {
   name: string;
   slug: string;
   role: string;
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  workspace: string;
+  product: string;
+  product_title?: string;
+  asset_type: 'image' | 'video' | 'audio' | 'srt' | 'ass';
+  storage_url: string;
+  cloudinary_public_id: string;
+  width?: number | null;
+  height?: number | null;
+  duration_seconds?: number | null;
+  codec_info?: Record<string, unknown>;
+  used_text_only_fallback: boolean;
+  verified_by_ffprobe: boolean;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface VideoProjectRecord {
+  id: string;
+  workspace: string;
+  product: string;
+  product_title?: string;
+  draft?: string | null;
+  language: 'en' | 'ta';
+  voice_name: string;
+  narration_script: string;
+  normalized_script?: string;
+  duration_target_seconds: number;
+  video_asset?: string | null;
+  video_asset_detail?: {
+    id: string;
+    storage_url: string;
+    cloudinary_public_id: string;
+    width?: number | null;
+    height?: number | null;
+    duration_seconds?: number | null;
+    used_text_only_fallback: boolean;
+    verified_by_ffprobe: boolean;
+  } | null;
+  srt_content?: string;
+  ass_content?: string;
+  render_status: 'pending' | 'rendering' | 'completed' | 'failed';
+  error_reason?: string;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface AutomationJobRecord {
+  id: string;
+  workspace: string;
+  job_type: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled' | 'awaiting_review';
+  idempotency_key: string;
+  payload: Record<string, unknown>;
+  scheduled_for: string;
+  attempt_count: number;
+  max_retries: number;
+  worker_id?: string;
+  lease_expires_at?: string | null;
+  heartbeat_at?: string | null;
+  error_class?: string;
+  failure_reason?: string;
+  requires_reconciliation?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduledPostRecord {
+  id: string;
+  workspace: string;
+  product: string;
+  product_title?: string;
+  draft?: string | null;
+  media_asset?: string | null;
+  channel: string;
+  content_kind: 'image' | 'reel';
+  scheduled_for: string;
+  status: string;
+  skip_reason?: string;
+  is_dry_run: boolean;
 }
 

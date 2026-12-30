@@ -6,7 +6,18 @@ from rest_framework.views import APIView
 
 from apps.core.permissions import IsWorkerOrAdmin, IsWorkspaceMember
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
-from .queue import claim_next_job, recover_stale_jobs, seed_default_schedule
+from .queue import (
+    claim_job_by_id,
+    claim_next_job,
+    complete_job,
+    dispatch_github_workflow,
+    get_render_dispatch_candidates,
+    heartbeat_job,
+    mark_job_dispatched,
+    record_job_failure,
+    recover_stale_jobs,
+    seed_default_schedule,
+)
 from .serializers import (
     AutomationJobSerializer,
     PublishedPostSerializer,
@@ -20,9 +31,13 @@ class PublishingSlotViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        return PublishingSlot.objects.filter(
+        qs = PublishingSlot.objects.filter(
             workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
         ).distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        return qs
 
     @action(detail=False, methods=["post"], url_path="seed-default")
     def seed_default(self, request):
@@ -44,15 +59,32 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        return AutomationJob.objects.filter(
+        qs = AutomationJob.objects.filter(
             workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
         ).distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        job_type = self.request.query_params.get("job_type")
+        if job_type:
+            qs = qs.filter(job_type=job_type)
+        status_param = self.request.query_params.get("status")
+        if status_param:
+            qs = qs.filter(status=status_param)
+        return qs.order_by("-created_at")
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         job = self.get_object()
+        if job.status == AutomationJob.Status.COMPLETED:
+            return Response(
+                {"detail": "Completed jobs cannot be cancelled."},
+                status=status.HTTP_409_CONFLICT,
+            )
         job.status = AutomationJob.Status.CANCELLED
-        job.save(update_fields=["status", "updated_at"])
+        job.lease_expires_at = None
+        job.worker_id = ""
+        job.save(update_fields=["status", "lease_expires_at", "worker_id", "updated_at"])
         return Response(AutomationJobSerializer(job).data)
 
     @action(detail=True, methods=["post"])
@@ -63,9 +95,42 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
                 {"detail": "Job requires manual reconciliation before retrying publication."},
                 status=status.HTTP_409_CONFLICT,
             )
+        if job.status in (AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED):
+            return Response(
+                {"detail": f"Cannot retry a job in '{job.status}' status."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        payload = dict(job.payload or {})
+        payload["stage"] = "queued"
+        payload["progress_pct"] = 0
+        payload.pop("dispatched_at", None)
+        payload.pop("last_dispatch_error", None)
+        if job.job_type in (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO):
+            payload["manual_render"] = True
+
         job.status = AutomationJob.Status.QUEUED
         job.scheduled_for = timezone.now()
-        job.save(update_fields=["status", "scheduled_for", "updated_at"])
+        job.worker_id = ""
+        job.lease_expires_at = None
+        job.error_class = ""
+        job.failure_reason = ""
+        job.payload = payload
+        # Keep attempt history intact while guaranteeing a manual retry gets one more bounded attempt.
+        if job.attempt_count >= job.max_retries:
+            job.max_retries = job.attempt_count + 1
+        job.save(
+            update_fields=[
+                "status",
+                "scheduled_for",
+                "worker_id",
+                "lease_expires_at",
+                "error_class",
+                "failure_reason",
+                "payload",
+                "max_retries",
+                "updated_at",
+            ]
+        )
         return Response(AutomationJobSerializer(job).data)
 
 
@@ -74,9 +139,13 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        return ScheduledPost.objects.filter(
+        qs = ScheduledPost.objects.filter(
             workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
         ).select_related("product").distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        return qs.order_by("scheduled_for")
 
 
 class PublishedPostViewSet(viewsets.ReadOnlyModelViewSet):
@@ -84,9 +153,13 @@ class PublishedPostViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        return PublishedPost.objects.filter(
+        qs = PublishedPost.objects.filter(
             workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
         ).select_related("product").distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        return qs.order_by("-published_at")
 
 
 class WorkerTickView(APIView):
@@ -96,11 +169,120 @@ class WorkerTickView(APIView):
 
     def post(self, request):
         recovered = recover_stale_jobs()
-        worker_id = request.data.get("worker_id", "cloudflare-cron")
-        claimed = claim_next_job(worker_id=worker_id)
+        worker_id = str(request.data.get("worker_id", "cloudflare-cron"))[:120]
+        auto_dispatch = bool(request.data.get("dispatch_render_jobs", True))
+        claimed = claim_next_job(worker_id=worker_id) if request.data.get("claim_inline", False) else None
+
+        candidates = get_render_dispatch_candidates(max_dispatches=3) if auto_dispatch else []
+        dispatched: list[dict] = []
+        deferred_candidates: list[dict] = []
+
+        for cand in candidates:
+            ok, reason = dispatch_github_workflow(cand["workflow"], cand["inputs"])
+            if ok:
+                mark_job_dispatched(cand["job_id"], dispatcher=worker_id)
+                dispatched.append({**cand, "dispatch_status": "dispatched"})
+            else:
+                deferred_candidates.append({**cand, "reason": reason})
+
         return Response(
             {
                 "recovered_stale_jobs": recovered,
                 "claimed_job": AutomationJobSerializer(claimed).data if claimed else None,
+                "dispatched_render_jobs": dispatched,
+                "dispatch_candidates": deferred_candidates,
             }
         )
+
+
+class WorkerClaimView(APIView):
+    permission_classes = [IsWorkerOrAdmin]
+
+    def post(self, request):
+        job_id = str(request.data.get("job_id", "")).strip()
+        worker_id = str(request.data.get("worker_id", "remote-worker"))[:120]
+        lease_seconds = max(60, min(int(request.data.get("lease_seconds", 300)), 900))
+        job = (
+            claim_job_by_id(job_id, worker_id=worker_id, lease_seconds=lease_seconds)
+            if job_id
+            else claim_next_job(worker_id=worker_id, lease_seconds=lease_seconds)
+        )
+        if not job:
+            return Response({"claimed": False, "job": None}, status=status.HTTP_200_OK)
+        return Response({"claimed": True, "job": AutomationJobSerializer(job).data})
+
+
+class WorkerHeartbeatView(APIView):
+    permission_classes = [IsWorkerOrAdmin]
+
+    def post(self, request):
+        job_id = str(request.data.get("job_id", "")).strip()
+        worker_id = str(request.data.get("worker_id", "")).strip()[:120]
+        if not job_id or not worker_id:
+            return Response({"detail": "job_id and worker_id are required."}, status=status.HTTP_400_BAD_REQUEST)
+        progress = request.data.get("progress_pct")
+        stage = request.data.get("stage")
+        lease_seconds = max(60, min(int(request.data.get("lease_seconds", 300)), 900))
+        job = heartbeat_job(
+            job_id,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            progress_pct=int(progress) if progress is not None else None,
+            stage=str(stage) if stage is not None else None,
+        )
+        if not job:
+            return Response({"detail": "Active lease not found for worker."}, status=status.HTTP_409_CONFLICT)
+        return Response({"ok": True, "job": AutomationJobSerializer(job).data})
+
+
+class WorkerCompleteView(APIView):
+    permission_classes = [IsWorkerOrAdmin]
+
+    def post(self, request):
+        job_id = str(request.data.get("job_id", "")).strip()
+        worker_id = str(request.data.get("worker_id", "")).strip()[:120]
+        if not job_id or not worker_id:
+            return Response({"detail": "job_id and worker_id are required."}, status=status.HTTP_400_BAD_REQUEST)
+        result_payload = request.data.get("result") if isinstance(request.data.get("result"), dict) else {}
+        job = complete_job(job_id, worker_id=worker_id, result_payload=result_payload)
+        if not job:
+            return Response({"detail": "Active lease not found for worker."}, status=status.HTTP_409_CONFLICT)
+        return Response({"ok": True, "job": AutomationJobSerializer(job).data})
+
+
+class WorkerFailView(APIView):
+    permission_classes = [IsWorkerOrAdmin]
+
+    def post(self, request):
+        job_id = str(request.data.get("job_id", "")).strip()
+        worker_id = str(request.data.get("worker_id", "")).strip()[:120]
+        if not job_id:
+            return Response({"detail": "job_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        job = AutomationJob.objects.filter(id=job_id, status=AutomationJob.Status.RUNNING).first()
+        if not job:
+            return Response({"detail": "Running job not found."}, status=status.HTTP_404_NOT_FOUND)
+        if worker_id and job.worker_id and job.worker_id != worker_id:
+            return Response({"detail": "Worker does not hold lease for this job."}, status=status.HTTP_409_CONFLICT)
+        updated = record_job_failure(
+            job,
+            str(request.data.get("error_class", "RenderError")),
+            str(request.data.get("failure_reason", "Worker execution failed.")),
+        )
+        return Response({"ok": True, "job": AutomationJobSerializer(updated).data})
+
+
+class WorkerMarkDispatchedView(APIView):
+    permission_classes = [IsWorkerOrAdmin]
+
+    def post(self, request):
+        job_id = str(request.data.get("job_id", "")).strip()
+        if not job_id:
+            return Response({"detail": "job_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ok = mark_job_dispatched(
+            job_id,
+            dispatcher=str(request.data.get("dispatcher", "cloudflare-scheduler")),
+            error=str(request.data.get("error", "")),
+        )
+        if not ok:
+            return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True})

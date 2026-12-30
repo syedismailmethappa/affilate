@@ -6,6 +6,14 @@ on:
       job_id:
         description: "AutomationJob UUID for graphic rendering"
         required: true
+        type: string
+
+concurrency:
+  group: render-image-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   render-image:
@@ -13,18 +21,78 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements.txt
-      - name: Install Noto Tamil fonts and RAQM shaping libs
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-core libharfbuzz0b libfribidi0 libraqm0
-      - name: Install dependencies
+
+      - name: Validate workflow input
+        env:
+          INPUT_JOB_ID: ${{ inputs.job_id }}
+        run: |
+          if ! [[ "${INPUT_JOB_ID}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "::error::Invalid job_id UUID format."
+            exit 1
+          fi
+
+      - name: Install Noto Tamil fonts and RAQM shaping libraries
+        run: |
+          timeout 180 bash -c '
+            sudo apt-get update &&
+            sudo apt-get install -y --no-install-recommends fonts-noto-core libharfbuzz0b libfribidi0 libraqm0
+          '
+
+      - name: Install Python dependencies
         working-directory: backend
-        run: timeout 300 pip install -r requirements.txt
-      - name: Run Tamil shaping preflight
+        run: timeout 300 pip install --no-input -r requirements.txt
+
+      - name: Run Tamil shaping and font preflight (before claiming job)
         working-directory: backend
         env:
           PYTHONPATH: .
-        run: python -m apps.media_pipeline.preflight
+        run: python -m apps.media_pipeline.preflight --require-raqm
+
+      - name: Execute image render worker
+        working-directory: backend
+        env:
+          PYTHONPATH: .
+          INPUT_JOB_ID: ${{ inputs.job_id }}
+          WORKER_ID: gha-img-${{ github.run_id }}-${{ github.run_attempt }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          FIELD_ENCRYPTION_KEY: ${{ secrets.FIELD_ENCRYPTION_KEY }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,affilate-api-zoor.onrender.com"
+          CORS_ALLOWED_ORIGINS: "https://affilate.syedmethappa0987.workers.dev"
+          DRY_RUN: "true"
+          ALLOW_LIVE_PUBLISHING: "false"
+          ENABLE_SCHEDULED_LIVE_PUBLISHING: "false"
+          AUTOMATION_ENABLED: "false"
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          set +e
+          python -m apps.media_pipeline.worker \
+            --mode image \
+            --job-id "${INPUT_JOB_ID}" \
+            --worker-id "${WORKER_ID}"
+          RC=$?
+          set -e
+          END_TS="$(date +%s)"
+          ELAPSED=$((END_TS - START_TS))
+          {
+            echo "### Image Render Worker Summary"
+            echo "- Mode: \`image\`"
+            echo "- Worker ID: \`${WORKER_ID}\`"
+            echo "- Exit Code: \`${RC}\`"
+            echo "- Elapsed Seconds: \`${ELAPSED}s\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${RC}" -ne 0 ]; then
+            echo "::error::Image render worker failed after ${ELAPSED}s (exit ${RC}). Check AutomationJob diagnostics in AffiliatePilot AI."
+            exit "${RC}"
+          fi
+          echo "Image render worker completed cleanly in ${ELAPSED}s."

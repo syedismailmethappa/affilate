@@ -15,5 +15,10 @@ tag = "v1"
 new_classes = ["SchedulerLock"]
 
 [vars]
-BACKEND_API_URL = "https://your-render-service.onrender.com"
-# Set WORKER_SERVICE_TOKEN via: npx wrangler secret put WORKER_SERVICE_TOKEN
+BACKEND_API_URL = "https://affilate-api-zoor.onrender.com"
+GITHUB_REF = "main"
+# Required secret:
+#   npx wrangler secret put WORKER_SERVICE_TOKEN
+# Optional secrets (only if GitHub workflow dispatch runs from the scheduler instead of Render):
+#   npx wrangler secret put GITHUB_ACTIONS_TOKEN
+#   npx wrangler secret put GITHUB_REPOSITORY

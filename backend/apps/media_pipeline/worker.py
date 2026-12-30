@@ -1,0 +1,563 @@
+"""Production media rendering worker CLI for GitHub Actions & background runners.
+
+Usage:
+    PYTHONPATH=. python -m apps.media_pipeline.worker --mode image --job-id <uuid> [--worker-id <id>]
+    PYTHONPATH=. python -m apps.media_pipeline.worker --mode video --project-id <uuid> [--job-id <uuid>] [--worker-id <id>]
+    PYTHONPATH=. python -m apps.media_pipeline.worker --mode video --job-id <uuid> [--worker-id <id>]
+
+Notes:
+- Caller MUST run `python -m apps.media_pipeline.preflight` before invoking this worker so failed
+  preflights leave jobs safely unclaimed in the queue.
+- Never scrapes Amazon or downloads unauthorized media URLs.
+- Never prints tokens, database URLs, API keys, or secrets in logs.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import tempfile
+import threading
+import time
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import requests
+
+logger = logging.getLogger("apps.media_pipeline.worker")
+
+MAX_IMAGE_DOWNLOAD_BYTES = 15 * 1024 * 1024
+HEARTBEAT_INTERVAL_SECONDS = 30
+DEFAULT_LEASE_SECONDS = 300
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+_AMAZON_MARKERS = ("amazon.", "amzn.to", "media-amazon.com", "ssl-images-amazon.com")
+
+
+def _bootstrap_django() -> None:
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+    import django
+
+    if not django.apps.apps.ready:
+        django.setup()
+
+
+def _is_verified_deal(product) -> bool:
+    """Return True only when an actual verified discount or active offer expiry exists."""
+    from django.utils import timezone
+
+    has_verified_drop = (
+        bool(product.original_price_verified)
+        and product.original_price is not None
+        and product.current_price is not None
+        and Decimal(product.original_price) > Decimal(product.current_price)
+        and Decimal(product.current_price) > 0
+    )
+    has_active_expiry = bool(product.offer_expires_at and product.offer_expires_at > timezone.now())
+    return has_verified_drop or has_active_expiry
+
+
+def _select_authorized_product_media(product):
+    """Select the primary or first authorized product media item, or None if rights are unverified."""
+    items = list(product.media_items.all())
+    authorized = [m for m in items if m.can_use_in_render and (m.image_url or "").strip()]
+    if not authorized:
+        return None
+    primary = next((m for m in authorized if m.is_primary), None)
+    return primary or authorized[0]
+
+
+def _download_authorized_image(image_url: str, dest_dir: Path) -> Path | None:
+    """Download an authorized product image safely (SSRF-checked, size-bounded, no Amazon scraping)."""
+    from apps.core.security import sanitize_error_message, validate_safe_external_url
+
+    cleaned_url = (image_url or "").strip()
+    if not cleaned_url:
+        return None
+    low = cleaned_url.lower()
+    if any(marker in low for marker in _AMAZON_MARKERS):
+        logger.warning("worker.media.blocked_amazon_host")
+        return None
+
+    try:
+        safe_url = validate_safe_external_url(cleaned_url, resolve_dns=True)
+    except ValueError as exc:
+        logger.warning("worker.media.unsafe_url detail=%s", sanitize_error_message(str(exc)))
+        return None
+
+    try:
+        with requests.get(safe_url, stream=True, timeout=20, allow_redirects=False) as resp:
+            if resp.status_code != 200:
+                logger.warning("worker.media.download_http status=%s", resp.status_code)
+                return None
+            content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type and content_type not in ALLOWED_IMAGE_TYPES:
+                logger.warning("worker.media.bad_content_type type=%s", content_type)
+                return None
+            ext = {"image/png": ".png", "image/webp": ".webp"}.get(content_type, ".jpg")
+            dest = dest_dir / f"product_source{ext}"
+            total = 0
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_IMAGE_DOWNLOAD_BYTES:
+                        logger.warning("worker.media.file_too_large")
+                        dest.unlink(missing_ok=True)
+                        return None
+                    fh.write(chunk)
+            if total == 0:
+                dest.unlink(missing_ok=True)
+                return None
+            return dest
+    except Exception as exc:
+        logger.warning("worker.media.download_failed detail=%s", sanitize_error_message(str(exc)))
+        return None
+
+
+def _get_brand_kit_dict(workspace) -> dict[str, str]:
+    from apps.accounts.models import BrandKit
+
+    kit = BrandKit.objects.filter(workspace=workspace).first()
+    if not kit:
+        return {
+            "store_name": workspace.name,
+            "primary_color": "#10B981",
+            "secondary_color": "#2563EB",
+            "background_color": "#060D1A",
+        }
+    return {
+        "store_name": kit.store_name or workspace.name,
+        "primary_color": kit.primary_color or "#10B981",
+        "secondary_color": kit.secondary_color or "#2563EB",
+        "background_color": kit.background_color or "#060D1A",
+    }
+
+
+def _extract_verified_specs(product, draft=None) -> list[str]:
+    if draft and isinstance(draft.features_summary, list) and draft.features_summary:
+        return [str(s).strip() for s in draft.features_summary if str(s).strip()][:4]
+    raw_desc = (product.description or "").strip()
+    if not raw_desc:
+        return []
+    parts = [p.strip() for p in raw_desc.replace("\n", ",").split(",") if p.strip()]
+    return [p for p in parts if len(p) >= 3][:4]
+
+
+class _LeaseHeartbeat:
+    """Background daemon renewing job lease and recording progress during long renders."""
+
+    def __init__(self, job_id: str | None, worker_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS):
+        self.job_id = job_id
+        self.worker_id = worker_id
+        self.lease_seconds = lease_seconds
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if not self.job_id:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        from apps.automation.queue import heartbeat_job
+
+        while not self._stop.wait(HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                heartbeat_job(self.job_id, self.worker_id, lease_seconds=self.lease_seconds)
+            except Exception:
+                pass
+
+
+def _update_progress(job_id: str | None, worker_id: str, pct: int, stage: str) -> None:
+    if not job_id:
+        return
+    from apps.automation.queue import heartbeat_job
+
+    try:
+        heartbeat_job(
+            job_id,
+            worker_id,
+            lease_seconds=DEFAULT_LEASE_SECONDS,
+            progress_pct=pct,
+            stage=stage,
+        )
+    except Exception:
+        pass
+
+
+def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
+    """Execute a claimed RENDER_IMAGE AutomationJob, upload PNG to Cloudinary, and persist MediaAsset."""
+    from apps.commerce.models import Product
+    from apps.content.models import ContentDraft, MediaAsset
+    from apps.media_pipeline.cloudinary_storage import upload_media_asset
+    from apps.media_pipeline.image_renderer import SIZES, render_promotional_graphic
+
+    started = time.monotonic()
+    payload = dict(job.payload or {})
+    product_id = payload.get("product_id")
+    if not product_id:
+        raise ValueError("RENDER_IMAGE job payload is missing product_id.")
+
+    product = (
+        Product.objects.filter(id=product_id, workspace=job.workspace)
+        .select_related("network", "account", "workspace")
+        .prefetch_related("media_items", "price_history")
+        .first()
+    )
+    if not product:
+        raise ValueError("Product not found in target workspace.")
+
+    draft = None
+    draft_id = payload.get("draft_id")
+    if draft_id:
+        draft = ContentDraft.objects.filter(id=draft_id, workspace=job.workspace).first()
+
+    format_type = str(payload.get("format_type") or "1080x1080")
+    if format_type not in SIZES:
+        raise ValueError(f"Unsupported format_type: {format_type}")
+    preset_key = str(payload.get("preset_key") or "featured_product")
+    language = "ta" if str(payload.get("language") or "en") == "ta" else "en"
+    disclosure = (
+        (draft.affiliate_disclosure if draft and draft.affiliate_disclosure else "")
+        or (job.workspace.affiliate_disclosure_ta if language == "ta" else job.workspace.affiliate_disclosure_en)
+    )
+
+    brand = _get_brand_kit_dict(job.workspace)
+    media_item = _select_authorized_product_media(product)
+    has_rights = media_item is not None
+    if not has_rights and job.workspace.block_render_without_media_rights:
+        raise PermissionError("Workspace policy blocks rendering without authorized product media.")
+
+    _update_progress(str(job.id), worker_id, 20, "downloading_media")
+
+    with tempfile.TemporaryDirectory(prefix="affiliatepilot_img_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
+        out_png = tmp / f"render_{job.id}.png"
+
+        _update_progress(str(job.id), worker_id, 45, "rendering_image")
+        render_info = render_promotional_graphic(
+            output_path=out_png,
+            format_type=format_type,
+            preset_key=preset_key,
+            product_title=product.title,
+            merchant=product.merchant,
+            price_text=product.public_price_display,
+            disclosure=disclosure,
+            has_media_rights=bool(image_path is not None),
+            block_without_rights=bool(job.workspace.block_render_without_media_rights),
+            product_image_path=image_path,
+            brand_name=brand["store_name"],
+            brand_primary_color=brand["primary_color"],
+            brand_secondary_color=brand["secondary_color"],
+            brand_bg_color=brand["background_color"],
+            specs=_extract_verified_specs(product, draft),
+            is_verified_deal=_is_verified_deal(product),
+            language=language,
+        )
+
+        _update_progress(str(job.id), worker_id, 75, "uploading_cloudinary")
+        folder = f"affiliatepilot/{job.workspace.slug}/images"
+        upload_res = upload_media_asset(out_png, resource_type="image", folder=folder)
+
+    asset = MediaAsset.objects.create(
+        workspace=job.workspace,
+        product=product,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url=upload_res["secure_url"],
+        cloudinary_public_id=upload_res["public_id"],
+        width=render_info["width"],
+        height=render_info["height"],
+        codec_info={
+            "format": upload_res.get("format") or "png",
+            "bytes": upload_res.get("bytes"),
+            "preset_key": preset_key,
+            "format_type": format_type,
+            "language": language,
+            "raqm_enabled": render_info["raqm_enabled"],
+            "header_label": render_info["header_label"],
+            "is_verified_deal": render_info["is_verified_deal"],
+        },
+        used_text_only_fallback=render_info["used_text_only_fallback"],
+        verified_by_ffprobe=False,
+    )
+
+    elapsed = round(time.monotonic() - started, 2)
+    return {
+        "stage": "completed",
+        "progress_pct": 100,
+        "media_asset_id": str(asset.id),
+        "storage_url": asset.storage_url,
+        "cloudinary_public_id": asset.cloudinary_public_id,
+        "width": asset.width,
+        "height": asset.height,
+        "used_text_only_fallback": asset.used_text_only_fallback,
+        "execution_seconds": elapsed,
+    }
+
+
+def execute_video_render(
+    *,
+    project_id: str | None = None,
+    job=None,
+    worker_id: str = "video-worker",
+) -> dict[str, Any]:
+    """Execute vertical 1080x1920 H.264/AAC Reel render for a VideoProject and/or AutomationJob."""
+    from apps.content.models import MediaAsset, VideoProject
+    from apps.media_pipeline.cloudinary_storage import upload_media_asset
+    from apps.media_pipeline.image_renderer import render_promotional_graphic
+    from apps.media_pipeline.subtitles import build_ass, build_srt
+    from apps.media_pipeline.tts_service import synthesize_narration
+    from apps.media_pipeline.video_renderer import render_vertical_reel
+
+    started = time.monotonic()
+    resolved_project_id = project_id or ((job.payload or {}).get("project_id") if job else None)
+    if not resolved_project_id:
+        raise ValueError("Missing VideoProject project_id for video render.")
+
+    qs = VideoProject.objects.select_related(
+        "workspace",
+        "product",
+        "product__network",
+        "product__account",
+        "draft",
+    ).prefetch_related("product__media_items", "product__price_history")
+    if job is not None:
+        qs = qs.filter(workspace=job.workspace)
+    project = qs.filter(id=resolved_project_id).first()
+    if not project:
+        raise ValueError("VideoProject not found in workspace.")
+
+    product = project.product
+    workspace = project.workspace
+    language = "ta" if project.language == "ta" else "en"
+    disclosure = (
+        (project.draft.affiliate_disclosure if project.draft and project.draft.affiliate_disclosure else "")
+        or (workspace.affiliate_disclosure_ta if language == "ta" else workspace.affiliate_disclosure_en)
+    )
+    brand = _get_brand_kit_dict(workspace)
+    media_item = _select_authorized_product_media(product)
+    if not media_item and workspace.block_render_without_media_rights:
+        project.render_status = VideoProject.RenderStatus.FAILED
+        project.error_reason = "Workspace policy blocks rendering without authorized product media."
+        project.save(update_fields=["render_status", "error_reason", "updated_at"])
+        raise PermissionError(project.error_reason)
+
+    project.render_status = VideoProject.RenderStatus.RENDERING
+    project.error_reason = ""
+    project.save(update_fields=["render_status", "error_reason", "updated_at"])
+
+    job_id_str = str(job.id) if job else None
+    repo_fonts_dir = Path(__file__).resolve().parent.parent.parent / "assets" / "fonts"
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="affiliatepilot_reel_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            _update_progress(job_id_str, worker_id, 15, "downloading_media")
+            image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
+
+            _update_progress(job_id_str, worker_id, 30, "synthesizing_tts")
+            audio_path = tmp / "narration.mp3"
+            tts_info = synthesize_narration(
+                script=project.narration_script,
+                language=language,
+                voice_name=project.voice_name,
+                output_audio_path=audio_path,
+            )
+            actual_duration = float(tts_info["duration_seconds"])
+            normalized_script = tts_info["normalized_script"]
+
+            _update_progress(job_id_str, worker_id, 45, "generating_subtitles")
+            srt_text = build_srt(normalized_script, actual_duration)
+            ass_text = build_ass(normalized_script, actual_duration, language=language)
+            ass_path = tmp / "captions.ass"
+            ass_path.write_text(ass_text, encoding="utf-8")
+
+            _update_progress(job_id_str, worker_id, 55, "rendering_poster")
+            poster_path = tmp / "poster_1080x1920.png"
+            poster_info = render_promotional_graphic(
+                output_path=poster_path,
+                format_type="1080x1920",
+                preset_key="featured_product",
+                product_title=product.title,
+                merchant=product.merchant,
+                price_text=product.public_price_display,
+                disclosure=disclosure,
+                has_media_rights=bool(image_path is not None),
+                block_without_rights=bool(workspace.block_render_without_media_rights),
+                product_image_path=image_path,
+                brand_name=brand["store_name"],
+                brand_primary_color=brand["primary_color"],
+                brand_secondary_color=brand["secondary_color"],
+                brand_bg_color=brand["background_color"],
+                specs=_extract_verified_specs(product, project.draft),
+                is_verified_deal=_is_verified_deal(product),
+                language=language,
+            )
+
+            _update_progress(job_id_str, worker_id, 70, "rendering_video")
+            mp4_path = tmp / f"reel_{project.id}.mp4"
+            probe = render_vertical_reel(
+                poster_image_path=poster_path,
+                narration_audio_path=audio_path,
+                ass_subtitle_path=ass_path,
+                output_mp4_path=mp4_path,
+                fonts_dir=repo_fonts_dir if repo_fonts_dir.exists() else None,
+            )
+
+            _update_progress(job_id_str, worker_id, 88, "uploading_cloudinary")
+            folder = f"affiliatepilot/{workspace.slug}/reels"
+            upload_res = upload_media_asset(mp4_path, resource_type="video", folder=folder)
+
+        asset = MediaAsset.objects.create(
+            workspace=workspace,
+            product=product,
+            asset_type=MediaAsset.AssetType.VIDEO,
+            storage_url=upload_res["secure_url"],
+            cloudinary_public_id=upload_res["public_id"],
+            width=probe["width"],
+            height=probe["height"],
+            duration_seconds=probe["duration_seconds"],
+            codec_info={
+                **probe,
+                "language": language,
+                "voice_name": project.voice_name,
+                "tts_provider": tts_info["provider"],
+                "narration_duration_seconds": actual_duration,
+                "format": upload_res.get("format") or "mp4",
+            },
+            used_text_only_fallback=poster_info["used_text_only_fallback"],
+            verified_by_ffprobe=True,
+        )
+
+        project.normalized_script = normalized_script
+        project.srt_content = srt_text
+        project.ass_content = ass_text
+        project.video_asset = asset
+        project.render_status = VideoProject.RenderStatus.COMPLETED
+        project.error_reason = ""
+        project.save(
+            update_fields=[
+                "normalized_script",
+                "srt_content",
+                "ass_content",
+                "video_asset",
+                "render_status",
+                "error_reason",
+                "updated_at",
+            ]
+        )
+
+        elapsed = round(time.monotonic() - started, 2)
+        return {
+            "stage": "completed",
+            "progress_pct": 100,
+            "project_id": str(project.id),
+            "media_asset_id": str(asset.id),
+            "storage_url": asset.storage_url,
+            "cloudinary_public_id": asset.cloudinary_public_id,
+            "width": asset.width,
+            "height": asset.height,
+            "duration_seconds": asset.duration_seconds,
+            "verified_by_ffprobe": True,
+            "used_text_only_fallback": asset.used_text_only_fallback,
+            "execution_seconds": elapsed,
+        }
+    except Exception as exc:
+        from apps.core.security import sanitize_error_message
+
+        project.render_status = VideoProject.RenderStatus.FAILED
+        project.error_reason = sanitize_error_message(str(exc))
+        project.save(update_fields=["render_status", "error_reason", "updated_at"])
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    parser = argparse.ArgumentParser(description="AffiliatePilot AI media render worker")
+    parser.add_argument("--mode", choices=["image", "video"], required=True)
+    parser.add_argument("--job-id", default="", help="AutomationJob UUID")
+    parser.add_argument("--project-id", default="", help="VideoProject UUID (for video mode)")
+    parser.add_argument("--worker-id", default=f"worker-{os.getpid()}")
+    args = parser.parse_args(argv)
+
+    job_id = args.job_id.strip() or None
+    project_id = args.project_id.strip() or None
+    worker_id = args.worker_id.strip()[:120] or f"worker-{os.getpid()}"
+
+    if args.mode == "image" and not job_id:
+        logger.error("worker.error reason=missing_job_id")
+        return 2
+    if args.mode == "video" and not job_id and not project_id:
+        logger.error("worker.error reason=missing_job_or_project_id")
+        return 2
+
+    _bootstrap_django()
+    from apps.automation.models import AutomationJob
+    from apps.automation.queue import claim_job_by_id, complete_job, record_job_failure
+    from apps.core.security import sanitize_error_message
+
+    job = None
+    if job_id:
+        job = claim_job_by_id(job_id, worker_id=worker_id, lease_seconds=DEFAULT_LEASE_SECONDS)
+        if not job:
+            existing = AutomationJob.objects.filter(id=job_id).first()
+            if not existing:
+                logger.error("worker.error reason=job_not_found job_id=%s", job_id)
+                return 2
+            logger.warning(
+                "worker.skip reason=job_not_claimable job_id=%s status=%s",
+                job_id,
+                existing.status,
+            )
+            return 0 if existing.status == AutomationJob.Status.COMPLETED else 3
+
+    hb = _LeaseHeartbeat(str(job.id) if job else None, worker_id)
+    hb.start()
+    try:
+        if args.mode == "image":
+            result = execute_image_render_job(job, worker_id)
+        else:
+            result = execute_video_render(project_id=project_id, job=job, worker_id=worker_id)
+
+        if job:
+            complete_job(str(job.id), worker_id, result)
+        logger.info(
+            "worker.completed mode=%s job_id=%s project_id=%s asset_id=%s text_only=%s duration=%s elapsed=%ss",
+            args.mode,
+            job_id or "",
+            result.get("project_id", project_id or ""),
+            result.get("media_asset_id", ""),
+            result.get("used_text_only_fallback", ""),
+            result.get("duration_seconds", ""),
+            result.get("execution_seconds", ""),
+        )
+        return 0
+    except Exception as exc:
+        safe_reason = sanitize_error_message(str(exc))
+        if job:
+            record_job_failure(job, type(exc).__name__, safe_reason)
+        logger.error(
+            "worker.failed mode=%s job_id=%s project_id=%s error_class=%s reason=%s",
+            args.mode,
+            job_id or "",
+            project_id or "",
+            type(exc).__name__,
+            safe_reason,
+        )
+        return 1
+    finally:
+        hb.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

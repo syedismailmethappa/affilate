@@ -372,6 +372,17 @@ function AffiliatePilotShell() {
             <ProductCatalogView
               mode={route}
               products={products}
+              liveWorkspaceId={liveWorkspaceId}
+              apiBaseUrl={workspace.apiBaseUrl}
+              onNotify={notify}
+              onProductUpdated={(updated) => {
+                setProducts((prev) => {
+                  const exists = prev.some((p) => p.id === updated.id);
+                  return exists
+                    ? prev.map((p) => (p.id === updated.id ? updated : p))
+                    : [updated, ...prev];
+                });
+              }}
               onAddProduct={(p) => {
                 setProducts((prev) => [p, ...prev]);
                 notify('Added product as draft. Verify price and media rights before approving.');
@@ -429,7 +440,16 @@ function AffiliatePilotShell() {
             />
           )}
 
-          {route === 'media' && <MediaStudioView workspace={workspace} products={products} />}
+          {route === 'media' && (
+            <MediaStudioView
+              workspace={workspace}
+              products={products}
+              drafts={drafts}
+              liveWorkspaceId={liveWorkspaceId}
+              onNavigate={navigate}
+              onNotify={notify}
+            />
+          )}
 
           {route === 'calendar' && (
             <ContentCalendarView
@@ -506,6 +526,7 @@ function AffiliatePilotShell() {
                 setAccessToken(null);
                 setLiveWorkspaces([]);
                 setLiveWorkspaceId(null);
+                setWorkspace((prev) => ({ ...prev, dataMode: 'preview' }));
                 notify('Signed out of Django API session.');
               }}
             />

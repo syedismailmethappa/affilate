@@ -1,17 +1,22 @@
-"""Atomic persistent job queue with leases, backoff, stale recovery, quotas, and reconciliation."""
+"""Atomic persistent job queue with leases, backoff, stale recovery, quotas, render dispatch, and reconciliation."""
 from __future__ import annotations
 
 from datetime import time, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
+import requests
 
 from apps.core.security import sanitize_error_message
 from .models import AutomationJob, PublishingSlot, ScheduledPost
 
 IST = ZoneInfo("Asia/Kolkata")
+RENDER_JOB_TYPES = (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO)
+DISPATCH_COOLDOWN_SECONDS = 300
 
 DEFAULT_IST_SCHEDULE = [
     (time(8, 0), "Morning product recommendation", "image", "en"),
@@ -42,30 +47,59 @@ def seed_default_schedule(workspace) -> list[PublishingSlot]:
     return created
 
 
-def enqueue_job(workspace, job_type: str, idempotency_key: str, payload: dict | None = None, scheduled_for=None) -> tuple[AutomationJob, bool]:
+def enqueue_job(
+    workspace,
+    job_type: str,
+    idempotency_key: str,
+    payload: dict | None = None,
+    scheduled_for=None,
+    max_retries: int | None = None,
+) -> tuple[AutomationJob, bool]:
     """Create a job idempotently, preventing duplicates across concurrent cron dispatches."""
+    defaults: dict[str, Any] = {
+        "workspace": workspace,
+        "job_type": job_type,
+        "payload": payload or {},
+        "scheduled_for": scheduled_for or timezone.now(),
+        "status": AutomationJob.Status.QUEUED,
+    }
+    if max_retries is not None:
+        defaults["max_retries"] = max(1, int(max_retries))
     job, created = AutomationJob.objects.get_or_create(
         idempotency_key=idempotency_key,
-        defaults={
-            "workspace": workspace,
-            "job_type": job_type,
-            "payload": payload or {},
-            "scheduled_for": scheduled_for or timezone.now(),
-            "status": AutomationJob.Status.QUEUED,
-        },
+        defaults=defaults,
     )
     return job, created
 
 
+def find_duplicate_active_render_job(workspace, job_type: str, dedupe_key: str) -> AutomationJob | None:
+    """Return an existing queued/running render job matching workspace, job_type, and dedupe_key."""
+    candidates = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=job_type,
+        status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+    ).order_by("-created_at")
+    for job in candidates[:50]:
+        if (job.payload or {}).get("dedupe_key") == dedupe_key:
+            return job
+    return None
+
+
 def claim_next_job(worker_id: str, lease_seconds: int = 180) -> AutomationJob | None:
-    """Atomically claim the next eligible queued job while honoring global pause and workspace gates."""
+    """Atomically claim the next eligible queued job while honoring global pause and manual renders."""
     now = timezone.now()
     with transaction.atomic():
-        qs = AutomationJob.objects.filter(
-            status=AutomationJob.Status.QUEUED,
-            scheduled_for__lte=now,
-            workspace__global_pause=False,
-        ).order_by("scheduled_for", "created_at")
+        qs = (
+            AutomationJob.objects.filter(
+                status=AutomationJob.Status.QUEUED,
+                scheduled_for__lte=now,
+            )
+            .filter(
+                Q(workspace__global_pause=False)
+                | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
+            )
+            .order_by("scheduled_for", "created_at")
+        )
 
         if connection.features.has_select_for_update_skip_locked:
             qs = qs.select_for_update(skip_locked=True)
@@ -76,11 +110,16 @@ def claim_next_job(worker_id: str, lease_seconds: int = 180) -> AutomationJob | 
         if not job:
             return None
 
+        payload = dict(job.payload or {})
+        payload["stage"] = "claimed"
+        payload["progress_pct"] = max(int(payload.get("progress_pct", 0) or 0), 5)
+
         job.status = AutomationJob.Status.RUNNING
         job.worker_id = worker_id
         job.attempt_count += 1
         job.heartbeat_at = now
         job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        job.payload = payload
         job.save(
             update_fields=[
                 "status",
@@ -88,20 +127,154 @@ def claim_next_job(worker_id: str, lease_seconds: int = 180) -> AutomationJob | 
                 "attempt_count",
                 "heartbeat_at",
                 "lease_expires_at",
+                "payload",
                 "updated_at",
             ]
         )
         return job
 
 
-def record_job_failure(job: AutomationJob, error_class: str, reason: str, uncertain_publish: bool = False) -> AutomationJob:
+def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> AutomationJob | None:
+    """Atomically claim a specific QUEUED job (used by GitHub Actions workflow_dispatch workers)."""
+    now = timezone.now()
+    with transaction.atomic():
+        qs = AutomationJob.objects.filter(
+            id=job_id,
+            status=AutomationJob.Status.QUEUED,
+        )
+        if connection.features.has_select_for_update_skip_locked:
+            qs = qs.select_for_update(skip_locked=True)
+        else:
+            qs = qs.select_for_update()
+
+        job = qs.select_related("workspace").first()
+        if not job:
+            return None
+
+        is_manual_render = bool(
+            job.job_type in RENDER_JOB_TYPES and (job.payload or {}).get("manual_render") is True
+        )
+        if job.workspace.global_pause and not is_manual_render:
+            return None
+
+        payload = dict(job.payload or {})
+        payload["stage"] = "claimed"
+        payload["progress_pct"] = max(int(payload.get("progress_pct", 0) or 0), 5)
+
+        job.status = AutomationJob.Status.RUNNING
+        job.worker_id = worker_id
+        job.attempt_count += 1
+        job.heartbeat_at = now
+        job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        job.payload = payload
+        job.error_class = ""
+        job.failure_reason = ""
+        job.save(
+            update_fields=[
+                "status",
+                "worker_id",
+                "attempt_count",
+                "heartbeat_at",
+                "lease_expires_at",
+                "payload",
+                "error_class",
+                "failure_reason",
+                "updated_at",
+            ]
+        )
+        return job
+
+
+def heartbeat_job(
+    job_id: str,
+    worker_id: str,
+    lease_seconds: int = 300,
+    progress_pct: int | None = None,
+    stage: str | None = None,
+) -> AutomationJob | None:
+    """Renew lease and update render progress only when caller owns the active lease."""
+    now = timezone.now()
+    with transaction.atomic():
+        job = (
+            AutomationJob.objects.select_for_update()
+            .filter(id=job_id, status=AutomationJob.Status.RUNNING, worker_id=worker_id)
+            .first()
+        )
+        if not job:
+            return None
+        job.heartbeat_at = now
+        job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        update_fields = ["heartbeat_at", "lease_expires_at", "updated_at"]
+        if progress_pct is not None or stage is not None:
+            payload = dict(job.payload or {})
+            if progress_pct is not None:
+                payload["progress_pct"] = max(0, min(100, int(progress_pct)))
+            if stage is not None:
+                payload["stage"] = str(stage)[:64]
+            job.payload = payload
+            update_fields.append("payload")
+        job.save(update_fields=update_fields)
+        return job
+
+
+def complete_job(job_id: str, worker_id: str, result_payload: dict[str, Any] | None = None) -> AutomationJob | None:
+    """Finalize a RUNNING job owned by worker_id, persisting output metadata and clearing the lease."""
+    now = timezone.now()
+    with transaction.atomic():
+        job = (
+            AutomationJob.objects.select_for_update()
+            .filter(id=job_id, status=AutomationJob.Status.RUNNING, worker_id=worker_id)
+            .first()
+        )
+        if not job:
+            return None
+        payload = dict(job.payload or {})
+        if isinstance(result_payload, dict):
+            payload.update(result_payload)
+        payload["progress_pct"] = 100
+        payload["stage"] = "completed"
+        payload["completed_at"] = now.isoformat()
+
+        job.status = AutomationJob.Status.COMPLETED
+        job.worker_id = ""
+        job.lease_expires_at = None
+        job.heartbeat_at = now
+        job.error_class = ""
+        job.failure_reason = ""
+        job.payload = payload
+        job.save(
+            update_fields=[
+                "status",
+                "worker_id",
+                "lease_expires_at",
+                "heartbeat_at",
+                "error_class",
+                "failure_reason",
+                "payload",
+                "updated_at",
+            ]
+        )
+        return job
+
+
+def record_job_failure(
+    job: AutomationJob,
+    error_class: str,
+    reason: str,
+    uncertain_publish: bool = False,
+) -> AutomationJob:
     """Apply exponential backoff retries, or halt for manual reconciliation on uncertain social publishes."""
+    payload = dict(job.payload or {})
+    payload["stage"] = "failed"
+    payload["last_failed_at"] = timezone.now().isoformat()
+
     job.error_class = error_class[:80]
     job.failure_reason = sanitize_error_message(reason)
     job.lease_expires_at = None
     job.worker_id = ""
+    job.payload = payload
 
-    if uncertain_publish or job.job_type == AutomationJob.JobType.PUBLISH_POST and uncertain_publish:
+    if uncertain_publish or (job.job_type == AutomationJob.JobType.PUBLISH_POST and uncertain_publish):
         job.status = AutomationJob.Status.AWAITING_REVIEW
         job.requires_reconciliation = True
     elif job.attempt_count < job.max_retries:
@@ -137,18 +310,151 @@ def recover_stale_jobs() -> int:
     return recovered
 
 
+def _parse_iso_dt(raw: Any):
+    if not raw or not isinstance(raw, str):
+        return None
+    from django.utils.dateparse import parse_datetime
+
+    return parse_datetime(raw)
+
+
+def _check_daily_render_quota(workspace, job_type: str) -> bool:
+    """Enforce workspace daily render limits in IST for automatic (non-manual) jobs."""
+    ref = timezone.now().astimezone(IST)
+    start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_ist = start_ist + timedelta(days=1)
+    active_today = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=job_type,
+        created_at__gte=start_ist,
+        created_at__lt=end_ist,
+        status__in=[AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED],
+    ).count()
+    limit = (
+        workspace.max_reels_per_day
+        if job_type == AutomationJob.JobType.RENDER_VIDEO
+        else workspace.max_images_per_day
+    )
+    return active_today < limit
+
+
+def get_render_dispatch_candidates(
+    max_dispatches: int = 3,
+    cooldown_seconds: int = DISPATCH_COOLDOWN_SECONDS,
+) -> list[dict[str, Any]]:
+    """List eligible queued render jobs past retry backoff, pause gates, daily limits, and cooldown."""
+    now = timezone.now()
+    cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
+    jobs = (
+        AutomationJob.objects.filter(
+            status=AutomationJob.Status.QUEUED,
+            job_type__in=RENDER_JOB_TYPES,
+            scheduled_for__lte=now,
+        )
+        .filter(
+            Q(workspace__global_pause=False, workspace__automation_enabled=True)
+            | Q(payload__manual_render=True)
+        )
+        .select_related("workspace")
+        .order_by("scheduled_for", "created_at")[: max(1, max_dispatches * 3)]
+    )
+
+    candidates: list[dict[str, Any]] = []
+    for job in jobs:
+        payload = job.payload or {}
+        if job.attempt_count >= job.max_retries:
+            continue
+        is_manual = bool(payload.get("manual_render", False))
+        if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type):
+            continue
+        last_dispatched = _parse_iso_dt(payload.get("dispatched_at"))
+        if last_dispatched and last_dispatched > cooldown_cutoff:
+            continue
+        last_err_at = _parse_iso_dt(payload.get("last_dispatch_error_at"))
+        if last_err_at and last_err_at > cooldown_cutoff:
+            continue
+        workflow = "image-render.yml" if job.job_type == AutomationJob.JobType.RENDER_IMAGE else "video-render.yml"
+        inputs: dict[str, str] = {"job_id": str(job.id)}
+        if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("project_id"):
+            inputs["project_id"] = str(payload["project_id"])
+        candidates.append(
+            {
+                "job_id": str(job.id),
+                "workspace_id": str(job.workspace_id),
+                "job_type": job.job_type,
+                "workflow": workflow,
+                "inputs": inputs,
+                "manual_render": is_manual,
+            }
+        )
+        if len(candidates) >= max_dispatches:
+            break
+    return candidates
+
+
+def mark_job_dispatched(job_id: str, dispatcher: str = "scheduler", error: str = "") -> bool:
+    """Atomically record dispatch timestamp/error to prevent duplicate workflow dispatches."""
+    now = timezone.now()
+    with transaction.atomic():
+        job = AutomationJob.objects.select_for_update().filter(id=job_id).first()
+        if not job:
+            return False
+        payload = dict(job.payload or {})
+        if error:
+            payload["last_dispatch_error"] = sanitize_error_message(error)
+            payload["last_dispatch_error_at"] = now.isoformat()
+        else:
+            payload["dispatched_at"] = now.isoformat()
+            payload["dispatched_by"] = dispatcher[:64]
+            payload["dispatch_count"] = int(payload.get("dispatch_count", 0) or 0) + 1
+            payload.pop("last_dispatch_error", None)
+            payload.pop("last_dispatch_error_at", None)
+        job.payload = payload
+        job.save(update_fields=["payload", "updated_at"])
+        return True
+
+
+def dispatch_github_workflow(workflow_file: str, inputs: dict[str, str], ref: str = "main") -> tuple[bool, str]:
+    """Trigger GitHub Actions workflow_dispatch safely when server credentials are configured."""
+    token = (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
+    repo = (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()
+    if not token or not repo:
+        return False, "GitHub Actions dispatch credentials not configured on server."
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/dispatches"
+    try:
+        resp = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"ref": ref, "inputs": inputs},
+            timeout=15,
+        )
+        if resp.status_code in (200, 201, 204):
+            return True, "dispatched"
+        return False, sanitize_error_message(f"GitHub API returned HTTP {resp.status_code}")
+    except Exception as exc:
+        return False, sanitize_error_message(str(exc))
+
+
 def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[bool, int, int]:
     """Enforce daily image (default 6) and Reel (default 2) limits in Asia/Kolkata."""
     ref = (target_dt or timezone.now()).astimezone(IST)
     start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     end_ist = start_ist + timedelta(days=1)
 
-    count = ScheduledPost.objects.filter(
-        workspace=workspace,
-        content_kind=content_kind,
-        scheduled_for__gte=start_ist,
-        scheduled_for__lt=end_ist,
-    ).exclude(status=ScheduledPost.Status.SKIPPED).count()
+    count = (
+        ScheduledPost.objects.filter(
+            workspace=workspace,
+            content_kind=content_kind,
+            scheduled_for__gte=start_ist,
+            scheduled_for__lt=end_ist,
+        )
+        .exclude(status=ScheduledPost.Status.SKIPPED)
+        .count()
+    )
 
     limit = workspace.max_reels_per_day if content_kind == "reel" else workspace.max_images_per_day
     return count < limit, count, limit

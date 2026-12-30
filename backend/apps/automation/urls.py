@@ -5,6 +5,11 @@ from .views import (
     PublishedPostViewSet,
     PublishingSlotViewSet,
     ScheduledPostViewSet,
+    WorkerClaimView,
+    WorkerCompleteView,
+    WorkerFailView,
+    WorkerHeartbeatView,
+    WorkerMarkDispatchedView,
     WorkerTickView,
 )
 
@@ -16,5 +21,10 @@ router.register("published-posts", PublishedPostViewSet, basename="published-pos
 
 urlpatterns = [
     path("worker/tick/", WorkerTickView.as_view(), name="worker-tick"),
+    path("worker/claim/", WorkerClaimView.as_view(), name="worker-claim"),
+    path("worker/heartbeat/", WorkerHeartbeatView.as_view(), name="worker-heartbeat"),
+    path("worker/complete/", WorkerCompleteView.as_view(), name="worker-complete"),
+    path("worker/fail/", WorkerFailView.as_view(), name="worker-fail"),
+    path("worker/mark-dispatched/", WorkerMarkDispatchedView.as_view(), name="worker-mark-dispatched"),
     path("", include(router.urls)),
 ]
