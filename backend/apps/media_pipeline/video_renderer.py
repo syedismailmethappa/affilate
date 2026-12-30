@@ -1,8 +1,13 @@
 """FFmpeg / FFprobe dynamic vertical Reel pipeline (1080x1920, H.264, AAC, 30 FPS).
 
-Supports multi-scene storyboard animation with subtle Ken Burns zoom/pan motion, smooth xfade
-cross-dissolve transitions synchronized to actual TTS narration duration, and burned dual-font
-Tamil/English ASS subtitles.
+Supports two modes:
+1. Music-only international tech product showcase (DEFAULT):
+   - Zero TTS / voice narration and zero burned speech subtitles
+   - Beat-synchronized scene transitions (0–3s Reveal, 3–8s Feature, 8–14s Specs, 14–20s CTA)
+   - Selectable animation styles: cinematic_zoom, parallax_drift, dynamic_slide, minimal_luxury
+   - Smooth audio fade-in (0.6s) / fade-out (1.2s) and configurable music volume (5%–100%)
+2. Legacy narration mode (explicit opt-in only):
+   - Burned dual-font Tamil/English ASS subtitles synchronized to TTS audio duration
 """
 from __future__ import annotations
 
@@ -12,12 +17,40 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
-TRANSITION_CYCLE = ("fade", "smoothleft", "fadeblack", "slideup")
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 REEL_FPS = 30
 TARGET_MIN_DURATION_SECONDS = 15.0
 TARGET_MAX_DURATION_SECONDS = 25.0
+
+ANIMATION_STYLES: dict[str, dict[str, object]] = {
+    "cinematic_zoom": {
+        "label": "Cinematic Zoom",
+        "description": "Smooth editorial zoom-ins, gentle vertical reveals, and subtle crossfades.",
+        "transitions": ("fade", "fadeblack", "smoothleft", "fade"),
+        "default_transition_sec": 0.48,
+    },
+    "parallax_drift": {
+        "label": "Parallax Drift",
+        "description": "Multi-directional diagonal depth drift across hero product frames and spec cards.",
+        "transitions": ("smoothleft", "smoothup", "smoothright", "fade"),
+        "default_transition_sec": 0.52,
+    },
+    "dynamic_slide": {
+        "label": "Dynamic Slide",
+        "description": "Crisp beat-snapped slide and push transitions built for energetic tech launches.",
+        "transitions": ("slideleft", "slideup", "smoothleft", "fadeblack"),
+        "default_transition_sec": 0.38,
+    },
+    "minimal_luxury": {
+        "label": "Minimal Luxury",
+        "description": "Ultra-calm slow breathing zoom with silky dissolve transitions.",
+        "transitions": ("fade", "fade", "fade", "fade"),
+        "default_transition_sec": 0.65,
+    },
+}
+
+TRANSITION_CYCLE = ("fade", "smoothleft", "fadeblack", "slideup")
 
 
 def _escape_ass_filter_path(path: str | Path) -> str:
@@ -73,7 +106,7 @@ def probe_video(video_path: str | Path) -> dict:
     if int(v_stream.get("width", 0)) != REEL_WIDTH or int(v_stream.get("height", 0)) != REEL_HEIGHT:
         raise ValueError(f"Rendered output dimensions must be {REEL_WIDTH}x{REEL_HEIGHT}.")
     if not a_stream or a_stream.get("codec_name") != "aac":
-        raise ValueError("Rendered output is missing an AAC narration audio stream.")
+        raise ValueError("Rendered output is missing an AAC audio stream.")
     fps = _parse_fps(v_stream.get("r_frame_rate") or v_stream.get("avg_frame_rate"))
     duration = float(data.get("format", {}).get("duration", 0) or 0)
     if duration <= 0:
@@ -95,65 +128,377 @@ def compute_scene_durations(
     scene_count: int,
     transition_duration: float = 0.45,
 ) -> tuple[list[float], float]:
-    """Compute exact per-scene durations so xfade overlaps land precisely on total_duration.
-
-    Returns (clip_durations, effective_transition_duration).
-    """
+    """Compute exact per-scene durations so xfade overlaps land precisely on total_duration."""
     n = max(1, int(scene_count))
     total = max(1.0, float(total_duration))
     if n == 1:
         return [round(total, 3)], 0.0
 
-    # Ensure each clip stays long enough to read cleanly around transitions
     max_safe_trans = min(float(transition_duration), total / (n * 3.0))
     eff_trans = round(max(0.15, max_safe_trans), 3) if total >= 3.0 else 0.0
 
-    # Total pre-overlap footage = total + (n - 1) * eff_trans
     combined_duration = total + (n - 1) * eff_trans
-    # Give opening hero and final summary slight extra weight for natural pacing
     if n >= 3:
         raw_weights = [1.15] + [1.0] * (n - 2) + [1.1]
     else:
         raw_weights = [1.0] * n
     weight_sum = sum(raw_weights)
     durations = [round((w / weight_sum) * combined_duration, 3) for w in raw_weights]
-    # Absorb rounding drift on the final clip
     drift = round(combined_duration - sum(durations), 3)
     durations[-1] = round(max(0.5, durations[-1] + drift), 3)
     return durations, eff_trans
 
 
-def _motion_expr_for_scene(scene_idx: int, frames: int) -> str:
-    """Return a gentle, jitter-free Ken Burns zoom/pan expression at 30 FPS."""
+def compute_showcase_scene_timings(
+    total_duration: float,
+    scene_count: int,
+    *,
+    bpm: int = 120,
+    transition_duration: float = 0.48,
+) -> tuple[list[float], float, list[float]]:
+    """Compute beat-synchronized 4-stage tech showcase timings (0-3s, 3-8s, 8-14s, 14-20s).
+
+    Proportional target weights for 4 scenes match:
+      Scene 1 (Reveal):       3/20 = 0.15
+      Scene 2 (Hero Feature): 5/20 = 0.25
+      Scene 3 (Specs):        6/20 = 0.30
+      Scene 4 (CTA):          6/20 = 0.30
+    Each transition cut snaps gently to the nearest musical beat (without breaking min segment length).
+    Returns (clip_durations, eff_transition_duration, beat_cut_points).
+    """
+    n = max(1, int(scene_count))
+    total = max(1.0, float(total_duration))
+    if n == 1:
+        return [round(total, 3)], 0.0, []
+
+    max_safe_trans = min(float(transition_duration), total / (n * 3.5))
+    eff_trans = round(max(0.18, max_safe_trans), 3) if total >= 3.5 else 0.0
+
+    # Target showcase cut fractions (excluding overlap)
+    if n == 4:
+        fracs = [0.15, 0.25, 0.30, 0.30]
+    elif n == 3:
+        fracs = [0.22, 0.42, 0.36]
+    elif n == 5:
+        fracs = [0.15, 0.22, 0.20, 0.18, 0.25]
+    else:
+        fracs = [1.0 / n] * n
+
+    beat_sec = 60.0 / max(60.0, min(180.0, float(bpm or 120)))
+    # Cumulative ideal transition cut timestamps (0 < cut < total)
+    ideal_cuts: list[float] = []
+    acc = 0.0
+    for f in fracs[:-1]:
+        acc += f * total
+        ideal_cuts.append(acc)
+
+    # Snap each cut to nearest musical beat within safe bounds
+    snapped_cuts: list[float] = []
+    prev_cut = 0.0
+    min_seg = max(1.8, eff_trans * 2.5)
+    for idx, ideal in enumerate(ideal_cuts):
+        remaining_after = (n - 1 - idx) * min_seg
+        low = prev_cut + min_seg
+        high = max(low, total - remaining_after)
+        nearest_beat = round(ideal / beat_sec) * beat_sec
+        candidate = nearest_beat if (low <= nearest_beat <= high) else max(low, min(high, ideal))
+        snapped_cuts.append(round(candidate, 3))
+        prev_cut = snapped_cuts[-1]
+
+    # Convert visible segment lengths into pre-overlap clip lengths for xfade
+    boundaries = [0.0] + snapped_cuts + [total]
+    visible_durs = [boundaries[i + 1] - boundaries[i] for i in range(n)]
+    clip_durs: list[float] = []
+    for i, vd in enumerate(visible_durs):
+        # Each interior cut overlaps eff_trans between clip[i] and clip[i+1]
+        pad = eff_trans if i < n - 1 else 0.0
+        clip_durs.append(round(max(0.6, vd + pad), 3))
+
+    return clip_durs, eff_trans, snapped_cuts
+
+
+def _motion_expr_for_scene(scene_idx: int, frames: int, animation_style: str = "cinematic_zoom") -> str:
+    """Return a smooth, jitter-free Ken Burns zoom/pan/parallax expression at 30 FPS."""
     total_f = max(1, frames)
+    style = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
     variant = scene_idx % 4
-    if variant == 0:
-        # Subtle slow zoom-in centered
+
+    if style == "minimal_luxury":
+        if variant % 2 == 0:
+            return (
+                f"zoompan=z='min(1.0+0.032*on/{total_f},1.032)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
         return (
-            f"zoompan=z='min(1.0+0.055*on/{total_f},1.055)':"
+            f"zoompan=z='max(1.032-0.032*on/{total_f},1.0)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "parallax_drift":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.02+0.055*on/{total_f},1.075)':"
+                f"x='(iw-iw/zoom)*(0.2+0.6*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.15+0.5*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='1.065':"
+                f"x='(iw-iw/zoom)*(0.8-0.6*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.85-0.7*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='max(1.075-0.05*on/{total_f},1.025)':"
+                f"x='(iw-iw/zoom)*(0.15+0.7*on/{total_f})':"
+                f"y='ih/2-(ih/zoom/2)':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='min(1.01+0.05*on/{total_f},1.06)':"
+            f"x='iw/2-(iw/zoom/2)':"
+            f"y='(ih-ih/zoom)*(0.8-0.6*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "dynamic_slide":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.0+0.09*on/{total_f},1.09)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='1.07':"
+                f"x='(iw-iw/zoom)*(on/{total_f})':"
+                f"y='(ih-ih/zoom)*(1-on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='max(1.085-0.075*on/{total_f},1.01)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='1.06':"
+            f"x='(iw-iw/zoom)*(1-on/{total_f})':y='ih/2-(ih/zoom/2)':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    # Default: cinematic_zoom
+    if variant == 0:
+        return (
+            f"zoompan=z='min(1.0+0.065*on/{total_f},1.065)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
         )
     if variant == 1:
-        # Gentle vertical drift upward at slight zoom
         return (
-            f"zoompan=z='1.045':"
+            f"zoompan=z='1.05':"
             f"x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/{total_f})':"
             f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
         )
     if variant == 2:
-        # Subtle slow zoom-out reveal
         return (
-            f"zoompan=z='max(1.055-0.055*on/{total_f},1.0)':"
+            f"zoompan=z='max(1.065-0.06*on/{total_f},1.005)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
         )
-    # Gentle horizontal pan across spec card
     return (
-        f"zoompan=z='1.04':"
+        f"zoompan=z='1.045':"
         f"x='(iw-iw/zoom)*(on/{total_f})':y='ih/2-(ih/zoom/2)':"
         f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
     )
+
+
+def build_music_showcase_ffmpeg_cmd(
+    *,
+    ffmpeg_bin: str,
+    scene_paths: Sequence[str | Path],
+    music_audio_path: str | Path,
+    output_mp4_path: str | Path,
+    total_duration: float,
+    bpm: int = 120,
+    animation_style: str = "cinematic_zoom",
+    music_volume: float = 0.75,
+    fade_in_seconds: float = 0.6,
+    fade_out_seconds: float = 1.2,
+    enable_transitions: bool = True,
+) -> list[str]:
+    """Build FFmpeg command for a music-only 1080x1920 30fps H.264/AAC tech showcase Reel.
+
+    No TTS voice and no speech subtitles are included. Audio applies smooth fade-in, fade-out,
+    and clamped music volume. Visual cuts snap to the track BPM grid.
+    """
+    valid_paths = [Path(p) for p in scene_paths if p]
+    if not valid_paths:
+        raise ValueError("At least one scene image path is required to render a Reel.")
+
+    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    style_meta = ANIMATION_STYLES[style_key]
+    transitions = tuple(style_meta["transitions"])  # type: ignore[arg-type]
+    default_trans = float(style_meta["default_transition_sec"])  # type: ignore[arg-type]
+
+    safe_dur = max(5.0, float(total_duration))
+    safe_vol = max(0.05, min(1.0, float(music_volume)))
+    safe_fi = max(0.1, min(2.0, float(fade_in_seconds)))
+    safe_fo = max(0.2, min(3.0, float(fade_out_seconds)))
+    fade_out_start = max(0.0, safe_dur - safe_fo)
+
+    durations, eff_trans, _ = compute_showcase_scene_timings(
+        total_duration=safe_dur,
+        scene_count=len(valid_paths),
+        bpm=bpm,
+        transition_duration=default_trans if enable_transitions else 0.0,
+    )
+    use_xfade = bool(enable_transitions and len(valid_paths) > 1 and eff_trans > 0)
+    if not use_xfade:
+        durations, eff_trans, _ = compute_showcase_scene_timings(
+            total_duration=safe_dur,
+            scene_count=len(valid_paths),
+            bpm=bpm,
+            transition_duration=0.0,
+        )
+
+    cmd: list[str] = [ffmpeg_bin, "-y"]
+    for sp in valid_paths:
+        cmd.extend(["-i", str(sp)])
+    audio_idx = len(valid_paths)
+    # Loop uploaded short instrumental loops seamlessly up to safe_dur
+    cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
+
+    filter_parts: list[str] = []
+    for idx, dur in enumerate(durations):
+        frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
+        motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
+        filter_parts.append(
+            f"[{idx}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
+            f"crop=1240:2204,{motion},setsar=1,format=yuv420p,settb=AVTB[s{idx}]"
+        )
+
+    if len(valid_paths) == 1:
+        merged_label = "s0"
+    elif use_xfade:
+        prev = "s0"
+        cum_offset = durations[0] - eff_trans
+        for idx in range(1, len(valid_paths)):
+            trans_name = transitions[(idx - 1) % len(transitions)]
+            out_label = f"xf{idx}"
+            filter_parts.append(
+                f"[{prev}][s{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
+                f"offset={max(0.0, cum_offset):.3f}[{out_label}]"
+            )
+            prev = out_label
+            cum_offset += durations[idx] - eff_trans
+        merged_label = prev
+    else:
+        concat_inputs = "".join(f"[s{idx}]" for idx in range(len(valid_paths)))
+        filter_parts.append(f"{concat_inputs}concat=n={len(valid_paths)}:v=1:a=0[vcat]")
+        merged_label = "vcat"
+
+    # Trim audio strictly to exact video duration with smooth fade-in, fade-out, and volume
+    filter_parts.append(
+        f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
+        f"volume={safe_vol:.2f},"
+        f"afade=t=in:st=0:d={safe_fi:.2f},"
+        f"afade=t=out:st={fade_out_start:.2f}:d={safe_fo:.2f}[aout]"
+    )
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", f"[{merged_label}]",
+        "-map", "[aout]",
+        "-t", f"{safe_dur:.3f}",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "21",
+        "-r", str(REEL_FPS),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-movflags", "+faststart",
+        str(output_mp4_path),
+    ])
+    return cmd
+
+
+def render_music_showcase_reel(
+    *,
+    scene_paths: Sequence[str | Path],
+    music_audio_path: str | Path,
+    output_mp4_path: str | Path,
+    total_duration: float = 20.0,
+    bpm: int = 120,
+    animation_style: str = "cinematic_zoom",
+    music_volume: float = 0.75,
+) -> dict:
+    """Render a beat-synced music-only 1080x1920 30 FPS H.264/AAC tech showcase Reel."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found on PATH.")
+
+    out = Path(output_mp4_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    _, _, beat_cuts = compute_showcase_scene_timings(
+        total_duration=total_duration,
+        scene_count=len(scene_paths),
+        bpm=bpm,
+        transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]),  # type: ignore[arg-type]
+    )
+
+    used_transitions = len(scene_paths) > 1
+    cmd = build_music_showcase_ffmpeg_cmd(
+        ffmpeg_bin=ffmpeg,
+        scene_paths=scene_paths,
+        music_audio_path=music_audio_path,
+        output_mp4_path=out,
+        total_duration=total_duration,
+        bpm=bpm,
+        animation_style=style_key,
+        music_volume=music_volume,
+        enable_transitions=used_transitions,
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+    if res.returncode != 0 and used_transitions:
+        used_transitions = False
+        fallback_cmd = build_music_showcase_ffmpeg_cmd(
+            ffmpeg_bin=ffmpeg,
+            scene_paths=scene_paths,
+            music_audio_path=music_audio_path,
+            output_mp4_path=out,
+            total_duration=total_duration,
+            bpm=bpm,
+            animation_style=style_key,
+            music_volume=music_volume,
+            enable_transitions=False,
+        )
+        res = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=360)
+
+    if res.returncode != 0:
+        err_tail = (res.stderr or res.stdout or "FFmpeg failed")[-360:]
+        raise RuntimeError(f"FFmpeg music showcase render error: {err_tail}")
+
+    probe = probe_video(out)
+    dur = float(probe.get("duration_seconds") or 0)
+    probe["scene_count"] = len(scene_paths)
+    probe["animation_style"] = style_key
+    probe["has_transitions"] = used_transitions
+    probe["beat_synced"] = used_transitions
+    probe["beat_cut_points"] = beat_cuts
+    probe["bpm"] = bpm
+    probe["music_only"] = True
+    probe["subtitles_burned"] = False
+    probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
+    return probe
 
 
 def build_dynamic_reel_ffmpeg_cmd(
@@ -168,7 +513,7 @@ def build_dynamic_reel_ffmpeg_cmd(
     transition_duration: float = 0.45,
     enable_transitions: bool = True,
 ) -> list[str]:
-    """Build FFmpeg command for multi-scene 1080x1920 30fps H.264/AAC animated Reel."""
+    """Legacy narration + burned ASS subtitle command builder (opt-in music_only=False)."""
     valid_paths = [Path(p) for p in scene_paths if p]
     if not valid_paths:
         raise ValueError("At least one scene image path is required to render a Reel.")
@@ -200,10 +545,8 @@ def build_dynamic_reel_ffmpeg_cmd(
 
     filter_parts: list[str] = []
     for idx, dur in enumerate(durations):
-        # Pad total frames slightly (+1) so rounding never falls short of xfade offset
         frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
-        motion = _motion_expr_for_scene(idx, frames)
-        # Pre-scale slightly above 1080x1920 so zoompan motion stays crisp & smooth
+        motion = _motion_expr_for_scene(idx, frames, animation_style="cinematic_zoom")
         filter_parts.append(
             f"[{idx}:v]scale=1200:2134:force_original_aspect_ratio=increase,"
             f"crop=1200:2134,{motion},setsar=1,format=yuv420p,settb=AVTB[s{idx}]"
@@ -230,10 +573,8 @@ def build_dynamic_reel_ffmpeg_cmd(
         merged_label = "vcat"
 
     filter_parts.append(f"[{merged_label}]{ass_filter}[vout]")
-    filter_complex = ";".join(filter_parts)
-
     cmd.extend([
-        "-filter_complex", filter_complex,
+        "-filter_complex", ";".join(filter_parts),
         "-map", "[vout]",
         "-map", f"{audio_idx}:a",
         "-c:v", "libx264",
@@ -261,17 +602,13 @@ def render_dynamic_reel(
     fonts_dir: str | Path | None = None,
     transition_duration: float = 0.45,
 ) -> dict:
-    """Render an animated multi-scene 1080x1920 30 FPS H.264/AAC Reel with smooth transitions.
-
-    Falls back gracefully to animated concat (without xfade) if an FFmpeg binary lacks xfade support.
-    """
+    """Legacy narration + ASS subtitle vertical Reel renderer."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found on PATH.")
 
     out = Path(output_mp4_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-
     used_transitions = len(scene_paths) > 1
     cmd = build_dynamic_reel_ffmpeg_cmd(
         ffmpeg_bin=ffmpeg,
@@ -286,7 +623,6 @@ def render_dynamic_reel(
     )
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0 and used_transitions:
-        # Retry with clean animated concat (still dynamic Ken Burns motion, zero static frame)
         used_transitions = False
         fallback_cmd = build_dynamic_reel_ffmpeg_cmd(
             ffmpeg_bin=ffmpeg,
@@ -309,6 +645,8 @@ def render_dynamic_reel(
     dur = float(probe.get("duration_seconds") or 0)
     probe["scene_count"] = len(scene_paths)
     probe["has_transitions"] = used_transitions
+    probe["music_only"] = False
+    probe["subtitles_burned"] = True
     probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
     return probe
 
@@ -322,14 +660,13 @@ def render_vertical_reel(
     fonts_dir: str | Path | None = None,
     total_duration: float | None = None,
 ) -> dict:
-    """Backward-compatible single-poster vertical Reel renderer with subtle motion."""
-    resolved_duration = float(total_duration or 15.0)
+    """Backward-compatible single-poster vertical Reel renderer."""
     return render_dynamic_reel(
         scene_paths=[poster_image_path],
         narration_audio_path=narration_audio_path,
         ass_subtitle_path=ass_subtitle_path,
         output_mp4_path=output_mp4_path,
-        total_duration=resolved_duration,
+        total_duration=float(total_duration or 15.0),
         fonts_dir=fonts_dir,
         transition_duration=0.0,
     )

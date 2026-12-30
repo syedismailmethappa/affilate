@@ -8,31 +8,43 @@ import {
   Film,
   Image as ImageIcon,
   ListChecks,
+  Music,
+  Play,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
+  AnimationStyleOption,
   AppRoute,
   AutomationJobRecord,
   ContentDraft,
   MediaAssetRecord,
+  MusicStyleOption,
+  MusicTrackRecord,
   Product,
   VideoProjectRecord,
   WorkspaceConfig,
 } from '../types';
 import {
   buildCloudinaryDownloadUrl,
+  deleteMusicTrack,
   enqueueImageRender,
   enqueueReelRender,
   fetchAutomationJobs,
   fetchMediaAssets,
+  fetchMusicLibrary,
   fetchVideoProjects,
   fetchWorkspaceDrafts,
   fetchWorkspaceProducts,
   retryAutomationJob,
   scheduleApprovedContent,
+  uploadMusicTrack,
 } from '../lib/api';
 import { buildSrtPreview, getPublicPriceLabel, isProductPriceRestricted, validateTamilScript } from '../lib/validators';
 import { PageHeader } from './ui';
@@ -352,6 +364,96 @@ const PRESETS = [
   { key: 'product_comparison', label: 'Product Comparison', bg: '#0A1120', accent: '#38BDF8' },
 ];
 
+const FALLBACK_MUSIC_STYLES: MusicStyleOption[] = [
+  {
+    key: 'futuristic_electronic',
+    label: 'Futuristic Electronic',
+    description: 'Crisp synth pulse, arpeggiated highlights, and clean modern kick groove.',
+    default_bpm: 124,
+    recommended_categories: ['smartphones', 'electronics', 'computers'],
+  },
+  {
+    key: 'upbeat_tech',
+    label: 'Upbeat Tech Instrumental',
+    description: 'Energetic plucked leads and driving percussion for gadget reveals.',
+    default_bpm: 120,
+    recommended_categories: ['electronics', 'smartphones', 'accessories'],
+  },
+  {
+    key: 'cinematic_bass',
+    label: 'Cinematic Bass',
+    description: 'Deep sub-bass swells and wide impacts crafted for flagship product reveals.',
+    default_bpm: 96,
+    recommended_categories: ['computers', 'smartphones', 'electronics'],
+  },
+  {
+    key: 'minimal_electronic',
+    label: 'Minimal Electronic',
+    description: 'Clean marimba-synth motifs with restrained rhythmic pulse and clarity.',
+    default_bpm: 112,
+    recommended_categories: ['accessories', 'books', 'home_kitchen', 'other'],
+  },
+  {
+    key: 'luxury_ambient',
+    label: 'Luxury Ambient',
+    description: 'Warm evolving pads and delicate crystalline tones for refined branding.',
+    default_bpm: 84,
+    recommended_categories: ['fashion', 'beauty'],
+  },
+  {
+    key: 'modern_chill',
+    label: 'Modern Chill',
+    description: 'Smooth electric-piano chords with a relaxed beat for everyday lifestyle picks.',
+    default_bpm: 100,
+    recommended_categories: ['home_kitchen', 'fashion', 'books', 'beauty', 'other'],
+  },
+];
+
+const FALLBACK_ANIMATION_STYLES: AnimationStyleOption[] = [
+  {
+    key: 'cinematic_zoom',
+    label: 'Cinematic Zoom',
+    description: 'Smooth editorial zoom-ins, gentle vertical reveals, and subtle crossfades.',
+  },
+  {
+    key: 'parallax_drift',
+    label: 'Parallax Drift',
+    description: 'Multi-directional diagonal depth drift across hero product frames and spec cards.',
+  },
+  {
+    key: 'dynamic_slide',
+    label: 'Dynamic Slide',
+    description: 'Crisp beat-snapped slide and push transitions built for energetic tech launches.',
+  },
+  {
+    key: 'minimal_luxury',
+    label: 'Minimal Luxury',
+    description: 'Ultra-calm slow breathing zoom with silky dissolve transitions.',
+  },
+];
+
+const STYLE_PREVIEW_PROFILES: Record<string, { bpm: number; notes: number[]; wave: OscillatorType; bass: number }> = {
+  futuristic_electronic: { bpm: 124, notes: [293.66, 349.23, 440, 523.25], wave: 'sawtooth', bass: 73.42 },
+  upbeat_tech: { bpm: 120, notes: [261.63, 329.63, 392, 523.25], wave: 'triangle', bass: 65.41 },
+  cinematic_bass: { bpm: 96, notes: [196, 233.08, 293.66, 392], wave: 'sine', bass: 49.0 },
+  minimal_electronic: { bpm: 112, notes: [329.63, 392, 493.88, 659.25], wave: 'sine', bass: 82.41 },
+  luxury_ambient: { bpm: 84, notes: [220, 277.18, 329.63, 415.3], wave: 'sine', bass: 55.0 },
+  modern_chill: { bpm: 100, notes: [261.63, 311.13, 392, 466.16], wave: 'triangle', bass: 65.41 },
+};
+
+function computeShowcaseStages(totalSeconds: number) {
+  const clamped = Math.max(15, Math.min(25, Math.round(totalSeconds)));
+  const revealEnd = Math.max(2.5, Math.round(clamped * 0.15 * 10) / 10);
+  const featureEnd = Math.round(clamped * 0.4 * 10) / 10;
+  const specsEnd = Math.round(clamped * 0.7 * 10) / 10;
+  return [
+    { key: 'reveal', label: 'Reveal', range: `0–${revealEnd}s`, pct: Math.round((revealEnd / clamped) * 100) },
+    { key: 'hero_feature', label: 'Feature', range: `${revealEnd}–${featureEnd}s`, pct: Math.round(((featureEnd - revealEnd) / clamped) * 100) },
+    { key: 'specs', label: 'Specs', range: `${featureEnd}–${specsEnd}s`, pct: Math.round(((specsEnd - featureEnd) / clamped) * 100) },
+    { key: 'cta', label: 'Price & CTA', range: `${specsEnd}–${clamped}s`, pct: Math.max(10, 100 - Math.round((specsEnd / clamped) * 100)) },
+  ];
+}
+
 function isVerifiedDeal(product: Product): boolean {
   if (product.originalPriceVerified && product.originalPrice && product.originalPrice > product.currentPrice) {
     return true;
@@ -435,6 +537,28 @@ export function MediaStudioView({
   const [reelScript, setReelScript] = useState(
     'இன்று தயாரிப்பின் சரிபார்க்கப்பட்ட விவரங்களைப் பார்க்கலாம். தற்போதைய விலையை அதிகாரப்பூர்வ தளத்தில் சரிபார்க்கவும்.'
   );
+  // Music-only tech showcase defaults (ON by default, zero TTS, zero speech subtitles)
+  const [musicOnly, setMusicOnly] = useState(true);
+  const [musicStyle, setMusicStyle] = useState('auto');
+  const [musicTrackId, setMusicTrackId] = useState('');
+  const [animationStyle, setAnimationStyle] = useState('cinematic_zoom');
+  const [reelDuration, setReelDuration] = useState(20);
+  const [musicVolume, setMusicVolume] = useState(75);
+  const [isAuditioning, setIsAuditioning] = useState(false);
+  const [showMusicLibrary, setShowMusicLibrary] = useState(false);
+  const [trackFile, setTrackFile] = useState<File | null>(null);
+  const [trackTitle, setTrackTitle] = useState('');
+  const [trackStyle, setTrackStyle] = useState('upbeat_tech');
+  const [trackBpm, setTrackBpm] = useState('120');
+  const [trackLicenseType, setTrackLicenseType] = useState('');
+  const [trackRightsSource, setTrackRightsSource] = useState('');
+  const [trackPermissionEvidence, setTrackPermissionEvidence] = useState('');
+  const [trackCommercialConfirmed, setTrackCommercialConfirmed] = useState(false);
+  const [trackUploading, setTrackUploading] = useState(false);
+  const [trackDeletingId, setTrackDeletingId] = useState<string | null>(null);
+  const [confirmDeleteTrackId, setConfirmDeleteTrackId] = useState<string | null>(null);
+  const [musicFeedback, setMusicFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'schedule' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'warn'; text: string } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
@@ -454,6 +578,32 @@ export function MediaStudioView({
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioStopTimerRef = useRef<number | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopPreviewAudio = () => {
+    if (audioStopTimerRef.current !== null) {
+      window.clearTimeout(audioStopTimerRef.current);
+      audioStopTimerRef.current = null;
+    }
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.src = '';
+      audioElRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
+    }
+    setIsAuditioning(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopPreviewAudio();
+    };
+  }, []);
 
   const liveProductsQuery = useQuery({
     queryKey: ['workspace-products', baseUrl, liveWorkspaceId],
@@ -479,6 +629,12 @@ export function MediaStudioView({
     enabled: isLive,
   });
 
+  const musicLibraryQuery = useQuery({
+    queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchMusicLibrary(baseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const jobsQuery = useQuery({
     queryKey: ['workspace-render-jobs', baseUrl, liveWorkspaceId],
     queryFn: () => fetchAutomationJobs(baseUrl, liveWorkspaceId!),
@@ -493,6 +649,17 @@ export function MediaStudioView({
       return active ? 5000 : false;
     },
   });
+
+  const musicStyles: MusicStyleOption[] = musicLibraryQuery.data?.styles?.length
+    ? musicLibraryQuery.data.styles
+    : FALLBACK_MUSIC_STYLES;
+  const animationStyles: AnimationStyleOption[] = musicLibraryQuery.data?.animation_styles?.length
+    ? musicLibraryQuery.data.animation_styles
+    : FALLBACK_ANIMATION_STYLES;
+  const builtinTracks: MusicTrackRecord[] = musicLibraryQuery.data?.builtin_tracks ?? [];
+  const uploadedTracks: MusicTrackRecord[] = musicLibraryQuery.data?.uploaded_tracks ?? [];
+  const allSelectableTracks: MusicTrackRecord[] = [...uploadedTracks, ...builtinTracks];
+  const showcaseStages = useMemo(() => computeShowcaseStages(reelDuration), [reelDuration]);
 
   const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
   const activeDrafts = isLive ? (liveDraftsQuery.data ?? []) : drafts;
@@ -672,6 +839,182 @@ export function MediaStudioView({
     queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs', baseUrl, liveWorkspaceId] });
     queryClient.invalidateQueries({ queryKey: ['workspace-media-assets', baseUrl, liveWorkspaceId] });
     queryClient.invalidateQueries({ queryKey: ['workspace-video-projects', baseUrl, liveWorkspaceId] });
+    queryClient.invalidateQueries({ queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId] });
+  };
+
+  const resolvePreviewStyleKey = (): string => {
+    if (musicTrackId) {
+      const match = allSelectableTracks.find((t) => t.id === musicTrackId);
+      if (match && STYLE_PREVIEW_PROFILES[match.style]) return match.style;
+    }
+    if (musicStyle !== 'auto' && STYLE_PREVIEW_PROFILES[musicStyle]) return musicStyle;
+    const cat = selectedProduct?.category || 'electronics';
+    if (cat === 'smartphones') return 'futuristic_electronic';
+    if (cat === 'computers') return 'cinematic_bass';
+    if (cat === 'fashion' || cat === 'beauty') return 'luxury_ambient';
+    if (cat === 'home_kitchen') return 'modern_chill';
+    if (cat === 'accessories' || cat === 'books') return 'minimal_electronic';
+    return 'upbeat_tech';
+  };
+
+  const handleToggleAudition = (overrideTrack?: MusicTrackRecord) => {
+    if (isAuditioning && !overrideTrack) {
+      stopPreviewAudio();
+      return;
+    }
+    stopPreviewAudio();
+
+    const targetTrack =
+      overrideTrack || (musicTrackId ? allSelectableTracks.find((t) => t.id === musicTrackId) : undefined);
+
+    const vol = Math.max(0.05, Math.min(1, musicVolume / 100));
+
+    if (targetTrack?.source === 'uploaded_licensed' && targetTrack.storage_url) {
+      const el = new Audio(targetTrack.storage_url);
+      el.volume = vol;
+      audioElRef.current = el;
+      setIsAuditioning(true);
+      el.onended = () => stopPreviewAudio();
+      el.onerror = () => {
+        setMusicFeedback({ kind: 'err', text: 'Unable to play uploaded soundtrack preview in browser.' });
+        stopPreviewAudio();
+      };
+      el.play().catch(() => {
+        setMusicFeedback({ kind: 'err', text: 'Browser blocked audio autoplay. Click Preview again.' });
+        stopPreviewAudio();
+      });
+      audioStopTimerRef.current = window.setTimeout(() => stopPreviewAudio(), 12000);
+      return;
+    }
+
+    const styleKey = targetTrack?.style || resolvePreviewStyleKey();
+    const profile = STYLE_PREVIEW_PROFILES[styleKey] || STYLE_PREVIEW_PROFILES.upbeat_tech;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      setMusicFeedback({ kind: 'err', text: 'Web Audio API preview is unavailable in this browser.' });
+      return;
+    }
+    const ctx = new AudioCtx();
+    audioCtxRef.current = ctx;
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(0.001, ctx.currentTime);
+    master.gain.linearRampToValueAtTime(0.24 * vol, ctx.currentTime + 0.35);
+    master.gain.setValueAtTime(0.24 * vol, ctx.currentTime + 5.2);
+    master.gain.linearRampToValueAtTime(0.001, ctx.currentTime + 6.0);
+    master.connect(ctx.destination);
+
+    const beatSec = 60 / profile.bpm;
+    const totalBeats = Math.floor(6.0 / beatSec);
+    for (let b = 0; b < totalBeats; b += 1) {
+      const t = ctx.currentTime + b * beatSec;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = profile.wave;
+      osc.frequency.setValueAtTime(profile.notes[b % profile.notes.length], t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.28, t + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.001, t + Math.min(beatSec * 0.85, 0.55));
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + beatSec);
+
+      if (b % 2 === 0) {
+        const bassOsc = ctx.createOscillator();
+        const bassG = ctx.createGain();
+        bassOsc.type = 'sine';
+        bassOsc.frequency.setValueAtTime(profile.bass * 1.6, t);
+        bassOsc.frequency.exponentialRampToValueAtTime(profile.bass, t + 0.14);
+        bassG.gain.setValueAtTime(0.42, t);
+        bassG.gain.exponentialRampToValueAtTime(0.001, t + Math.min(beatSec * 1.5, 0.8));
+        bassOsc.connect(bassG);
+        bassG.connect(master);
+        bassOsc.start(t);
+        bassOsc.stop(t + beatSec * 1.6);
+      }
+    }
+    setIsAuditioning(true);
+    audioStopTimerRef.current = window.setTimeout(() => stopPreviewAudio(), 6100);
+  };
+
+  const handleUploadTrack = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isLive || !liveWorkspaceId) {
+      setMusicFeedback({ kind: 'err', text: 'Sign in to a Django workspace to upload soundtracks.' });
+      return;
+    }
+    if (!trackFile) {
+      setMusicFeedback({ kind: 'err', text: 'Select an MP3, WAV, M4A, AAC, or OGG instrumental file.' });
+      return;
+    }
+    if (!trackTitle.trim()) {
+      setMusicFeedback({ kind: 'err', text: 'Enter a soundtrack title.' });
+      return;
+    }
+    if (!trackCommercialConfirmed) {
+      setMusicFeedback({ kind: 'err', text: 'Confirm commercial-use rights before uploading.' });
+      return;
+    }
+    if (!trackLicenseType.trim() && !trackRightsSource.trim() && !trackPermissionEvidence.trim()) {
+      setMusicFeedback({
+        kind: 'err',
+        text: 'Provide license type, rights source, or permission evidence.',
+      });
+      return;
+    }
+
+    setTrackUploading(true);
+    setMusicFeedback(null);
+    try {
+      const fd = new FormData();
+      fd.append('workspace', liveWorkspaceId);
+      fd.append('file', trackFile);
+      fd.append('title', trackTitle.trim());
+      fd.append('style', trackStyle);
+      fd.append('bpm', trackBpm || '120');
+      fd.append('license_type', trackLicenseType.trim());
+      fd.append('rights_source', trackRightsSource.trim());
+      fd.append('permission_evidence', trackPermissionEvidence.trim());
+      fd.append('commercial_use_allowed', 'true');
+      const created = await uploadMusicTrack(baseUrl, fd);
+      queryClient.invalidateQueries({ queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId] });
+      setMusicTrackId(created.id);
+      setTrackFile(null);
+      setTrackTitle('');
+      setTrackLicenseType('');
+      setTrackRightsSource('');
+      setTrackPermissionEvidence('');
+      setTrackCommercialConfirmed(false);
+      setMusicFeedback({ kind: 'ok', text: `Uploaded '${created.title}' with commercial-use rights metadata.` });
+      onNotify?.('Soundtrack uploaded to workspace library.');
+    } catch (err) {
+      setMusicFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to upload soundtrack.',
+      });
+    } finally {
+      setTrackUploading(false);
+    }
+  };
+
+  const handleDeleteTrack = async (trackId: string) => {
+    if (!isLive) return;
+    setTrackDeletingId(trackId);
+    setMusicFeedback(null);
+    try {
+      await deleteMusicTrack(baseUrl, trackId);
+      if (musicTrackId === trackId) setMusicTrackId('');
+      setConfirmDeleteTrackId(null);
+      queryClient.invalidateQueries({ queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId] });
+      setMusicFeedback({ kind: 'ok', text: 'Soundtrack removed from workspace library.' });
+    } catch (err) {
+      setMusicFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to delete soundtrack.',
+      });
+    } finally {
+      setTrackDeletingId(null);
+    }
   };
 
   const handleGenerateImage = async () => {
@@ -716,16 +1059,18 @@ export function MediaStudioView({
 
   const handleRenderReel = async () => {
     if (!selectedProduct) return;
-    if (language === 'ta' && taValidation && !taValidation.valid) {
-      setFeedback({
-        kind: 'err',
-        text: `Tamil script validation failed: ${taValidation.errors.join(' ')}`,
-      });
-      return;
-    }
-    if (!reelScript.trim()) {
-      setFeedback({ kind: 'err', text: 'Enter a narration script before rendering a Reel.' });
-      return;
+    if (!musicOnly) {
+      if (language === 'ta' && taValidation && !taValidation.valid) {
+        setFeedback({
+          kind: 'err',
+          text: `Tamil script validation failed: ${taValidation.errors.join(' ')}`,
+        });
+        return;
+      }
+      if (!reelScript.trim()) {
+        setFeedback({ kind: 'err', text: 'Enter a narration script before rendering a narrated Reel.' });
+        return;
+      }
     }
     if (!isLive) {
       setFeedback({
@@ -737,25 +1082,44 @@ export function MediaStudioView({
     setBusyAction('reel');
     setFeedback(null);
     try {
-      const res = await enqueueReelRender(baseUrl, {
-        workspace: liveWorkspaceId!,
-        product: selectedProduct.id,
-        draft: selectedDraftId || null,
-        language,
-        voice_name: voice,
-        narration_script: reelScript.trim(),
-        duration_target_seconds: 28,
-      });
+      const payload = musicOnly
+        ? {
+            workspace: liveWorkspaceId!,
+            product: selectedProduct.id,
+            draft: selectedDraftId || null,
+            language,
+            music_only: true,
+            music_style: musicStyle,
+            music_track_id: musicTrackId || null,
+            animation_style: animationStyle,
+            music_volume: Math.round(musicVolume) / 100,
+            duration_target_seconds: reelDuration,
+            preset_key: presetKey,
+          }
+        : {
+            workspace: liveWorkspaceId!,
+            product: selectedProduct.id,
+            draft: selectedDraftId || null,
+            language,
+            music_only: false,
+            voice_name: voice,
+            narration_script: reelScript.trim(),
+            duration_target_seconds: 28,
+            preset_key: presetKey,
+          };
+      const res = await enqueueReelRender(baseUrl, payload);
       refreshStudioQueries();
       setFeedback({
         kind: res.duplicate ? 'warn' : 'ok',
         text: res.duplicate
           ? res.message || 'An identical Reel render job is already queued or running.'
           : res.dispatch_status === 'dispatched'
-            ? 'Reel render job dispatched to GitHub Actions FFmpeg worker.'
+            ? musicOnly
+              ? `Music-only ${reelDuration}s showcase Reel dispatched to GitHub Actions (TTS skipped, beat-synced transitions).`
+              : 'Legacy narrated Reel job dispatched to GitHub Actions FFmpeg worker.'
             : `Reel render job queued (${res.dispatch_status}). ${res.dispatch_note || 'Waiting for scheduler dispatch.'}`,
       });
-      onNotify?.('Reel render job submitted.');
+      onNotify?.(musicOnly ? 'Showcase Reel render job submitted.' : 'Reel render job submitted.');
     } catch (err) {
       setFeedback({
         kind: 'err',
@@ -1105,42 +1469,400 @@ export function MediaStudioView({
             </div>
           </div>
 
-          {/* Reel narration & render */}
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
-            <h2 className="text-sm font-semibold">Reel voice & MP4 render</h2>
-            <select
-              value={voice}
-              onChange={(e) => {
-                const nextVoice = e.target.value as typeof voice;
-                setVoice(nextVoice);
-                setLanguage(nextVoice.startsWith('ta-') ? 'ta' : 'en');
-              }}
-              className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-            >
-              <option value="ta-IN-ValluvarNeural">ta-IN-ValluvarNeural (Tamil Male)</option>
-              <option value="ta-IN-PallaviNeural">ta-IN-PallaviNeural (Tamil Female)</option>
-              <option value="en-IN-NeerjaNeural">en-IN-NeerjaNeural (English India)</option>
-            </select>
-            <textarea
-              rows={3}
-              value={reelScript}
-              onChange={(e) => setReelScript(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-            />
-            {language === 'ta' && taValidation && (
-              <p
-                className={`text-[11px] font-medium ${
-                  taValidation.valid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
-                }`}
+          {/* Tech Showcase Reel (Music-only default) */}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold">
+                  {musicOnly ? 'Tech Showcase Reel (Music-only)' : 'Legacy Narrated Reel (Opt-in)'}
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {musicOnly
+                    ? 'No voice narration, no TTS calls, no speech subtitles — instrumental music & beat-synced motion only.'
+                    : 'Optional legacy mode with TTS narration and burned Tamil/English subtitles.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMusicLibrary((prev) => !prev)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               >
-                {taValidation.valid
-                  ? `Tamil script valid (${Math.round(taValidation.tamilRatio * 100)}% Tamil).`
-                  : taValidation.errors.join(' ')}
-              </p>
+                <Music className="w-3.5 h-3.5" />
+                Library
+              </button>
+            </div>
+
+            {musicOnly ? (
+              <div className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">Music style</label>
+                    <select
+                      value={musicStyle}
+                      onChange={(e) => {
+                        setMusicStyle(e.target.value);
+                        setMusicTrackId('');
+                      }}
+                      className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="auto">Auto by product category</option>
+                      {musicStyles.map((s) => (
+                        <option key={s.key} value={s.key}>
+                          {s.label} ({s.default_bpm} BPM)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">Animation style</label>
+                    <select
+                      value={animationStyle}
+                      onChange={(e) => setAnimationStyle(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                    >
+                      {animationStyles.map((a) => (
+                        <option key={a.key} value={a.key}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-end gap-2">
+                  <div className="flex-1 min-w-0">
+                    <label className="block text-xs text-slate-500 mb-1">Soundtrack</label>
+                    <select
+                      value={musicTrackId}
+                      onChange={(e) => setMusicTrackId(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="">Auto-select (avoids consecutive repeats)</option>
+                      {uploadedTracks.length > 0 && (
+                        <optgroup label="Workspace licensed tracks">
+                          {uploadedTracks
+                            .filter((t) => t.commercial_use_allowed)
+                            .map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.title} ({t.style_label} · {t.bpm} BPM)
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                      {builtinTracks.length > 0 && (
+                        <optgroup label="Original synthesized tracks">
+                          {builtinTracks
+                            .filter((t) => musicStyle === 'auto' || t.style === musicStyle)
+                            .map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.title} ({t.bpm} BPM)
+                              </option>
+                            ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleAudition()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border shrink-0 whitespace-nowrap ${
+                      isAuditioning
+                        ? 'border-rose-500/60 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                        : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {isAuditioning ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    {isAuditioning ? 'Stop' : 'Preview'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500">Video duration</span>
+                      <span className="font-mono font-semibold">{reelDuration}s</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={15}
+                      max={25}
+                      step={1}
+                      value={reelDuration}
+                      onChange={(e) => setReelDuration(Number(e.target.value))}
+                      className="w-full accent-blue-600"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-400 font-mono">
+                      <span>15s</span>
+                      <span>20s default</span>
+                      <span>25s</span>
+                    </div>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500 inline-flex items-center gap-1">
+                        <Volume2 className="w-3.5 h-3.5" />
+                        Music volume
+                      </span>
+                      <span className="font-mono font-semibold">{musicVolume}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={5}
+                      max={100}
+                      step={5}
+                      value={musicVolume}
+                      onChange={(e) => setMusicVolume(Number(e.target.value))}
+                      className="w-full accent-blue-600"
+                    />
+                    <div className="flex justify-between text-[10px] text-slate-400 font-mono">
+                      <span>5%</span>
+                      <span>Fade in/out</span>
+                      <span>100%</span>
+                    </div>
+                  </label>
+                </div>
+
+                {/* 4-stage beat-synchronized structure preview */}
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                    <span className="font-medium text-slate-700 dark:text-slate-200">
+                      4-stage showcase timeline
+                    </span>
+                    <span className="font-mono">1080×1920 · 30 FPS</span>
+                  </div>
+                  <div className="flex h-2 rounded overflow-hidden gap-0.5">
+                    {showcaseStages.map((st, idx) => (
+                      <div
+                        key={st.key}
+                        style={{ width: `${st.pct}%` }}
+                        className={
+                          idx === 0
+                            ? 'bg-blue-500'
+                            : idx === 1
+                              ? 'bg-indigo-500'
+                              : idx === 2
+                                ? 'bg-cyan-500'
+                                : 'bg-emerald-500'
+                        }
+                      />
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 text-[10px] text-slate-600 dark:text-slate-400">
+                    {showcaseStages.map((st) => (
+                      <div key={st.key} className="truncate">
+                        <span className="font-medium text-slate-800 dark:text-slate-200 block">{st.label}</span>
+                        <span className="font-mono">{st.range}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <select
+                  value={voice}
+                  onChange={(e) => {
+                    const nextVoice = e.target.value as typeof voice;
+                    setVoice(nextVoice);
+                    setLanguage(nextVoice.startsWith('ta-') ? 'ta' : 'en');
+                  }}
+                  className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="ta-IN-ValluvarNeural">ta-IN-ValluvarNeural (Tamil Male)</option>
+                  <option value="ta-IN-PallaviNeural">ta-IN-PallaviNeural (Tamil Female)</option>
+                  <option value="en-IN-NeerjaNeural">en-IN-NeerjaNeural (English India)</option>
+                </select>
+                <textarea
+                  rows={3}
+                  value={reelScript}
+                  onChange={(e) => setReelScript(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+                {language === 'ta' && taValidation && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      taValidation.valid ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
+                    }`}
+                  >
+                    {taValidation.valid
+                      ? `Tamil script valid (${Math.round(taValidation.tamilRatio * 100)}% Tamil).`
+                      : taValidation.errors.join(' ')}
+                  </p>
+                )}
+                <pre className="p-3 rounded-lg bg-slate-900 text-slate-200 text-[11px] font-mono overflow-x-auto max-h-32">
+                  {srtPreview}
+                </pre>
+              </div>
             )}
-            <pre className="p-3 rounded-lg bg-slate-900 text-slate-200 text-[11px] font-mono overflow-x-auto max-h-32">
-              {srtPreview}
-            </pre>
+
+            {/* Soundtrack Library & Licensed Upload */}
+            {showMusicLibrary && (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold">Soundtrack Library & Licensed Upload</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowMusicLibrary(false)}
+                    className="text-slate-400 hover:text-slate-200"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {musicFeedback && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      musicFeedback.kind === 'ok'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-500'
+                    }`}
+                  >
+                    {musicFeedback.text}
+                  </p>
+                )}
+
+                {uploadedTracks.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-slate-500">Workspace uploaded tracks</p>
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                      {uploadedTracks.map((t) => (
+                        <div key={t.id} className="py-2 flex items-center justify-between gap-2 text-[11px]">
+                          <div className="min-w-0">
+                            <p className="font-semibold truncate text-slate-900 dark:text-slate-100">{t.title}</p>
+                            <p className="text-slate-500 truncate">
+                              {t.style_label} · {t.bpm} BPM · {t.license_type || t.rights_source || 'Commercial rights verified'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAudition(t)}
+                              className="p-1.5 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800"
+                              title="Preview track"
+                            >
+                              <Play className="w-3 h-3" />
+                            </button>
+                            {confirmDeleteTrackId === t.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={trackDeletingId === t.id}
+                                  onClick={() => handleDeleteTrack(t.id)}
+                                  className="px-2 py-1 rounded bg-rose-600 text-white text-[10px] font-semibold"
+                                >
+                                  {trackDeletingId === t.id ? '...' : 'Confirm'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTrackId(null)}
+                                  className="px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[10px]"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTrackId(t.id)}
+                                className="p-1.5 rounded border border-slate-300 dark:border-slate-700 text-rose-500 hover:bg-rose-500/10"
+                                title="Delete track"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <form onSubmit={handleUploadTrack} className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    Upload commercially licensed instrumental (MP3/WAV/M4A/AAC/OGG, max 15 MB)
+                  </p>
+                  <input
+                    type="file"
+                    accept=".mp3,.wav,.m4a,.aac,.ogg,audio/*"
+                    onChange={(e) => setTrackFile(e.target.files?.[0] || null)}
+                    className="w-full text-[11px] text-slate-500 file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:text-[11px] file:font-semibold file:bg-blue-600 file:text-white"
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={trackTitle}
+                      onChange={(e) => setTrackTitle(e.target.value)}
+                      placeholder="Track title"
+                      className="sm:col-span-2 px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                    <input
+                      type="number"
+                      min={60}
+                      max={200}
+                      value={trackBpm}
+                      onChange={(e) => setTrackBpm(e.target.value)}
+                      placeholder="BPM"
+                      className="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                  <select
+                    value={trackStyle}
+                    onChange={(e) => setTrackStyle(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                  >
+                    {musicStyles.map((s) => (
+                      <option key={s.key} value={s.key}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={trackLicenseType}
+                      onChange={(e) => setTrackLicenseType(e.target.value)}
+                      placeholder="License type (e.g. CC0 / Commercial)"
+                      className="px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                    <input
+                      type="text"
+                      value={trackRightsSource}
+                      onChange={(e) => setTrackRightsSource(e.target.value)}
+                      placeholder="Rights source / vendor"
+                      className="px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={trackPermissionEvidence}
+                    onChange={(e) => setTrackPermissionEvidence(e.target.value)}
+                    placeholder="Invoice ID, license URL, or permission note"
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                  />
+                  <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={trackCommercialConfirmed}
+                      onChange={(e) => setTrackCommercialConfirmed(e.target.checked)}
+                      className="mt-0.5 accent-emerald-600"
+                    />
+                    <span>
+                      I confirm this instrumental track is licensed for commercial social media use (never ripped from YouTube or Instagram).
+                    </span>
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={trackUploading || !isLive}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {trackUploading ? 'Uploading...' : 'Upload Licensed Soundtrack'}
+                  </button>
+                </form>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 onClick={handleRenderReel}
@@ -1148,7 +1870,7 @@ export function MediaStudioView({
                 className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 whitespace-nowrap"
               >
                 <Film className="w-3.5 h-3.5" />
-                {busyAction === 'reel' ? 'Queuing...' : 'Render Reel'}
+                {busyAction === 'reel' ? 'Queuing...' : musicOnly ? 'Render Showcase Reel' : 'Render Narrated Reel'}
               </button>
               <button
                 onClick={() => onNavigate?.('queue')}
@@ -1158,10 +1880,17 @@ export function MediaStudioView({
                 Send to Review Queue
               </button>
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              1080×1920 H.264/AAC 30 FPS narration-only Reels execute on GitHub Actions FFmpeg workers
-              with FFprobe verification before Cloudinary upload.
-            </p>
+
+            <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <span>1080×1920 H.264/AAC 30 FPS · FFprobe verified · Cloudinary</span>
+              <button
+                type="button"
+                onClick={() => setMusicOnly((prev) => !prev)}
+                className="underline hover:text-slate-200 shrink-0"
+              >
+                {musicOnly ? 'Use legacy voice narration' : 'Switch to music-only showcase'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1213,10 +1942,22 @@ export function MediaStudioView({
                       <div className="flex items-center justify-between gap-3">
                         <div className="min-w-0">
                           <span className="font-semibold text-slate-900 dark:text-slate-100 truncate block">
-                            {job.job_type === 'render_video' ? 'Reel MP4' : 'Graphic PNG'} · {title}
+                            {job.job_type === 'render_video'
+                              ? job.payload?.music_only === false
+                                ? 'Reel MP4 (Narrated)'
+                                : 'Showcase MP4 (Music-only)'
+                              : 'Graphic PNG'}{' '}
+                            · {title}
                           </span>
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Stage: {stage} · Attempt {job.attempt_count}/{job.max_retries} ·{' '}
+                            Stage: {stage}
+                            {job.job_type === 'render_video' && job.payload?.music_only !== false && job.payload?.music_style
+                              ? ` · ${String(job.payload.music_style).replace(/_/g, ' ')}`
+                              : ''}
+                            {job.job_type === 'render_video' && job.payload?.animation_style
+                              ? ` · ${String(job.payload.animation_style).replace(/_/g, ' ')}`
+                              : ''}{' '}
+                            · Attempt {job.attempt_count}/{job.max_retries} ·{' '}
                             {formatElapsed(job.created_at, job.status === 'completed' || job.status === 'failed' ? job.updated_at : undefined)}
                           </span>
                         </div>

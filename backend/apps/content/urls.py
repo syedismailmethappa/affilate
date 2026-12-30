@@ -4,6 +4,9 @@ from .views import (
     ContentDraftViewSet,
     ContentTemplateViewSet,
     MediaAssetViewSet,
+    MusicTrackDeleteView,
+    MusicTrackListView,
+    MusicTrackUploadView,
     StudioRenderImageView,
     StudioRenderReelView,
     StudioSchedulePostView,
@@ -22,5 +25,8 @@ urlpatterns = [
     path("studio/render-image/", StudioRenderImageView.as_view(), name="studio-render-image"),
     path("studio/render-reel/", StudioRenderReelView.as_view(), name="studio-render-reel"),
     path("studio/schedule-post/", StudioSchedulePostView.as_view(), name="studio-schedule-post"),
+    path("music-tracks/", MusicTrackListView.as_view(), name="music-track-list"),
+    path("music-tracks/upload/", MusicTrackUploadView.as_view(), name="music-track-upload"),
+    path("music-tracks/<uuid:pk>/", MusicTrackDeleteView.as_view(), name="music-track-delete"),
     path("", include(router.urls)),
 ]

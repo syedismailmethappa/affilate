@@ -29,10 +29,32 @@ import requests
 logger = logging.getLogger("apps.media_pipeline.worker")
 
 MAX_IMAGE_DOWNLOAD_BYTES = 15 * 1024 * 1024
+MAX_AUDIO_DOWNLOAD_BYTES = 20 * 1024 * 1024
 HEARTBEAT_INTERVAL_SECONDS = 30
 DEFAULT_LEASE_SECONDS = 300
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+ALLOWED_AUDIO_TYPES = {
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mp4",
+    "audio/aac",
+    "audio/x-m4a",
+    "audio/ogg",
+}
 _AMAZON_MARKERS = ("amazon.", "amzn.to", "media-amazon.com", "ssl-images-amazon.com")
+_BLOCKED_MUSIC_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "instagram.com",
+    "cdninstagram.com",
+    "fbcdn.net",
+    "tiktok.com",
+    "spotify.com",
+    "soundcloud.com",
+)
 
 
 def _bootstrap_django() -> None:
@@ -115,6 +137,62 @@ def _download_authorized_image(image_url: str, dest_dir: Path) -> Path | None:
             return dest
     except Exception as exc:
         logger.warning("worker.media.download_failed detail=%s", sanitize_error_message(str(exc)))
+        return None
+
+
+def _download_authorized_audio(audio_url: str, dest_dir: Path) -> Path | None:
+    """Download a workspace-uploaded commercially licensed soundtrack safely (no YT/IG scraping)."""
+    from apps.core.security import sanitize_error_message, validate_safe_external_url
+
+    cleaned_url = (audio_url or "").strip()
+    if not cleaned_url:
+        return None
+    low = cleaned_url.lower()
+    if any(marker in low for marker in _BLOCKED_MUSIC_HOSTS + _AMAZON_MARKERS):
+        logger.warning("worker.audio.blocked_copyrighted_host")
+        return None
+
+    try:
+        safe_url = validate_safe_external_url(cleaned_url, resolve_dns=True)
+    except ValueError as exc:
+        logger.warning("worker.audio.unsafe_url detail=%s", sanitize_error_message(str(exc)))
+        return None
+
+    try:
+        with requests.get(safe_url, stream=True, timeout=25, allow_redirects=False) as resp:
+            if resp.status_code != 200:
+                logger.warning("worker.audio.download_http status=%s", resp.status_code)
+                return None
+            content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type and content_type not in ALLOWED_AUDIO_TYPES and not content_type.startswith("audio/"):
+                logger.warning("worker.audio.bad_content_type type=%s", content_type)
+                return None
+            ext = {
+                "audio/wav": ".wav",
+                "audio/x-wav": ".wav",
+                "audio/mp4": ".m4a",
+                "audio/x-m4a": ".m4a",
+                "audio/aac": ".aac",
+                "audio/ogg": ".ogg",
+            }.get(content_type, ".mp3")
+            dest = dest_dir / f"soundtrack_uploaded{ext}"
+            total = 0
+            with dest.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_AUDIO_DOWNLOAD_BYTES:
+                        logger.warning("worker.audio.file_too_large")
+                        dest.unlink(missing_ok=True)
+                        return None
+                    fh.write(chunk)
+            if total == 0:
+                dest.unlink(missing_ok=True)
+                return None
+            return dest
+    except Exception as exc:
+        logger.warning("worker.audio.download_failed detail=%s", sanitize_error_message(str(exc)))
         return None
 
 
@@ -331,16 +409,32 @@ def execute_video_render(
     job=None,
     worker_id: str = "video-worker",
 ) -> dict[str, Any]:
-    """Execute vertical 1080x1920 H.264/AAC Reel render for a VideoProject and/or AutomationJob."""
+    """Execute vertical 1080x1920 H.264/AAC 30 FPS Reel render.
+
+    Defaults to MUSIC-ONLY tech product showcase mode (zero TTS API calls, zero speech subtitles,
+    beat-synchronized scene transitions, smooth zoom/pan/parallax motion, fade-in/out instrumental).
+    Legacy narration mode runs ONLY when job payload explicitly sets music_only=False.
+    """
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.cloudinary_storage import upload_media_asset
-    from apps.media_pipeline.image_renderer import render_reel_storyboard_frames
+    from apps.media_pipeline.image_renderer import (
+        render_reel_storyboard_frames,
+        render_tech_showcase_frames,
+    )
+    from apps.media_pipeline.music_library import (
+        select_soundtrack_for_product,
+        synthesize_instrumental_wav,
+    )
     from apps.media_pipeline.subtitles import build_ass, build_srt
     from apps.media_pipeline.tts_service import synthesize_narration
-    from apps.media_pipeline.video_renderer import render_dynamic_reel
+    from apps.media_pipeline.video_renderer import (
+        render_dynamic_reel,
+        render_music_showcase_reel,
+    )
 
     started = time.monotonic()
-    resolved_project_id = project_id or ((job.payload or {}).get("project_id") if job else None)
+    payload = dict(job.payload or {}) if job else {}
+    resolved_project_id = project_id or payload.get("project_id")
     if not resolved_project_id:
         raise ValueError("Missing VideoProject project_id for video render.")
 
@@ -360,6 +454,14 @@ def execute_video_render(
     product = project.product
     workspace = project.workspace
     language = "ta" if project.language == "ta" else "en"
+    music_only = bool(payload.get("music_only", True))
+    preset_key = str(payload.get("preset_key") or "electronics_spotlight")
+    animation_style = str(payload.get("animation_style") or "cinematic_zoom")
+    requested_music_style = str(payload.get("music_style") or "auto")
+    requested_track_id = str(payload.get("music_track_id") or "").strip() or None
+    music_volume = max(0.05, min(1.0, float(payload.get("music_volume", 0.75) or 0.75)))
+    target_duration = max(15.0, min(25.0, float(payload.get("duration_target_seconds") or project.duration_target_seconds or 20.0)))
+
     disclosure = (
         (project.draft.affiliate_disclosure if project.draft and project.draft.affiliate_disclosure else "")
         or (workspace.affiliate_disclosure_ta if language == "ta" else workspace.affiliate_disclosure_en)
@@ -385,56 +487,200 @@ def execute_video_render(
             _update_progress(job_id_str, worker_id, 15, "downloading_media")
             image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
 
-            _update_progress(job_id_str, worker_id, 30, "synthesizing_tts")
-            audio_path = tmp / "narration.mp3"
-            tts_info = synthesize_narration(
-                script=project.narration_script,
-                language=language,
-                voice_name=project.voice_name,
-                output_audio_path=audio_path,
-            )
-            actual_duration = float(tts_info["duration_seconds"])
-            normalized_script = tts_info["normalized_script"]
+            if music_only:
+                # --------------------------------------------------------------
+                # MUSIC-ONLY TECH PRODUCT SHOWCASE (zero TTS calls, zero subtitles)
+                # --------------------------------------------------------------
+                _update_progress(job_id_str, worker_id, 30, "selecting_soundtrack")
+                uploaded_assets = list(
+                    MediaAsset.objects.filter(
+                        workspace=workspace,
+                        asset_type=MediaAsset.AssetType.AUDIO,
+                    ).order_by("-created_at")[:50]
+                )
+                uploaded_tracks = []
+                for ua in uploaded_assets:
+                    ci = ua.codec_info or {}
+                    if ci.get("kind") != "music_track":
+                        continue
+                    uploaded_tracks.append(
+                        {
+                            "id": str(ua.id),
+                            "title": ci.get("title") or "Workspace Track",
+                            "style": ci.get("style") or "upbeat_tech",
+                            "bpm": ci.get("bpm"),
+                            "storage_url": ua.storage_url,
+                            "license_type": ci.get("license_type") or "",
+                            "rights_source": ci.get("rights_source") or "",
+                            "commercial_use_allowed": bool(ci.get("commercial_use_allowed")),
+                        }
+                    )
 
-            _update_progress(job_id_str, worker_id, 45, "generating_subtitles")
-            srt_text = build_srt(normalized_script, actual_duration, language=language)
-            ass_text = build_ass(normalized_script, actual_duration, language=language)
-            ass_path = tmp / "captions.ass"
-            ass_path.write_text(ass_text, encoding="utf-8")
+                last_video = (
+                    MediaAsset.objects.filter(
+                        workspace=workspace,
+                        asset_type=MediaAsset.AssetType.VIDEO,
+                    )
+                    .exclude(codec_info={})
+                    .order_by("-created_at")
+                    .first()
+                )
+                last_used_track_id = (
+                    str((last_video.codec_info or {}).get("music_track_id") or "").strip() or None
+                    if last_video
+                    else None
+                )
 
-            _update_progress(job_id_str, worker_id, 55, "rendering_storyboard")
-            storyboard = render_reel_storyboard_frames(
-                output_dir=tmp / "scenes",
-                preset_key="featured_product",
-                product_title=product.title,
-                merchant=product.merchant,
-                price_text=product.public_price_display,
-                original_price_text=_verified_original_price_text(product),
-                disclosure=disclosure,
-                has_media_rights=bool(image_path is not None),
-                block_without_rights=bool(workspace.block_render_without_media_rights),
-                product_image_path=image_path,
-                brand_name=brand["store_name"],
-                brand_primary_color=brand["primary_color"],
-                brand_secondary_color=brand["secondary_color"],
-                brand_bg_color=brand["background_color"],
-                specs=_extract_verified_specs(product, project.draft, max_items=6),
-                is_verified_deal=_is_verified_deal(product),
-                language=language,
-                category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
-            )
-            scene_paths = [s["path"] for s in storyboard["scenes"]]
+                selected_track = select_soundtrack_for_product(
+                    category=product.category,
+                    requested_style=requested_music_style,
+                    requested_track_id=requested_track_id,
+                    uploaded_tracks=uploaded_tracks,
+                    last_used_track_id=last_used_track_id,
+                )
 
-            _update_progress(job_id_str, worker_id, 70, "rendering_video")
-            mp4_path = tmp / f"reel_{project.id}.mp4"
-            probe = render_dynamic_reel(
-                scene_paths=scene_paths,
-                narration_audio_path=audio_path,
-                ass_subtitle_path=ass_path,
-                output_mp4_path=mp4_path,
-                total_duration=actual_duration,
-                fonts_dir=repo_fonts_dir if repo_fonts_dir.exists() else None,
-            )
+                audio_path: Path | None = None
+                if selected_track.get("source") == "uploaded_licensed" and selected_track.get("storage_url"):
+                    audio_path = _download_authorized_audio(str(selected_track["storage_url"]), tmp)
+                if audio_path is None:
+                    # Fall back cleanly to procedural original track (never downloads copyrighted audio)
+                    synth_id = (
+                        str(selected_track["id"])
+                        if str(selected_track.get("id", "")).startswith("builtin:")
+                        else select_soundtrack_for_product(
+                            category=product.category,
+                            requested_style=selected_track.get("style") or requested_music_style,
+                            last_used_track_id=last_used_track_id,
+                        )["id"]
+                    )
+                    synth_out = tmp / "instrumental.wav"
+                    synth_info = synthesize_instrumental_wav(
+                        track_id=synth_id,
+                        duration_seconds=target_duration,
+                        output_path=synth_out,
+                    )
+                    audio_path = synth_out
+                    selected_track = {
+                        **selected_track,
+                        "id": synth_info["track_id"],
+                        "title": synth_info["title"],
+                        "style": synth_info["style"],
+                        "bpm": synth_info["bpm"],
+                        "source": "builtin_original",
+                    }
+
+                _update_progress(job_id_str, worker_id, 50, "rendering_showcase_frames")
+                storyboard = render_tech_showcase_frames(
+                    output_dir=tmp / "showcase",
+                    preset_key=preset_key,
+                    product_title=product.title,
+                    merchant=product.merchant,
+                    price_text=product.public_price_display,
+                    original_price_text=_verified_original_price_text(product),
+                    disclosure=disclosure,
+                    has_media_rights=bool(image_path is not None),
+                    block_without_rights=bool(workspace.block_render_without_media_rights),
+                    product_image_path=image_path,
+                    brand_name=brand["store_name"],
+                    brand_primary_color=brand["primary_color"],
+                    brand_secondary_color=brand["secondary_color"],
+                    brand_bg_color=brand["background_color"],
+                    specs=_extract_verified_specs(product, project.draft, max_items=5),
+                    is_verified_deal=_is_verified_deal(product),
+                    language=language,
+                    category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+                )
+                scene_paths = [s["path"] for s in storyboard["scenes"]]
+
+                _update_progress(job_id_str, worker_id, 72, "rendering_video")
+                mp4_path = tmp / f"reel_{project.id}.mp4"
+                probe = render_music_showcase_reel(
+                    scene_paths=scene_paths,
+                    music_audio_path=audio_path,
+                    output_mp4_path=mp4_path,
+                    total_duration=target_duration,
+                    bpm=int(selected_track.get("bpm") or 120),
+                    animation_style=animation_style,
+                    music_volume=music_volume,
+                )
+                srt_text = ""
+                ass_text = ""
+                normalized_script = ""
+                extra_codec_info = {
+                    "music_only": True,
+                    "tts_skipped": True,
+                    "subtitles_burned": False,
+                    "music_style": selected_track.get("style"),
+                    "music_track_id": selected_track.get("id"),
+                    "music_track_title": selected_track.get("title"),
+                    "music_source": selected_track.get("source"),
+                    "music_volume": music_volume,
+                    "bpm": selected_track.get("bpm"),
+                    "animation_style": animation_style,
+                    "structure": storyboard.get("structure"),
+                }
+            else:
+                # --------------------------------------------------------------
+                # LEGACY NARRATION MODE (explicit opt-in music_only=False)
+                # --------------------------------------------------------------
+                _update_progress(job_id_str, worker_id, 30, "synthesizing_tts")
+                audio_path = tmp / "narration.mp3"
+                tts_info = synthesize_narration(
+                    script=project.narration_script,
+                    language=language,
+                    voice_name=project.voice_name,
+                    output_audio_path=audio_path,
+                )
+                actual_duration = float(tts_info["duration_seconds"])
+                normalized_script = tts_info["normalized_script"]
+
+                _update_progress(job_id_str, worker_id, 45, "generating_subtitles")
+                srt_text = build_srt(normalized_script, actual_duration, language=language)
+                ass_text = build_ass(normalized_script, actual_duration, language=language)
+                ass_path = tmp / "captions.ass"
+                ass_path.write_text(ass_text, encoding="utf-8")
+
+                _update_progress(job_id_str, worker_id, 55, "rendering_storyboard")
+                storyboard = render_reel_storyboard_frames(
+                    output_dir=tmp / "scenes",
+                    preset_key=preset_key,
+                    product_title=product.title,
+                    merchant=product.merchant,
+                    price_text=product.public_price_display,
+                    original_price_text=_verified_original_price_text(product),
+                    disclosure=disclosure,
+                    has_media_rights=bool(image_path is not None),
+                    block_without_rights=bool(workspace.block_render_without_media_rights),
+                    product_image_path=image_path,
+                    brand_name=brand["store_name"],
+                    brand_primary_color=brand["primary_color"],
+                    brand_secondary_color=brand["secondary_color"],
+                    brand_bg_color=brand["background_color"],
+                    specs=_extract_verified_specs(product, project.draft, max_items=6),
+                    is_verified_deal=_is_verified_deal(product),
+                    language=language,
+                    category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+                )
+                scene_paths = [s["path"] for s in storyboard["scenes"]]
+
+                _update_progress(job_id_str, worker_id, 70, "rendering_video")
+                mp4_path = tmp / f"reel_{project.id}.mp4"
+                probe = render_dynamic_reel(
+                    scene_paths=scene_paths,
+                    narration_audio_path=audio_path,
+                    ass_subtitle_path=ass_path,
+                    output_mp4_path=mp4_path,
+                    total_duration=actual_duration,
+                    fonts_dir=repo_fonts_dir if repo_fonts_dir.exists() else None,
+                )
+                extra_codec_info = {
+                    "music_only": False,
+                    "tts_skipped": False,
+                    "subtitles_burned": True,
+                    "voice_name": project.voice_name,
+                    "tts_provider": tts_info["provider"],
+                    "narration_duration_seconds": actual_duration,
+                }
 
             _update_progress(job_id_str, worker_id, 88, "uploading_cloudinary")
             folder = f"affiliatepilot/{workspace.slug}/reels"
@@ -451,10 +697,8 @@ def execute_video_render(
             duration_seconds=probe["duration_seconds"],
             codec_info={
                 **probe,
+                **extra_codec_info,
                 "language": language,
-                "voice_name": project.voice_name,
-                "tts_provider": tts_info["provider"],
-                "narration_duration_seconds": actual_duration,
                 "scene_count": storyboard["scene_count"],
                 "font_diagnostics": storyboard.get("font_diagnostics"),
                 "format": upload_res.get("format") or "mp4",
@@ -492,6 +736,7 @@ def execute_video_render(
             "width": asset.width,
             "height": asset.height,
             "duration_seconds": asset.duration_seconds,
+            "music_only": music_only,
             "verified_by_ffprobe": True,
             "used_text_only_fallback": asset.used_text_only_fallback,
             "execution_seconds": elapsed,

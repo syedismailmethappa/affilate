@@ -21,6 +21,13 @@ from apps.automation.serializers import AutomationJobSerializer, ScheduledPostSe
 from apps.commerce.models import Product
 from apps.core.permissions import ROLE_RANK, IsWorkspaceMember, get_workspace_role
 from apps.media_pipeline.image_renderer import PRESET_PALETTES, SIZES
+from apps.media_pipeline.music_library import (
+    BUILTIN_BY_ID,
+    MUSIC_STYLES,
+    list_builtin_tracks,
+    list_music_styles,
+)
+from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .models import ContentDraft, ContentTemplate, MediaAsset, VideoProject
 from .serializers import (
     ContentDraftSerializer,
@@ -310,7 +317,11 @@ class StudioRenderImageView(APIView):
 
 
 class StudioRenderReelView(APIView):
-    """Create a validated VideoProject and queue a server-backed vertical 1080x1920 MP4 Reel job."""
+    """Create a VideoProject and queue a vertical 1080x1920 30 FPS H.264/AAC MP4 Reel job.
+
+    Defaults to music-only tech showcase mode (zero TTS API calls, zero speech subtitles,
+    beat-synchronized transitions, instrumental background music only).
+    """
 
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
     required_role = "editor"
@@ -342,26 +353,92 @@ class StudioRenderReelView(APIView):
             )
 
         language = "ta" if str(request.data.get("language", "ta")) == "ta" else "en"
-        default_voice = VideoProject.Voice.TA_VALLUVAR if language == "ta" else VideoProject.Voice.EN_NEERJA
-        voice_name = str(request.data.get("voice_name", default_voice))
-        script = str(request.data.get("narration_script", "")).strip()
+        preset_key = str(request.data.get("preset_key", "electronics_spotlight"))
+        if preset_key not in PRESET_PALETTES:
+            preset_key = "electronics_spotlight"
 
-        if not script:
-            return Response({"detail": "narration_script is required."}, status=status.HTTP_400_BAD_REQUEST)
+        # Music-only mode is ON by default
+        raw_music_only = request.data.get("music_only", True)
+        music_only = raw_music_only if isinstance(raw_music_only, bool) else str(raw_music_only).strip().lower() not in ("0", "false", "no")
+
+        music_style = str(request.data.get("music_style") or "auto").strip().lower()
+        if music_style != "auto" and music_style not in MUSIC_STYLES:
+            return Response(
+                {"detail": f"Unsupported music_style '{music_style}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        animation_style = str(request.data.get("animation_style") or "cinematic_zoom").strip().lower()
+        if animation_style not in ANIMATION_STYLES:
+            return Response(
+                {"detail": f"Unsupported animation_style '{animation_style}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
-            ensure_voice_matches_language(language, voice_name)
-        except ValueError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            music_volume = float(request.data.get("music_volume", 0.75))
+        except (TypeError, ValueError):
+            music_volume = 0.75
+        music_volume = round(max(0.05, min(1.0, music_volume)), 2)
 
-        normalized = script
-        if language == "ta":
-            validation = validate_tamil_script(script)
-            if not validation.valid:
+        try:
+            duration_target = int(request.data.get("duration_target_seconds", 20) or 20)
+        except (TypeError, ValueError):
+            duration_target = 20
+
+        music_track_id = str(request.data.get("music_track_id") or "").strip() or None
+        if music_track_id and not music_track_id.startswith("builtin:"):
+            track_asset = MediaAsset.objects.filter(
+                id=music_track_id,
+                workspace=ws,
+                asset_type=MediaAsset.AssetType.AUDIO,
+            ).first()
+            if not track_asset or (track_asset.codec_info or {}).get("kind") != "music_track":
                 return Response(
-                    {"detail": "; ".join(validation.errors), "errors": validation.errors},
+                    {"detail": "Selected soundtrack was not found in this workspace."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if not bool((track_asset.codec_info or {}).get("commercial_use_allowed")):
+                return Response(
+                    {"detail": "Selected soundtrack does not have commercial-use rights confirmed."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            normalized = validation.normalized_text
+        elif music_track_id and music_track_id not in BUILTIN_BY_ID:
+            return Response({"detail": "Unknown built-in soundtrack ID."}, status=status.HTTP_400_BAD_REQUEST)
+
+        default_voice = VideoProject.Voice.TA_VALLUVAR if language == "ta" else VideoProject.Voice.EN_NEERJA
+        voice_name = str(request.data.get("voice_name") or default_voice)
+        script = ""
+        normalized = ""
+
+        if music_only:
+            duration_target = max(15, min(duration_target, 25))
+            dedupe_key = (
+                f"render_video:{ws.id}:{product.id}:music:{language}:"
+                f"{music_style}:{music_track_id or 'auto'}:{animation_style}:{duration_target}:{preset_key}"
+            )
+        else:
+            duration_target = max(10, min(duration_target, 90))
+            script = str(request.data.get("narration_script", "")).strip()
+            if not script:
+                return Response(
+                    {"detail": "narration_script is required when music_only=false."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                ensure_voice_matches_language(language, voice_name)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            normalized = script
+            if language == "ta":
+                validation = validate_tamil_script(script)
+                if not validation.valid:
+                    return Response(
+                        {"detail": "; ".join(validation.errors), "errors": validation.errors},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                normalized = validation.normalized_text
+            dedupe_key = f"render_video:{ws.id}:{product.id}:{language}:{voice_name}"
 
         draft_obj = None
         draft_id = request.data.get("draft")
@@ -370,7 +447,6 @@ class StudioRenderReelView(APIView):
             if not draft_obj:
                 return Response({"detail": "Draft not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
 
-        dedupe_key = f"render_video:{ws.id}:{product.id}:{language}:{voice_name}"
         existing = find_duplicate_active_render_job(ws, AutomationJob.JobType.RENDER_VIDEO, dedupe_key)
         if existing:
             return Response(
@@ -379,7 +455,7 @@ class StudioRenderReelView(APIView):
                     "job": AutomationJobSerializer(existing).data,
                     "project_id": (existing.payload or {}).get("project_id"),
                     "dispatch_status": "already_queued",
-                    "message": "A Reel render job for this product and voice is already queued or running.",
+                    "message": "An identical Reel render job is already queued or running.",
                 },
                 status=status.HTTP_200_OK,
             )
@@ -392,7 +468,7 @@ class StudioRenderReelView(APIView):
             voice_name=voice_name,
             narration_script=script,
             normalized_script=normalized,
-            duration_target_seconds=max(10, min(int(request.data.get("duration_target_seconds", 28) or 28), 90)),
+            duration_target_seconds=duration_target,
             render_status=VideoProject.RenderStatus.PENDING,
         )
 
@@ -403,6 +479,13 @@ class StudioRenderReelView(APIView):
             payload={
                 "dedupe_key": dedupe_key,
                 "manual_render": True,
+                "music_only": music_only,
+                "music_style": music_style,
+                "music_track_id": music_track_id,
+                "animation_style": animation_style,
+                "music_volume": music_volume,
+                "duration_target_seconds": duration_target,
+                "preset_key": preset_key,
                 "product_id": str(product.id),
                 "product_title": product.title[:120],
                 "project_id": str(project.id),
@@ -427,12 +510,245 @@ class StudioRenderReelView(APIView):
                 "duplicate": False,
                 "project": VideoProjectSerializer(project).data,
                 "job": AutomationJobSerializer(job).data,
+                "music_only": music_only,
                 "dispatch_status": "dispatched" if ok else "queued_for_scheduler",
                 "dispatch_note": dispatch_note,
                 "text_only_expected": not has_rights,
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+class MusicTrackListView(APIView):
+    """List built-in original instrumental tracks + workspace commercial-use soundtracks."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def get(self, request):
+        ws_id = request.query_params.get("workspace")
+        ws, err = _resolve_studio_workspace(request, ws_id, min_role="viewer")
+        if err:
+            return err
+
+        uploaded_assets = MediaAsset.objects.filter(
+            workspace=ws,
+            asset_type=MediaAsset.AssetType.AUDIO,
+        ).order_by("-created_at")
+
+        uploaded_tracks = []
+        for asset in uploaded_assets:
+            ci = asset.codec_info or {}
+            if ci.get("kind") != "music_track":
+                continue
+            uploaded_tracks.append(
+                {
+                    "id": str(asset.id),
+                    "title": ci.get("title") or "Workspace Soundtrack",
+                    "style": ci.get("style") or "upbeat_tech",
+                    "style_label": MUSIC_STYLES.get(ci.get("style") or "", {}).get("label", "Custom"),
+                    "bpm": ci.get("bpm") or 112,
+                    "source": "uploaded_licensed",
+                    "storage_url": asset.storage_url,
+                    "duration_seconds": asset.duration_seconds,
+                    "license_type": ci.get("license_type") or "",
+                    "rights_source": ci.get("rights_source") or "",
+                    "permission_evidence": ci.get("permission_evidence") or "",
+                    "commercial_use_allowed": bool(ci.get("commercial_use_allowed")),
+                    "created_at": asset.created_at.isoformat(),
+                }
+            )
+
+        return Response(
+            {
+                "styles": list_music_styles(),
+                "animation_styles": [
+                    {"key": k, "label": v["label"], "description": v["description"]}
+                    for k, v in ANIMATION_STYLES.items()
+                ],
+                "builtin_tracks": list_builtin_tracks(),
+                "uploaded_tracks": uploaded_tracks,
+            }
+        )
+
+
+class MusicTrackUploadView(APIView):
+    """Upload a commercially licensed instrumental soundtrack to Cloudinary (no YT/IG scraping)."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    required_role = "editor"
+
+    MAX_AUDIO_BYTES = 15 * 1024 * 1024
+    ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg"}
+    ALLOWED_MIME_TYPES = {
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/mp4",
+        "audio/aac",
+        "audio/x-m4a",
+        "audio/ogg",
+    }
+
+    def post(self, request):
+        import os
+        import tempfile
+        from pathlib import Path
+        from apps.accounts.models import AuditLog
+        from apps.core.security import sanitize_error_message
+        from apps.media_pipeline.cloudinary_storage import upload_media_asset
+
+        ws, err = _resolve_studio_workspace(request, request.data.get("workspace"), min_role="editor")
+        if err:
+            return err
+
+        upload = request.FILES.get("file")
+        if not upload:
+            return Response({"detail": "Audio file is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if upload.size <= 0 or upload.size > self.MAX_AUDIO_BYTES:
+            return Response(
+                {"detail": "Audio file must be between 1 byte and 15 MB."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ext = Path(upload.name or "").suffix.lower()
+        if ext not in self.ALLOWED_EXTENSIONS:
+            return Response(
+                {"detail": "Only MP3, WAV, M4A, AAC, and OGG instrumental files are permitted."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        content_type = (getattr(upload, "content_type", "") or "").lower().split(";", 1)[0].strip()
+        if content_type and content_type not in self.ALLOWED_MIME_TYPES:
+            return Response(
+                {"detail": "Unsupported audio MIME type. Use MP3, WAV, M4A, AAC, or OGG."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        title = str(request.data.get("title") or "").strip()[:120]
+        if not title:
+            return Response({"detail": "Soundtrack title is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        style = str(request.data.get("style") or "upbeat_tech").strip().lower()
+        if style not in MUSIC_STYLES:
+            return Response({"detail": f"Unsupported music style '{style}'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        commercial_ok = str(request.data.get("commercial_use_allowed", "")).strip().lower() in ("1", "true", "yes")
+        if not commercial_ok:
+            return Response(
+                {"detail": "You must confirm commercial-use rights before uploading a soundtrack."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        license_type = str(request.data.get("license_type") or "").strip()[:160]
+        rights_source = str(request.data.get("rights_source") or "").strip()[:240]
+        permission_evidence = str(request.data.get("permission_evidence") or "").strip()[:400]
+        if not (license_type or rights_source or permission_evidence):
+            return Response(
+                {"detail": "Provide license_type, rights_source, or permission_evidence for soundtrack rights."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            bpm = max(60, min(180, int(request.data.get("bpm") or MUSIC_STYLES[style]["default_bpm"])))
+        except (TypeError, ValueError):
+            bpm = int(MUSIC_STYLES[style]["default_bpm"])
+
+        tmp_path: str | None = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="affiliatepilot_music_", suffix=ext)
+            with os.fdopen(fd, "wb") as out_f:
+                for chunk in upload.chunks():
+                    out_f.write(chunk)
+
+            folder = f"affiliatepilot/{ws.slug}/music"
+            # Cloudinary stores audio uploads under resource_type="video"
+            cloud_res = upload_media_asset(tmp_path, resource_type="video", folder=folder)
+        except RuntimeError as exc:
+            return Response(
+                {"detail": sanitize_error_message(str(exc))},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except Exception as exc:
+            return Response(
+                {"detail": sanitize_error_message(f"Audio upload failed: {exc}")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        asset = MediaAsset.objects.create(
+            workspace=ws,
+            product=None,
+            asset_type=MediaAsset.AssetType.AUDIO,
+            storage_url=cloud_res["secure_url"],
+            cloudinary_public_id=cloud_res["public_id"],
+            codec_info={
+                "kind": "music_track",
+                "title": title,
+                "style": style,
+                "bpm": bpm,
+                "format": cloud_res.get("format") or ext.lstrip("."),
+                "bytes": cloud_res.get("bytes"),
+                "license_type": license_type,
+                "rights_source": rights_source,
+                "permission_evidence": permission_evidence,
+                "commercial_use_allowed": True,
+                "uploaded_by": str(request.user.id),
+            },
+            used_text_only_fallback=False,
+            verified_by_ffprobe=False,
+        )
+        AuditLog.objects.create(
+            workspace=ws,
+            actor=request.user,
+            action="music.track.uploaded",
+            resource_type="MediaAsset",
+            resource_id=str(asset.id),
+            summary=f"Uploaded commercial-use soundtrack '{title[:60]}' ({style}).",
+        )
+        return Response(
+            {
+                "id": str(asset.id),
+                "title": title,
+                "style": style,
+                "style_label": MUSIC_STYLES[style]["label"],
+                "bpm": bpm,
+                "source": "uploaded_licensed",
+                "storage_url": asset.storage_url,
+                "license_type": license_type,
+                "rights_source": rights_source,
+                "permission_evidence": permission_evidence,
+                "commercial_use_allowed": True,
+                "created_at": asset.created_at.isoformat(),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class MusicTrackDeleteView(APIView):
+    """Delete a workspace-uploaded soundtrack (isolated to active workspace & editor+ role)."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    required_role = "editor"
+
+    def delete(self, request, pk: str):
+        asset = MediaAsset.objects.filter(
+            id=pk,
+            asset_type=MediaAsset.AssetType.AUDIO,
+            workspace__memberships__user=request.user,
+            workspace__memberships__is_active=True,
+        ).first()
+        if not asset or (asset.codec_info or {}).get("kind") != "music_track":
+            return Response({"detail": "Soundtrack not found."}, status=status.HTTP_404_NOT_FOUND)
+        role = get_workspace_role(request.user, str(asset.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response({"detail": "Requires editor permission."}, status=status.HTTP_403_FORBIDDEN)
+        asset.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class StudioSchedulePostView(APIView):

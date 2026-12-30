@@ -1482,3 +1482,392 @@ def render_reel_storyboard_frames(
         "is_verified_deal": bool(is_verified_deal),
         "font_diagnostics": get_font_diagnostics(),
     }
+
+
+def _showcase_shell(
+    *,
+    preset_key: str,
+    header_label: str,
+    brand_name: str,
+    accent_hex: str,
+    secondary_hex: str,
+    top_hex: str,
+    disclosure: str,
+    font_path: str | None,
+    stage_index: int,
+    stage_count: int = 4,
+) -> tuple[Image.Image, ImageDraw.ImageDraw, int]:
+    """Create a full-bleed 1080x1920 tech showcase frame shell (no subtitle gap; readable disclosure)."""
+    width, height = 1080, 1920
+    _, bg_bottom, _, _, _ = PRESET_PALETTES.get(preset_key, PRESET_PALETTES["featured_product"])
+    canvas = _create_premium_backdrop(width, height, top_hex, bg_bottom, accent_hex, secondary_hex)
+    draw = ImageDraw.Draw(canvas)
+    margin = 68
+
+    _draw_header_bar(
+        canvas,
+        draw,
+        width=width,
+        margin=margin,
+        header_label=header_label,
+        brand_name=brand_name,
+        accent_hex=accent_hex,
+        font_path=font_path,
+    )
+
+    # Minimal sleek progress indicator bar at top beneath header (no busy chrome)
+    bar_y = 102
+    gap = 12
+    seg_w = (width - margin * 2 - gap * (stage_count - 1)) // stage_count
+    for i in range(stage_count):
+        sx0 = margin + i * (seg_w + gap)
+        color = accent_hex if i <= stage_index else "#1E293B"
+        draw.rounded_rectangle([sx0, bar_y, sx0 + seg_w, bar_y + 5], radius=3, fill=color)
+
+    disc_top_y = _draw_disclosure_footer(
+        canvas,
+        draw,
+        width=width,
+        height=height,
+        margin=margin,
+        disclosure=disclosure,
+        accent_hex=accent_hex,
+        font_path=font_path,
+        bottom_pad=42,
+        max_lines=3,
+        font_size=21,
+    )
+    return canvas, draw, disc_top_y - 36
+
+
+def render_tech_showcase_frames(
+    *,
+    output_dir: str | Path,
+    preset_key: str,
+    product_title: str,
+    merchant: str,
+    price_text: str,
+    disclosure: str,
+    has_media_rights: bool,
+    block_without_rights: bool = False,
+    product_image_path: str | Path | None = None,
+    font_path: str | None = None,
+    brand_name: str = "AffiliatePilot AI",
+    brand_primary_color: str | None = None,
+    brand_secondary_color: str | None = None,
+    brand_bg_color: str | None = None,
+    specs: Iterable[str] | None = None,
+    is_verified_deal: bool = False,
+    language: str = "ta",
+    original_price_text: str | None = None,
+    category: str | None = None,
+) -> dict:
+    """Render 4 cohesive 1080x1920 music-only tech showcase frames:
+
+      1. reveal       (0-3s):  Cinematic product reveal & name
+      2. hero_feature (3-8s):  Main verified product feature (or verified price spotlight)
+      3. specs        (8-14s): Additional verified specification cards
+      4. cta          (14-20s): Clean product showcase closing card, price & affiliate CTA
+
+    Never fabricates specs, ratings, reviews, discounts, or unauthorized product images.
+    """
+    if not has_media_rights and block_without_rights:
+        raise PermissionError("Media rights unavailable and workspace policy blocks text-only fallback.")
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bg_top, _, default_accent, _, default_label = PRESET_PALETTES.get(
+        preset_key, PRESET_PALETTES["electronics_spotlight"]
+    )
+    header_label = "FEATURED PRODUCT" if (preset_key == "deal_of_the_day" and not is_verified_deal) else default_label
+    accent_hex = _safe_hex(brand_primary_color, default_accent)
+    secondary_hex = _safe_hex(brand_secondary_color, "#10B981")
+    top_hex = _safe_hex(brand_bg_color, bg_top)
+    margin = 68
+    content_w = 1080 - margin * 2
+    spec_items = [s.strip() for s in (specs or []) if s and s.strip()][:5]
+    has_valid_image = bool(has_media_rights and product_image_path and Path(product_image_path).exists())
+    used_text_only = not has_valid_image
+
+    scenes: list[dict[str, str]] = []
+
+    # ------------------------------------------------------------------
+    # Scene 1 (0-3s): Cinematic Product Reveal & Name
+    # ------------------------------------------------------------------
+    c1, d1, b1 = _showcase_shell(
+        preset_key=preset_key,
+        header_label=header_label,
+        brand_name=brand_name,
+        accent_hex=accent_hex,
+        secondary_hex=secondary_hex,
+        top_hex=top_hex,
+        disclosure=disclosure,
+        font_path=font_path,
+        stage_index=0,
+    )
+    hero_top = 154
+    hero_h = 980
+    hero_box = (margin, hero_top, 1080 - margin, hero_top + hero_h)
+    if has_valid_image:
+        if not _paste_product_photo(c1, d1, Path(product_image_path), hero_box, accent_hex=accent_hex):
+            used_text_only = True
+    if used_text_only:
+        _draw_spec_showcase_card(
+            c1,
+            d1,
+            hero_box,
+            product_title=product_title,
+            merchant=merchant,
+            specs=spec_items[:4],
+            accent_hex=accent_hex,
+            secondary_hex=secondary_hex,
+            font_path=font_path,
+            language=language,
+            category=category,
+        )
+
+    y1 = hero_top + hero_h + 62
+    m_lat, m_ta = _load_font_pair(font_path, 28, bold=True)
+    _draw_centered_mixed_text(d1, 540, y1, (merchant or "VERIFIED STORE").upper(), fill=accent_hex, latin_font=m_lat, tamil_font=m_ta)
+    y1 += 54
+    t_lat, t_ta = _load_font_pair(font_path, 58, bold=True)
+    for line in wrap_mixed_text(d1, product_title, t_lat, t_ta, content_w - 20, max_lines=3):
+        if y1 + 72 > b1:
+            break
+        _draw_centered_mixed_text(d1, 540, y1, line, fill="#F8FAFC", latin_font=t_lat, tamil_font=t_ta)
+        y1 += 72
+    p1 = out_dir / "showcase_01_reveal.png"
+    c1.save(p1, format="PNG", optimize=True)
+    scenes.append({"name": "reveal", "window": "0-3s", "path": str(p1)})
+
+    # ------------------------------------------------------------------
+    # Scene 2 (3-8s): Main Verified Product Feature Spotlight
+    # ------------------------------------------------------------------
+    c2, d2, b2 = _showcase_shell(
+        preset_key=preset_key,
+        header_label=header_label,
+        brand_name=brand_name,
+        accent_hex=accent_hex,
+        secondary_hex=secondary_hex,
+        top_hex=top_hex,
+        disclosure=disclosure,
+        font_path=font_path,
+        stage_index=1,
+    )
+    if has_valid_image and not used_text_only:
+        _paste_product_photo(c2, d2, Path(product_image_path), (margin + 80, 166, 1080 - margin - 80, 746), accent_hex=accent_hex)
+        card_top = 810
+    else:
+        card_top = 340
+
+    main_feature = spec_items[0] if spec_items else None
+    if main_feature:
+        card_h = min(680, b2 - card_top - 40)
+        _draw_rounded_card(
+            c2,
+            (margin, card_top, 1080 - margin, card_top + card_h),
+            radius=34,
+            fill_rgba=(13, 24, 46, 242),
+            border_rgba=(*_hex_to_rgb(secondary_hex), 135),
+            border_width=2,
+            shadow=True,
+        )
+        _draw_check_icon(d2, 540, card_top + 96, 36, secondary_hex)
+        eb_lat, eb_ta = _load_font_pair(font_path, 26, bold=True)
+        eyebrow = "முக்கிய சிறப்பம்சம்" if language == "ta" else "KEY VERIFIED FEATURE"
+        _draw_centered_mixed_text(d2, 540, card_top + 162, eyebrow, fill=accent_hex, latin_font=eb_lat, tamil_font=eb_ta)
+
+        ft_lat, ft_ta = _load_font_pair(font_path, 52, bold=True)
+        fy = card_top + 236
+        for line in wrap_mixed_text(d2, main_feature, ft_lat, ft_ta, content_w - 110, max_lines=4):
+            _draw_centered_mixed_text(d2, 540, fy, line, fill="#F8FAFC", latin_font=ft_lat, tamil_font=ft_ta)
+            fy += 68
+    else:
+        # Honest fallback: verified price & merchant spotlight when no spec bullets exist
+        lbl_lat, lbl_ta = _load_font_pair(font_path, 28, bold=True)
+        eb = "தற்போதைய விலை விவரம்" if language == "ta" else "VERIFIED LISTING PRICE"
+        _draw_centered_mixed_text(d2, 540, card_top + 40, eb, fill="#94A3B8", latin_font=lbl_lat, tamil_font=lbl_ta)
+        _draw_price_block(
+            c2,
+            d2,
+            x=margin,
+            y=card_top + 108,
+            max_width=content_w,
+            price_text=price_text,
+            original_price_text=original_price_text,
+            is_verified_deal=is_verified_deal,
+            secondary_hex=secondary_hex,
+            font_path=font_path,
+            large=True,
+        )
+    p2 = out_dir / "showcase_02_feature.png"
+    c2.save(p2, format="PNG", optimize=True)
+    scenes.append({"name": "hero_feature", "window": "3-8s", "path": str(p2)})
+
+    # ------------------------------------------------------------------
+    # Scene 3 (8-14s): Additional Verified Specifications
+    # ------------------------------------------------------------------
+    c3, d3, b3 = _showcase_shell(
+        preset_key=preset_key,
+        header_label=header_label,
+        brand_name=brand_name,
+        accent_hex=accent_hex,
+        secondary_hex=secondary_hex,
+        top_hex=top_hex,
+        disclosure=disclosure,
+        font_path=font_path,
+        stage_index=2,
+    )
+    hl_lat, hl_ta = _load_font_pair(font_path, 48, bold=True)
+    heading = "சரிபார்க்கப்பட்ட விவரங்கள்" if language == "ta" else "Verified Specifications"
+    _draw_mixed_text(d3, (margin, 178), heading, fill="#F8FAFC", latin_font=hl_lat, tamil_font=hl_ta)
+    d3.rounded_rectangle([margin, 252, margin + 170, 262], radius=5, fill=secondary_hex)
+
+    extra_specs = spec_items[1:5] if len(spec_items) > 1 else spec_items[:3]
+    if extra_specs:
+        cy = 326
+        gap = 34
+        avail = b3 - cy - 50
+        card_h = min(280, max(168, (avail - gap * (len(extra_specs) - 1)) // len(extra_specs)))
+        sp_lat, sp_ta = _load_font_pair(font_path, 38, bold=True)
+        num_lat, num_ta = _load_font_pair(font_path, 22, bold=True)
+        for idx, item in enumerate(extra_specs, start=1):
+            _draw_rounded_card(
+                c3,
+                (margin, cy, 1080 - margin, cy + card_h),
+                radius=28,
+                fill_rgba=(15, 27, 50, 240),
+                border_rgba=(*_hex_to_rgb(secondary_hex), 108),
+                border_width=2,
+                shadow=True,
+            )
+            _draw_check_icon(d3, margin + 54, cy + card_h // 2, 24, secondary_hex)
+            _draw_mixed_text(
+                d3,
+                (margin + 108, cy + 30),
+                f"SPEC {idx:02d}",
+                fill=accent_hex,
+                latin_font=num_lat,
+                tamil_font=num_ta,
+            )
+            lines = wrap_mixed_text(d3, item, sp_lat, sp_ta, content_w - 148, max_lines=3)
+            ty = cy + 72
+            for line in lines:
+                _draw_mixed_text(d3, (margin + 108, ty), line, fill="#F8FAFC", latin_font=sp_lat, tamil_font=sp_ta)
+                ty += 50
+            cy += card_h + gap
+    else:
+        # Honest merchant & availability card if no extra specs exist
+        _draw_rounded_card(
+            c3,
+            (margin, 380, 1080 - margin, 820),
+            radius=32,
+            fill_rgba=(13, 24, 46, 238),
+            border_rgba=(*_hex_to_rgb(accent_hex), 120),
+            border_width=2,
+            shadow=True,
+        )
+        _draw_spark_icon(d3, 540, 490, 28, accent_hex)
+        m2_lat, m2_ta = _load_font_pair(font_path, 42, bold=True)
+        _draw_centered_mixed_text(d3, 540, 560, merchant, fill="#F8FAFC", latin_font=m2_lat, tamil_font=m2_ta)
+        sub_lat, sub_ta = _load_font_pair(font_path, 28, bold=False)
+        note = (
+            "விலையும் இருப்பும் அதிகாரப்பூர்வ தளத்தில் சரிபார்க்கவும்."
+            if language == "ta"
+            else "Check live stock & full details on the storefront."
+        )
+        ny = 640
+        for line in wrap_mixed_text(d3, note, sub_lat, sub_ta, content_w - 120, max_lines=2):
+            _draw_centered_mixed_text(d3, 540, ny, line, fill="#CBD5E1", latin_font=sub_lat, tamil_font=sub_ta)
+            ny += 40
+
+    p3 = out_dir / "showcase_03_specs.png"
+    c3.save(p3, format="PNG", optimize=True)
+    scenes.append({"name": "specs", "window": "8-14s", "path": str(p3)})
+
+    # ------------------------------------------------------------------
+    # Scene 4 (14-20s): Product Showcase Recap, Price & Affiliate CTA
+    # ------------------------------------------------------------------
+    c4, d4, b4 = _showcase_shell(
+        preset_key=preset_key,
+        header_label=header_label,
+        brand_name=brand_name,
+        accent_hex=accent_hex,
+        secondary_hex=secondary_hex,
+        top_hex=top_hex,
+        disclosure=disclosure,
+        font_path=font_path,
+        stage_index=3,
+    )
+    if has_valid_image and not used_text_only:
+        _paste_product_photo(c4, d4, Path(product_image_path), (margin + 150, 178, 1080 - margin - 150, 698), accent_hex=accent_hex)
+        recap_top = 758
+    else:
+        recap_top = 290
+
+    card_bottom = min(b4 - 40, recap_top + 690)
+    _draw_rounded_card(
+        c4,
+        (margin, recap_top, 1080 - margin, card_bottom),
+        radius=34,
+        fill_rgba=(13, 24, 46, 242),
+        border_rgba=(*_hex_to_rgb(accent_hex), 135),
+        border_width=2,
+        shadow=True,
+    )
+    ry = recap_top + 54
+    rt_lat, rt_ta = _load_font_pair(font_path, 46, bold=True)
+    for line in wrap_mixed_text(d4, product_title, rt_lat, rt_ta, content_w - 96, max_lines=3):
+        _draw_centered_mixed_text(d4, 540, ry, line, fill="#F8FAFC", latin_font=rt_lat, tamil_font=rt_ta)
+        ry += 58
+    ry += 28
+
+    _draw_price_block(
+        c4,
+        d4,
+        x=margin + 44,
+        y=ry,
+        max_width=content_w - 88,
+        price_text=price_text,
+        original_price_text=original_price_text,
+        is_verified_deal=is_verified_deal,
+        secondary_hex=secondary_hex,
+        font_path=font_path,
+        large=True,
+    )
+
+    cta_text = (
+        "இணைப்பு வழியே விவரங்களைப் பார்க்க"
+        if language == "ta"
+        else "Check Details via Link"
+    )
+    cta_lat, cta_ta = _load_font_pair(font_path, 32, bold=True)
+    cta_w = min(content_w - 110, int(_measure_mixed_width(d4, cta_text, cta_lat, cta_ta) + 92))
+    cta_x0 = 540 - cta_w // 2
+    cta_y0 = card_bottom - 134
+    _draw_rounded_card(
+        c4,
+        (cta_x0, cta_y0, cta_x0 + cta_w, cta_y0 + 88),
+        radius=20,
+        fill_rgba=(*_hex_to_rgb(accent_hex), 240),
+        border_rgba=(255, 255, 255, 100),
+        border_width=2,
+        shadow=False,
+    )
+    _draw_centered_mixed_text(d4, 540, cta_y0 + 24, cta_text, fill="#FFFFFF", latin_font=cta_lat, tamil_font=cta_ta)
+
+    p4 = out_dir / "showcase_04_cta.png"
+    c4.save(p4, format="PNG", optimize=True)
+    scenes.append({"name": "cta", "window": "14-20s", "path": str(p4)})
+
+    return {
+        "scenes": scenes,
+        "scene_count": len(scenes),
+        "used_text_only_fallback": used_text_only,
+        "raqm_enabled": check_raqm_support(),
+        "header_label": header_label,
+        "is_verified_deal": bool(is_verified_deal),
+        "font_diagnostics": get_font_diagnostics(),
+        "structure": "0-3s reveal | 3-8s hero_feature | 8-14s specs | 14-20s cta",
+    }
+

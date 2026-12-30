@@ -8,6 +8,8 @@ import type {
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
   MediaAssetRecord,
+  MusicLibraryResponse,
+  MusicTrackRecord,
   NotificationChannelRecord,
   Product,
   ProductMediaItem,
@@ -666,6 +668,32 @@ export function enqueueImageRender(
   });
 }
 
+export function fetchMusicLibrary(
+  baseUrl: string,
+  workspaceId: string
+): Promise<MusicLibraryResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<MusicLibraryResponse>(baseUrl, `/content/music-tracks/?${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function uploadMusicTrack(
+  baseUrl: string,
+  formData: FormData
+): Promise<MusicTrackRecord> {
+  return apiRequest<MusicTrackRecord>(baseUrl, '/content/music-tracks/upload/', {
+    method: 'POST',
+    body: formData,
+  });
+}
+
+export function deleteMusicTrack(baseUrl: string, trackId: string): Promise<void> {
+  return apiRequest<void>(baseUrl, `/content/music-tracks/${encodeURIComponent(trackId)}/`, {
+    method: 'DELETE',
+  });
+}
+
 export function enqueueReelRender(
   baseUrl: string,
   payload: {
@@ -673,15 +701,22 @@ export function enqueueReelRender(
     product: string;
     draft?: string | null;
     language: 'en' | 'ta';
-    voice_name: string;
-    narration_script: string;
+    voice_name?: string;
+    narration_script?: string;
     duration_target_seconds?: number;
+    music_only?: boolean;
+    music_style?: string;
+    music_track_id?: string | null;
+    animation_style?: string;
+    music_volume?: number;
+    preset_key?: string;
   }
 ): Promise<{
   duplicate: boolean;
   project?: VideoProjectRecord;
   project_id?: string;
   job: AutomationJobRecord;
+  music_only?: boolean;
   dispatch_status: string;
   dispatch_note?: string;
   text_only_expected?: boolean;

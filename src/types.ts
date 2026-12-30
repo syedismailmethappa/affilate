@@ -403,3 +403,41 @@ export interface ScheduledPostRecord {
   is_dry_run: boolean;
 }
 
+export interface MusicStyleOption {
+  key: string;
+  label: string;
+  description: string;
+  default_bpm: number;
+  recommended_categories: string[];
+}
+
+export interface AnimationStyleOption {
+  key: string;
+  label: string;
+  description: string;
+}
+
+export interface MusicTrackRecord {
+  id: string;
+  title: string;
+  style: string;
+  style_label: string;
+  description?: string;
+  bpm: number;
+  source: 'builtin_original' | 'uploaded_licensed';
+  storage_url?: string;
+  duration_seconds?: number | null;
+  license_type: string;
+  rights_source: string;
+  permission_evidence?: string;
+  commercial_use_allowed: boolean;
+  recommended_categories?: string[];
+  created_at?: string;
+}
+
+export interface MusicLibraryResponse {
+  styles: MusicStyleOption[];
+  animation_styles: AnimationStyleOption[];
+  builtin_tracks: MusicTrackRecord[];
+  uploaded_tracks: MusicTrackRecord[];
+}
