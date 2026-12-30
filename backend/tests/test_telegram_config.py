@@ -53,7 +53,10 @@ def test_telegram_channel_requires_auth_and_admin_or_owner(settings, user_a, wor
     # Viewer and editor cannot list, create, update, or test
     for restricted in (viewer, editor):
         client.force_authenticate(user=restricted)
-        assert client.get("/api/v1/analytics/notification-channels/").data == []
+        response = client.get("/api/v1/analytics/notification-channels/")
+        assert response.status_code == 200
+        assert response.data["count"] == 0
+        assert response.data["results"] == []
         assert client.get(f"/api/v1/analytics/notification-channels/?workspace={workspace_a.id}").status_code == 403
         assert (
             client.post(
@@ -69,14 +72,17 @@ def test_telegram_channel_requires_auth_and_admin_or_owner(settings, user_a, wor
             ).status_code
             == 403
         )
+        original_destination = existing.destination_id
         assert (
             client.patch(
                 f"/api/v1/analytics/notification-channels/{existing.id}/",
                 {"destination_id": "-1008888888888"},
                 format="json",
             ).status_code
-            == 403
+            == 404
         )
+        existing.refresh_from_db()
+        assert existing.destination_id == original_destination
         assert (
             client.post(
                 "/api/v1/publishing/telegram/test/",
@@ -113,7 +119,10 @@ def test_telegram_workspace_isolation_and_no_cross_workspace_reassignment(settin
     client.force_authenticate(user=user_b)
 
     # User B cannot see, modify, create into, or test Workspace A
-    assert client.get("/api/v1/analytics/notification-channels/").data == []
+    response = client.get("/api/v1/analytics/notification-channels/")
+    assert response.status_code == 200
+    assert response.data["count"] == 0
+    assert response.data["results"] == []
     assert client.get(f"/api/v1/analytics/notification-channels/?workspace={workspace_a.id}").status_code == 403
     assert (
         client.patch(
