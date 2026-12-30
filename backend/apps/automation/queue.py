@@ -504,7 +504,7 @@ def get_workspace_publishing_safeguards(workspace) -> dict[str, Any]:
     if not ws_automation_enabled:
         blockers.append("Workspace automation is disabled.")
     if ws_global_pause:
-        blockers.append("Workspace global pause is active.")
+        blockers.append("Workspace is paused (global pause is active).")
 
     live_allowed = len(blockers) == 0
     return {

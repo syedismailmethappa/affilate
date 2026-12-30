@@ -329,10 +329,25 @@ def test_explicit_live_scheduling_requires_admin_open_gates_and_confirmation(
     paused_resp = owner_client.post("/api/v1/content/studio/schedule-post/", base_payload, format="json")
     assert paused_resp.status_code == 400
     assert any("paused" in b.lower() for b in paused_resp.data.get("blockers", []))
+    assert any("workspace is paused" in b.lower() for b in paused_resp.data.get("blockers", []))
+    assert ScheduledPost.objects.filter(workspace=workspace_a).count() == 0
+    assert AutomationJob.objects.filter(workspace=workspace_a).count() == 0
+
+    # Multiple blockers are preserved together when more than one gate is closed
+    workspace_a.preview_mode = True
+    workspace_a.save(update_fields=["preview_mode"])
+    multi_resp = owner_client.post("/api/v1/content/studio/schedule-post/", base_payload, format="json")
+    assert multi_resp.status_code == 400
+    multi_blockers = [b.lower() for b in multi_resp.data.get("blockers", [])]
+    assert any("preview mode" in b for b in multi_blockers)
+    assert any("workspace is paused" in b for b in multi_blockers)
+    assert ScheduledPost.objects.filter(workspace=workspace_a).count() == 0
+    assert AutomationJob.objects.filter(workspace=workspace_a).count() == 0
 
     # Resume -> explicit confirmed live scheduling succeeds
+    workspace_a.preview_mode = False
     workspace_a.global_pause = False
-    workspace_a.save(update_fields=["global_pause"])
+    workspace_a.save(update_fields=["preview_mode", "global_pause"])
     ok_resp = owner_client.post("/api/v1/content/studio/schedule-post/", base_payload, format="json")
     assert ok_resp.status_code == 201
     assert ok_resp.data["is_dry_run"] is False
