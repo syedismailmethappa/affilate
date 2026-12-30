@@ -479,16 +479,54 @@ def check_daily_quota(workspace, content_kind: str, target_dt=None) -> tuple[boo
     return count < limit, count, limit
 
 
+def get_workspace_publishing_safeguards(workspace) -> dict[str, Any]:
+    """Return authoritative server + workspace publishing safeguard gates and live-readiness blockers."""
+    server_dry_run = bool(getattr(settings, "DRY_RUN", True))
+    server_allow_live = bool(getattr(settings, "ALLOW_LIVE_PUBLISHING", False))
+    server_scheduled_live = bool(getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False))
+    server_automation = bool(getattr(settings, "AUTOMATION_ENABLED", False))
+
+    ws_preview_mode = bool(getattr(workspace, "preview_mode", True))
+    ws_automation_enabled = bool(getattr(workspace, "automation_enabled", False))
+    ws_global_pause = bool(getattr(workspace, "global_pause", True))
+
+    blockers: list[str] = []
+    if server_dry_run:
+        blockers.append("Server DRY_RUN is enabled.")
+    if not server_allow_live:
+        blockers.append("Server ALLOW_LIVE_PUBLISHING is disabled.")
+    if not server_scheduled_live:
+        blockers.append("Server ENABLE_SCHEDULED_LIVE_PUBLISHING is disabled.")
+    if not server_automation:
+        blockers.append("Server AUTOMATION_ENABLED is disabled.")
+    if ws_preview_mode:
+        blockers.append("Workspace preview mode is enabled.")
+    if not ws_automation_enabled:
+        blockers.append("Workspace automation is disabled.")
+    if ws_global_pause:
+        blockers.append("Workspace global pause is active.")
+
+    live_allowed = len(blockers) == 0
+    return {
+        "server": {
+            "dry_run": server_dry_run,
+            "allow_live_publishing": server_allow_live,
+            "enable_scheduled_live_publishing": server_scheduled_live,
+            "automation_enabled": server_automation,
+        },
+        "workspace": {
+            "preview_mode": ws_preview_mode,
+            "automation_enabled": ws_automation_enabled,
+            "global_pause": ws_global_pause,
+        },
+        "live_publishing_allowed": live_allowed,
+        "effective_mode": "live_permitted" if live_allowed else "dry_run_only",
+        "blockers": blockers,
+        "reason": blockers[0] if blockers else "Live publishing permitted.",
+    }
+
+
 def is_live_publishing_allowed(workspace) -> tuple[bool, str]:
     """Double-gated publishing safeguard checking server env flags and workspace state."""
-    if getattr(settings, "DRY_RUN", True):
-        return False, "DRY_RUN is enabled globally."
-    if not getattr(settings, "ALLOW_LIVE_PUBLISHING", False):
-        return False, "ALLOW_LIVE_PUBLISHING is disabled."
-    if not getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False):
-        return False, "ENABLE_SCHEDULED_LIVE_PUBLISHING is disabled."
-    if not getattr(settings, "AUTOMATION_ENABLED", False) or not workspace.automation_enabled:
-        return False, "Automation is paused."
-    if workspace.global_pause:
-        return False, "Workspace global pause is active."
-    return True, "Live publishing permitted."
+    safeguards = get_workspace_publishing_safeguards(workspace)
+    return bool(safeguards["live_publishing_allowed"]), str(safeguards["reason"])

@@ -81,6 +81,8 @@ class BrandKitSerializer(serializers.ModelSerializer):
 
 class WorkspaceSerializer(serializers.ModelSerializer):
     brand_kit = BrandKitSerializer(read_only=True)
+    role = serializers.SerializerMethodField(read_only=True)
+    publishing_safeguards = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Workspace
@@ -100,11 +102,40 @@ class WorkspaceSerializer(serializers.ModelSerializer):
             "affiliate_disclosure_en",
             "affiliate_disclosure_ta",
             "preferred_categories",
+            "role",
+            "publishing_safeguards",
             "brand_kit",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "role", "publishing_safeguards", "created_at", "updated_at"]
+
+    def get_role(self, obj):
+        request = self.context.get("request")
+        if not request or not getattr(request, "user", None) or not request.user.is_authenticated:
+            return None
+        from apps.core.permissions import get_workspace_role
+
+        return get_workspace_role(request.user, str(obj.id))
+
+    def get_publishing_safeguards(self, obj):
+        from apps.automation.queue import get_workspace_publishing_safeguards
+
+        return get_workspace_publishing_safeguards(obj)
+
+
+class PublishingControlsSerializer(serializers.Serializer):
+    preview_mode = serializers.BooleanField(required=False)
+    automation_enabled = serializers.BooleanField(required=False)
+    global_pause = serializers.BooleanField(required=False)
+    confirm_live_controls = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        if not any(k in attrs for k in ("preview_mode", "automation_enabled", "global_pause")):
+            raise serializers.ValidationError(
+                "Provide at least one control field: preview_mode, automation_enabled, or global_pause."
+            )
+        return attrs
 
 
 class WorkspaceMemberSerializer(serializers.ModelSerializer):

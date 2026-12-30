@@ -36,9 +36,10 @@ import {
   NotificationItem,
   Product,
   PublishingSlot,
+  WorkspaceApiRecord,
   WorkspaceConfig,
 } from './types';
-import { setAccessToken } from './lib/api';
+import { fetchWorkspaceDetail, setAccessToken } from './lib/api';
 import {
   INITIAL_WORKSPACE,
   PREVIEW_COMMISSIONS,
@@ -343,6 +344,50 @@ function AffiliatePilotShell() {
   const updateWorkspace = (patch: Partial<WorkspaceConfig>) => {
     setWorkspace((prev) => ({ ...prev, ...patch }));
   };
+
+  const syncWorkspaceFromApi = useCallback((record: WorkspaceApiRecord) => {
+    const sg = record.publishing_safeguards;
+    setWorkspace((prev) => ({
+      ...prev,
+      name: record.name || prev.name,
+      slug: record.slug || prev.slug,
+      timezone: record.timezone || prev.timezone,
+      currency: record.currency || prev.currency,
+      previewMode: record.preview_mode,
+      role: record.role ?? prev.role,
+      globalPause: record.global_pause,
+      automationEnabled: record.automation_enabled,
+      dryRun: sg ? sg.server.dry_run : prev.dryRun,
+      allowLivePublishing: sg ? sg.server.allow_live_publishing : prev.allowLivePublishing,
+      scheduledLivePublishing: sg ? sg.server.enable_scheduled_live_publishing : prev.scheduledLivePublishing,
+      serverAutomationEnabled: sg ? sg.server.automation_enabled : prev.serverAutomationEnabled,
+      publishingSafeguards: sg ?? prev.publishingSafeguards,
+      maxImagesPerDay: record.max_images_per_day,
+      maxReelsPerDay: record.max_reels_per_day,
+      prepLeadMinutes: record.prep_lead_minutes,
+      blockRenderWithoutRights: record.block_render_without_media_rights,
+      disclosureEn: record.affiliate_disclosure_en || prev.disclosureEn,
+      disclosureTa: record.affiliate_disclosure_ta || prev.disclosureTa,
+    }));
+  }, []);
+
+  useEffect(() => {
+    if (!liveWorkspaceId || !workspace.apiBaseUrl) return;
+    let cancelled = false;
+    fetchWorkspaceDetail(workspace.apiBaseUrl, liveWorkspaceId)
+      .then((record) => {
+        if (!cancelled) {
+          syncWorkspaceFromApi(record);
+          queryClient.setQueryData(['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId], record);
+        }
+      })
+      .catch(() => {
+        // Keep safe defaults until user signs in or backend becomes reachable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [liveWorkspaceId, workspace.apiBaseUrl, syncWorkspaceFromApi]);
 
   if (route === 'landing') {
     return <LandingPage onNavigate={navigate} />;
@@ -735,6 +780,8 @@ function AffiliatePilotShell() {
               drafts={isLive ? [] : drafts}
               jobs={isLive ? [] : jobs}
               onUpdateWorkspace={updateWorkspace}
+              onWorkspaceSynced={syncWorkspaceFromApi}
+              onNotify={notify}
               onNavigate={navigate}
             />
           )}
@@ -809,6 +856,7 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-detail'] });
                 notify(`Connected to Django workspace: ${workspaces[0]?.name || email}`);
               }}
               onSelectLiveWorkspace={(id) => {
@@ -824,12 +872,21 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-detail'] });
               }}
               onLiveSignOut={() => {
                 setAccessToken(null);
                 setLiveWorkspaces([]);
                 setLiveWorkspaceId(null);
-                setWorkspace((prev) => ({ ...prev, dataMode: 'preview' }));
+                setWorkspace((prev) => ({
+                  ...prev,
+                  dataMode: 'preview',
+                  previewMode: true,
+                  globalPause: true,
+                  automationEnabled: false,
+                  publishingSafeguards: null,
+                  role: null,
+                }));
                 queryClient.removeQueries({ queryKey: ['workspace-products'] });
                 queryClient.removeQueries({ queryKey: ['workspace-drafts'] });
                 queryClient.removeQueries({ queryKey: ['workspace-media-assets'] });
@@ -837,6 +894,7 @@ function AffiliatePilotShell() {
                 queryClient.removeQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.removeQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.removeQueries({ queryKey: ['integrations-status'] });
+                queryClient.removeQueries({ queryKey: ['workspace-detail'] });
                 notify('Signed out of Django API session.');
               }}
             />
@@ -860,7 +918,9 @@ function AffiliatePilotShell() {
           {route === 'settings' && (
             <SettingsView
               workspace={workspace}
+              liveWorkspaceId={liveWorkspaceId}
               onUpdateWorkspace={updateWorkspace}
+              onWorkspaceSynced={syncWorkspaceFromApi}
               darkMode={darkMode}
               onToggleDarkMode={() => setDarkMode((d) => !d)}
               signedInEmail={signedInEmail}

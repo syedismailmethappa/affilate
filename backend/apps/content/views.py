@@ -1207,15 +1207,63 @@ class StudioSchedulePostView(APIView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        is_dry_run = bool(
-            settings.DRY_RUN
-            or not settings.ALLOW_LIVE_PUBLISHING
-            or not settings.ENABLE_SCHEDULED_LIVE_PUBLISHING
-        )
+        from apps.automation.queue import get_workspace_publishing_safeguards
+
+        safeguards = get_workspace_publishing_safeguards(ws)
+        raw_is_dry_run = request.data.get("is_dry_run", True)
+        if isinstance(raw_is_dry_run, bool):
+            requested_dry_run = raw_is_dry_run
+        elif str(raw_is_dry_run).strip().lower() in ("false", "0", "no"):
+            requested_dry_run = False
+        else:
+            requested_dry_run = True
+
+        if requested_dry_run:
+            is_dry_run = True
+        else:
+            role = get_workspace_role(request.user, str(ws.id))
+            if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["admin"]:
+                return Response(
+                    {"detail": "Owner or admin role is required to schedule a live post."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if not safeguards["live_publishing_allowed"]:
+                return Response(
+                    {
+                        "detail": "Live scheduling is blocked by active publishing safeguards.",
+                        "blockers": safeguards["blockers"],
+                        "publishing_safeguards": safeguards,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            raw_confirm = request.data.get("confirm_live_publish", False)
+            confirmed_live = raw_confirm is True or str(raw_confirm).strip().lower() == "true"
+            if not confirmed_live:
+                return Response(
+                    {
+                        "detail": "Explicit confirmation (confirm_live_publish=true) is required to schedule live publishing.",
+                        "requires_confirmation": True,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            is_dry_run = False
+
         prepare_after = scheduled_for - timedelta(minutes=ws.prep_lead_minutes or 35)
         idem_key = f"sched:{ws.id}:{product.id}:{content_kind}:{channel}:{scheduled_for.astimezone(IST).strftime('%Y%m%d%H%M')}"
 
         with transaction.atomic():
+            existing_post = ScheduledPost.objects.filter(idempotency_key=idem_key).first()
+            if existing_post and existing_post.is_dry_run and not is_dry_run:
+                return Response(
+                    {
+                        "detail": (
+                            "An existing DRY_RUN schedule already occupies this slot. "
+                            "Existing dry-run jobs are never converted into live posts; choose a new time."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             post, created = ScheduledPost.objects.get_or_create(
                 idempotency_key=idem_key,
                 defaults={
@@ -1252,6 +1300,7 @@ class StudioSchedulePostView(APIView):
                     "channel": channel,
                     "content_kind": content_kind,
                     "is_dry_run": post.is_dry_run,
+                    "live_confirmed_by": getattr(request.user, "email", str(request.user)) if not post.is_dry_run else None,
                     "scheduled_for_ist": scheduled_for.astimezone(IST).isoformat(),
                     "stage": "scheduled" if media_asset else "planned",
                     "progress_pct": 100 if media_asset else 25,
@@ -1278,6 +1327,7 @@ class StudioSchedulePostView(APIView):
                 "scheduled_post": ScheduledPostSerializer(post).data,
                 "automation_job": AutomationJobSerializer(job).data,
                 "is_dry_run": post.is_dry_run,
+                "publishing_safeguards": safeguards,
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )

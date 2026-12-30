@@ -216,10 +216,10 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
         return qs.order_by("scheduled_for")
 
     def _enforce_editor_and_draft_gate(self, serializer, existing=None):
-        from django.conf import settings
         from rest_framework.exceptions import PermissionDenied, ValidationError
         from apps.content.models import ContentDraft
         from apps.core.permissions import ROLE_RANK, get_workspace_role
+        from .queue import get_workspace_publishing_safeguards
 
         ws = serializer.validated_data.get("workspace") or (existing.workspace if existing else None)
         role = get_workspace_role(self.request.user, str(ws.id) if ws else None)
@@ -233,20 +233,44 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
             if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
                 raise ValidationError({"draft": "Only approved drafts can be scheduled."})
 
-        is_dry_run = bool(
-            settings.DRY_RUN
-            or not settings.ALLOW_LIVE_PUBLISHING
-            or not settings.ENABLE_SCHEDULED_LIVE_PUBLISHING
+        requested_dry_run = serializer.validated_data.get(
+            "is_dry_run", existing.is_dry_run if existing else True
         )
-        return is_dry_run
+        # Never convert an existing dry-run ScheduledPost into a live post.
+        if existing and existing.is_dry_run and requested_dry_run is False:
+            raise ValidationError(
+                {"is_dry_run": "Existing dry-run scheduled posts cannot be converted into live posts."}
+            )
+
+        if requested_dry_run is False:
+            if ROLE_RANK.get(role, 0) < ROLE_RANK["admin"]:
+                raise PermissionDenied("Owner or admin role is required to schedule live publishing.")
+            safeguards = get_workspace_publishing_safeguards(ws) if ws else {"live_publishing_allowed": False, "blockers": ["Workspace missing."]}
+            if not safeguards["live_publishing_allowed"]:
+                raise ValidationError(
+                    {
+                        "is_dry_run": "Live publishing is blocked by active safeguards.",
+                        "blockers": safeguards["blockers"],
+                    }
+                )
+            if not existing:
+                raw_confirm = self.request.data.get("confirm_live_publish", False)
+                confirmed = raw_confirm is True or str(raw_confirm).strip().lower() == "true"
+                if not confirmed:
+                    raise ValidationError(
+                        {"confirm_live_publish": "Explicit confirmation is required for live publishing."}
+                    )
+            return False
+
+        return True
 
     def perform_create(self, serializer):
-        is_dry_run = self._enforce_editor_and_draft_gate(serializer)
-        serializer.save(is_dry_run=True if is_dry_run else serializer.validated_data.get("is_dry_run", True))
+        effective_dry_run = self._enforce_editor_and_draft_gate(serializer)
+        serializer.save(is_dry_run=effective_dry_run)
 
     def perform_update(self, serializer):
-        is_dry_run = self._enforce_editor_and_draft_gate(serializer, existing=serializer.instance)
-        serializer.save(is_dry_run=True if is_dry_run else serializer.validated_data.get("is_dry_run", serializer.instance.is_dry_run))
+        effective_dry_run = self._enforce_editor_and_draft_gate(serializer, existing=serializer.instance)
+        serializer.save(is_dry_run=effective_dry_run)
 
     def perform_destroy(self, instance):
         from rest_framework.exceptions import PermissionDenied

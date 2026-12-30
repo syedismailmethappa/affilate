@@ -39,6 +39,7 @@ import {
   Product,
   PublishingSlot,
   ScheduledPostRecord,
+  WorkspaceApiRecord,
   WorkspaceConfig,
 } from '../types';
 import {
@@ -47,6 +48,7 @@ import {
   fetchAutomationJobs,
   fetchMediaAssets,
   fetchScheduledPosts,
+  fetchWorkspaceDetail,
   fetchWorkspaceDrafts,
   reconcileAutomationJob,
   rejectWorkspaceDraft,
@@ -54,6 +56,7 @@ import {
   retryAutomationJob,
   runScheduledPostDryRun,
   submitDraftForReview,
+  updateWorkspacePublishingControls,
 } from '../lib/api';
 import {
   Drawer,
@@ -638,6 +641,8 @@ interface AutomationCenterProps {
   drafts?: ContentDraft[];
   jobs?: AutomationJob[];
   onUpdateWorkspace: (patch: Partial<WorkspaceConfig>) => void;
+  onWorkspaceSynced?: (record: WorkspaceApiRecord) => void;
+  onNotify?: (msg: string) => void;
   onNavigate?: (route: AppRoute) => void;
 }
 
@@ -648,15 +653,33 @@ export function AutomationCenterView({
   drafts = [],
   jobs = [],
   onUpdateWorkspace,
+  onWorkspaceSynced,
+  onNotify,
   onNavigate,
 }: AutomationCenterProps) {
+  const queryClient = useQueryClient();
   const isLive = Boolean(liveWorkspaceId && workspace.apiBaseUrl);
+  const [toggleBusy, setToggleBusy] = useState(false);
+  const [confirmResume, setConfirmResume] = useState(false);
+  const [controlError, setControlError] = useState<string | null>(null);
+
+  const liveWorkspaceQuery = useQuery({
+    queryKey: ['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceDetail(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
 
   const liveJobsQuery = useQuery({
     queryKey: ['workspace-render-jobs', workspace.apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchAutomationJobs(workspace.apiBaseUrl, liveWorkspaceId!),
     enabled: isLive,
   });
+
+  const wsRecord = liveWorkspaceQuery.data ?? null;
+  const safeguards = wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
+  const role = wsRecord?.role ?? workspace.role ?? null;
+  const isAdminOrOwner = role === 'owner' || role === 'admin';
+  const effectivePause = wsRecord ? wsRecord.global_pause : workspace.globalPause;
 
   const liveJobs = liveJobsQuery.data ?? [];
   const completedRenders = isLive
@@ -680,10 +703,49 @@ export function AutomationCenterView({
     { name: 'Media Render', metric: `${completedRenders} done`, state: failedCount > 0 ? 'attention' : 'ready', route: 'media' as AppRoute },
     { name: 'Approval', metric: 'Human gate', state: 'gated', route: 'content' as AppRoute },
     { name: 'Scheduling', metric: `${workspace.maxImagesPerDay} img · ${workspace.maxReelsPerDay} reel`, state: 'ready', route: 'calendar' as AppRoute },
-    { name: 'Publishing', metric: workspace.dryRun ? 'DRY_RUN' : 'Live', state: 'gated', route: 'queue' as AppRoute },
+    {
+      name: 'Publishing',
+      metric: safeguards?.live_publishing_allowed ? 'Live permitted' : 'DRY_RUN only',
+      state: safeguards?.live_publishing_allowed ? 'ready' : 'gated',
+      route: 'queue' as AppRoute,
+    },
     { name: 'Analytics', metric: 'Real clicks', state: 'ready', route: 'analytics' as AppRoute },
     { name: 'Telegram', metric: '22:00 IST', state: 'ready', route: 'integrations' as AppRoute },
   ];
+
+  const handleToggleGlobalPause = async (nextPause: boolean, confirmed = false) => {
+    if (!isLive || !liveWorkspaceId) {
+      onUpdateWorkspace({ globalPause: nextPause });
+      return;
+    }
+    setControlError(null);
+    setToggleBusy(true);
+    try {
+      const updated = await updateWorkspacePublishingControls(
+        workspace.apiBaseUrl,
+        liveWorkspaceId,
+        {
+          global_pause: nextPause,
+          confirm_live_controls: confirmed,
+        }
+      );
+      queryClient.setQueryData(['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId], updated);
+      await queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
+      onWorkspaceSynced?.(updated);
+      setConfirmResume(false);
+      onNotify?.(
+        nextPause
+          ? 'Workspace global pause enabled.'
+          : updated.publishing_safeguards.live_publishing_allowed
+            ? 'Workspace resumed. Explicit live scheduling is now permitted.'
+            : 'Workspace resumed (remaining gates keep publishing in DRY_RUN).'
+      );
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Unable to update global pause state.');
+    } finally {
+      setToggleBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -691,17 +753,67 @@ export function AutomationCenterView({
         title="Automation Center"
         subtitle="Visual 9-stage pipeline, daily quotas, media-rights enforcement, and server-side publishing safeguards."
         action={
-          <button
-            onClick={() => onUpdateWorkspace({ globalPause: !workspace.globalPause })}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap ${
-              workspace.globalPause ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-600 hover:bg-amber-500'
-            }`}
-          >
-            {workspace.globalPause ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-            {workspace.globalPause ? 'Resume Workspace Queue' : 'Pause All Automation'}
-          </button>
+          isLive && !isAdminOrOwner ? (
+            <span className="text-xs font-mono text-slate-400">
+              {effectivePause ? 'Paused (owner/admin control)' : 'Active (owner/admin control)'}
+            </span>
+          ) : effectivePause ? (
+            <button
+              disabled={toggleBusy}
+              onClick={() => {
+                if (isLive) {
+                  setConfirmResume(true);
+                  setControlError(null);
+                } else {
+                  onUpdateWorkspace({ globalPause: false });
+                }
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" />
+              Resume Workspace Queue
+            </button>
+          ) : (
+            <button
+              disabled={toggleBusy}
+              onClick={() => handleToggleGlobalPause(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-amber-600 hover:bg-amber-500 disabled:opacity-50"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              Pause All Automation
+            </button>
+          )
         }
       />
+
+      {confirmResume && isLive && (
+        <div className="p-4 rounded-xl border border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200">
+          <span>
+            Confirm disabling <b>global_pause</b> for this workspace. Existing DRY_RUN jobs are never converted to live posts.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmResume(false)}
+              className="px-3 py-1.5 rounded-lg border border-amber-500/35"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={toggleBusy}
+              onClick={() => handleToggleGlobalPause(false, true)}
+              className="px-3 py-1.5 font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+            >
+              {toggleBusy ? 'Resuming...' : 'Confirm Resume'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {controlError && (
+        <ErrorBanner message={controlError} />
+      )}
 
       {/* 9-stage pipeline visualizer */}
       <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
@@ -803,22 +915,60 @@ export function AutomationCenterView({
           </div>
           <div className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
             {[
-              ['DRY_RUN', String(workspace.dryRun)],
-              ['ALLOW_LIVE_PUBLISHING', String(workspace.allowLivePublishing)],
-              ['ENABLE_SCHEDULED_LIVE_PUBLISHING', String(workspace.scheduledLivePublishing)],
-              ['AUTOMATION_ENABLED', String(workspace.automationEnabled)],
-              ['WORKSPACE_GLOBAL_PAUSE', String(workspace.globalPause)],
-            ].map(([env, val]) => (
-              <div key={env} className="py-2.5 flex items-center justify-between">
+              [
+                'SERVER DRY_RUN',
+                safeguards ? String(safeguards.server.dry_run) : String(workspace.dryRun),
+                safeguards ? !safeguards.server.dry_run : !workspace.dryRun,
+              ],
+              [
+                'SERVER ALLOW_LIVE_PUBLISHING',
+                safeguards ? String(safeguards.server.allow_live_publishing) : String(workspace.allowLivePublishing),
+                safeguards ? safeguards.server.allow_live_publishing : workspace.allowLivePublishing,
+              ],
+              [
+                'SERVER ENABLE_SCHEDULED_LIVE_PUBLISHING',
+                safeguards ? String(safeguards.server.enable_scheduled_live_publishing) : String(workspace.scheduledLivePublishing),
+                safeguards ? safeguards.server.enable_scheduled_live_publishing : workspace.scheduledLivePublishing,
+              ],
+              [
+                'SERVER AUTOMATION_ENABLED',
+                safeguards ? String(safeguards.server.automation_enabled) : String(Boolean(workspace.serverAutomationEnabled)),
+                safeguards ? safeguards.server.automation_enabled : Boolean(workspace.serverAutomationEnabled),
+              ],
+              [
+                'WORKSPACE preview_mode',
+                safeguards ? String(safeguards.workspace.preview_mode) : String(Boolean(workspace.previewMode ?? true)),
+                safeguards ? !safeguards.workspace.preview_mode : !workspace.previewMode,
+              ],
+              [
+                'WORKSPACE automation_enabled',
+                safeguards ? String(safeguards.workspace.automation_enabled) : String(workspace.automationEnabled),
+                safeguards ? safeguards.workspace.automation_enabled : workspace.automationEnabled,
+              ],
+              [
+                'WORKSPACE global_pause',
+                safeguards ? String(safeguards.workspace.global_pause) : String(workspace.globalPause),
+                safeguards ? !safeguards.workspace.global_pause : !workspace.globalPause,
+              ],
+            ].map(([env, val, isOpen]) => (
+              <div key={String(env)} className="py-2.5 flex items-center justify-between">
                 <code className="text-xs font-mono text-slate-600 dark:text-slate-300">{env}</code>
-                <span className="text-xs font-mono font-semibold text-amber-600 dark:text-amber-400">
+                <span
+                  className={`text-xs font-mono font-semibold ${
+                    isOpen ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
                   {val}
                 </span>
               </div>
             ))}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Production live gates are enforced on the Django backend via environment variables and cannot be bypassed from the browser.
+            {safeguards
+              ? safeguards.live_publishing_allowed
+                ? 'All server and workspace gates allow explicit live scheduling (DRY_RUN remains default).'
+                : `Effective mode: DRY_RUN only. ${safeguards.blockers.join(' ')}`
+              : 'Production live gates are enforced on the Django backend and cannot be bypassed from the browser.'}
           </p>
         </div>
       </div>

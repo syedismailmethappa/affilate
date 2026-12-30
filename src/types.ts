@@ -210,6 +210,43 @@ export interface BrandKit {
   youtubeUrl: string;
 }
 
+export interface PublishingSafeguards {
+  server: {
+    dry_run: boolean;
+    allow_live_publishing: boolean;
+    enable_scheduled_live_publishing: boolean;
+    automation_enabled: boolean;
+  };
+  workspace: {
+    preview_mode: boolean;
+    automation_enabled: boolean;
+    global_pause: boolean;
+  };
+  live_publishing_allowed: boolean;
+  effective_mode: 'live_permitted' | 'dry_run_only';
+  blockers: string[];
+  reason: string;
+}
+
+export interface WorkspaceApiRecord {
+  id: string;
+  name: string;
+  slug: string;
+  timezone: string;
+  currency: string;
+  preview_mode: boolean;
+  automation_enabled: boolean;
+  global_pause: boolean;
+  max_images_per_day: number;
+  max_reels_per_day: number;
+  prep_lead_minutes: number;
+  block_render_without_media_rights: boolean;
+  affiliate_disclosure_en: string;
+  affiliate_disclosure_ta: string;
+  role?: 'owner' | 'admin' | 'editor' | 'viewer' | null;
+  publishing_safeguards: PublishingSafeguards;
+}
+
 export interface WorkspaceConfig {
   name: string;
   slug: string;
@@ -217,11 +254,15 @@ export interface WorkspaceConfig {
   currency: string;
   dataMode: 'preview' | 'production';
   apiBaseUrl: string;
+  previewMode?: boolean;
+  role?: string | null;
   globalPause: boolean;
   automationEnabled: boolean;
   dryRun: boolean;
   allowLivePublishing: boolean;
   scheduledLivePublishing: boolean;
+  serverAutomationEnabled?: boolean;
+  publishingSafeguards?: PublishingSafeguards | null;
   maxImagesPerDay: number;
   maxReelsPerDay: number;
   prepLeadMinutes: number;
@@ -350,6 +391,9 @@ export interface DjangoWorkspaceSummary {
   name: string;
   slug: string;
   role: string;
+  preview_mode?: boolean;
+  automation_enabled?: boolean;
+  global_pause?: boolean;
 }
 
 export interface MediaAssetRecord {

@@ -14,10 +14,12 @@ import type {
   NotificationChannelRecord,
   Product,
   ProductMediaItem,
+  PublishingSafeguards,
   ScheduledPostRecord,
   SocialConnectionInfo,
   TelegramTestResponse,
   VideoProjectRecord,
+  WorkspaceApiRecord,
 } from '../types';
 
 let accessTokenMemory: string | null = null;
@@ -154,6 +156,37 @@ export async function loginToDjango(
 
 export function fetchDjangoMe(baseUrl: string): Promise<DjangoAuthMeResponse> {
   return apiRequest<DjangoAuthMeResponse>(baseUrl, '/auth/me/', { method: 'GET' });
+}
+
+export function fetchWorkspaceDetail(
+  baseUrl: string,
+  workspaceId: string
+): Promise<WorkspaceApiRecord> {
+  return apiRequest<WorkspaceApiRecord>(
+    baseUrl,
+    `/auth/workspaces/${encodeURIComponent(workspaceId)}/`,
+    { method: 'GET' }
+  );
+}
+
+export function updateWorkspacePublishingControls(
+  baseUrl: string,
+  workspaceId: string,
+  payload: {
+    preview_mode?: boolean;
+    automation_enabled?: boolean;
+    global_pause?: boolean;
+    confirm_live_controls?: boolean;
+  }
+): Promise<WorkspaceApiRecord> {
+  return apiRequest<WorkspaceApiRecord>(
+    baseUrl,
+    `/auth/workspaces/${encodeURIComponent(workspaceId)}/publishing-controls/`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export function fetchIntegrationsStatus(
@@ -784,7 +817,7 @@ export async function fetchDashboardSummary(
   const qs = new URLSearchParams({ workspace: workspaceId }).toString();
   return apiRequest<DashboardSummaryResponse>(
     baseUrl,
-    `/analytics/dashboard/?${qs}`,
+    `/analytics/summary/?${qs}`,
     { method: 'GET' }
   );
 }
@@ -1193,12 +1226,15 @@ export function scheduleApprovedContent(
     content_kind: 'image' | 'reel';
     channel: string;
     scheduled_for: string;
+    is_dry_run?: boolean;
+    confirm_live_publish?: boolean;
   }
 ): Promise<{
   duplicate: boolean;
   scheduled_post: ScheduledPostRecord;
   automation_job?: AutomationJobRecord;
   is_dry_run: boolean;
+  publishing_safeguards?: PublishingSafeguards;
 }> {
   return apiRequest(baseUrl, '/content/studio/schedule-post/', {
     method: 'POST',

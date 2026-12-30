@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bar,
   BarChart,
@@ -10,13 +10,16 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertTriangle,
   Bell,
   CheckCircle2,
   Download,
   Lock,
+  Pause,
   Printer,
   Server,
   Shield,
+  ShieldCheck,
   Sliders,
   Upload,
   Users,
@@ -27,13 +30,16 @@ import {
   CommissionRecord,
   NotificationItem,
   Product,
+  WorkspaceApiRecord,
   WorkspaceConfig,
 } from '../types';
 import { downloadCsvFile, formatCurrency } from '../lib/validators';
 import {
   fetchAutomationJobs,
+  fetchWorkspaceDetail,
   fetchWorkspaceProducts,
   probeDjangoBackend,
+  updateWorkspacePublishingControls,
   HealthProbeResult,
 } from '../lib/api';
 import { EmptyState, PageHeader, StatCard } from './ui';
@@ -423,22 +429,117 @@ type SettingsTab = 'profile' | 'security' | 'limits' | 'automation';
 
 export function SettingsView({
   workspace,
+  liveWorkspaceId,
   onUpdateWorkspace,
+  onWorkspaceSynced,
   darkMode,
   onToggleDarkMode,
   signedInEmail,
   onNotify,
 }: {
   workspace: WorkspaceConfig;
+  liveWorkspaceId?: string | null;
   onUpdateWorkspace: (patch: Partial<WorkspaceConfig>) => void;
+  onWorkspaceSynced?: (record: WorkspaceApiRecord) => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
   signedInEmail?: string | null;
   onNotify?: (msg: string) => void;
 }) {
+  const queryClient = useQueryClient();
+  const isLive = Boolean(liveWorkspaceId && workspace.apiBaseUrl);
   const [tab, setTab] = useState<SettingsTab>('profile');
   const [probeResult, setProbeResult] = useState<HealthProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
+
+  const liveWorkspaceQuery = useQuery({
+    queryKey: ['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceDetail(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const wsRecord = liveWorkspaceQuery.data ?? null;
+  const safeguards = wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
+  const role = wsRecord?.role ?? workspace.role ?? null;
+  const isAdminOrOwner = role === 'owner' || role === 'admin';
+
+  const [draftPreviewMode, setDraftPreviewMode] = useState<boolean>(workspace.previewMode ?? true);
+  const [draftAutomationEnabled, setDraftAutomationEnabled] = useState<boolean>(workspace.automationEnabled);
+  const [draftGlobalPause, setDraftGlobalPause] = useState<boolean>(workspace.globalPause);
+  const [confirmLiveControls, setConfirmLiveControls] = useState(false);
+  const [savingControls, setSavingControls] = useState(false);
+  const [controlError, setControlError] = useState<string | null>(null);
+  const [controlNotice, setControlNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (wsRecord) {
+      setDraftPreviewMode(wsRecord.preview_mode);
+      setDraftAutomationEnabled(wsRecord.automation_enabled);
+      setDraftGlobalPause(wsRecord.global_pause);
+      setConfirmLiveControls(false);
+    }
+  }, [wsRecord?.preview_mode, wsRecord?.automation_enabled, wsRecord?.global_pause, wsRecord?.id]);
+
+  const currentPreview = wsRecord ? wsRecord.preview_mode : Boolean(workspace.previewMode ?? true);
+  const currentAutomation = wsRecord ? wsRecord.automation_enabled : Boolean(workspace.automationEnabled);
+  const currentPause = wsRecord ? wsRecord.global_pause : Boolean(workspace.globalPause);
+
+  const serverReady = safeguards
+    ? !safeguards.server.dry_run &&
+      safeguards.server.allow_live_publishing &&
+      safeguards.server.enable_scheduled_live_publishing &&
+      safeguards.server.automation_enabled
+    : false;
+
+  const hasControlChanges =
+    draftPreviewMode !== currentPreview ||
+    draftAutomationEnabled !== currentAutomation ||
+    draftGlobalPause !== currentPause;
+
+  const wouldEnableLive = !draftPreviewMode && draftAutomationEnabled && !draftGlobalPause;
+  const wasLiveReady = !currentPreview && currentAutomation && !currentPause;
+  const needsLiveConfirmation = wouldEnableLive && !wasLiveReady;
+
+  const savePublishingControls = async (overridePayload?: {
+    preview_mode?: boolean;
+    automation_enabled?: boolean;
+    global_pause?: boolean;
+    confirm_live_controls?: boolean;
+  }) => {
+    if (!isLive || !liveWorkspaceId) {
+      setControlError('Sign in to a Django workspace in Integrations to persist publishing controls.');
+      return;
+    }
+    setControlError(null);
+    setControlNotice(null);
+    setSavingControls(true);
+    try {
+      const payload = overridePayload ?? {
+        preview_mode: draftPreviewMode,
+        automation_enabled: draftAutomationEnabled,
+        global_pause: draftGlobalPause,
+        confirm_live_controls: needsLiveConfirmation ? confirmLiveControls : false,
+      };
+      const updated = await updateWorkspacePublishingControls(
+        workspace.apiBaseUrl,
+        liveWorkspaceId,
+        payload
+      );
+      queryClient.setQueryData(['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId], updated);
+      await queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
+      onWorkspaceSynced?.(updated);
+      setConfirmLiveControls(false);
+      const msg = updated.publishing_safeguards.live_publishing_allowed
+        ? 'Publishing controls saved. Explicit live scheduling is now permitted.'
+        : 'Publishing controls saved. Workspace remains safely gated to DRY_RUN.';
+      setControlNotice(msg);
+      onNotify?.(msg);
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Unable to save publishing controls.');
+    } finally {
+      setSavingControls(false);
+    }
+  };
 
   const testBackend = async () => {
     setProbing(true);
@@ -579,49 +680,269 @@ export function SettingsView({
       )}
 
       {tab === 'limits' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-semibold">Daily Publishing Quotas & AI Defaults</h2>
-            <div className="grid grid-cols-2 gap-4">
+        <div className="space-y-6">
+          {/* Owner/Admin Workspace Publishing Controls */}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <label className="block text-xs text-slate-500 mb-1">Max images / day</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={6}
-                  value={workspace.maxImagesPerDay}
-                  onChange={(e) => onUpdateWorkspace({ maxImagesPerDay: Math.max(0, Math.min(6, Number(e.target.value))) })}
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                />
+                <h2 className="text-base font-semibold inline-flex items-center gap-2">
+                  {safeguards?.live_publishing_allowed ? (
+                    <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                  ) : (
+                    <Shield className="w-4 h-4 text-amber-500" />
+                  )}
+                  Workspace Publishing Controls (Owner / Admin)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Persisted directly in Django. Changing these controls never converts existing DRY_RUN jobs into live jobs or auto-resumes paused publishing.
+                </p>
               </div>
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Max Reels / day</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={2}
-                  value={workspace.maxReelsPerDay}
-                  onChange={(e) => onUpdateWorkspace({ maxReelsPerDay: Math.max(0, Math.min(2, Number(e.target.value))) })}
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                />
-              </div>
+              {isLive && isAdminOrOwner && (
+                <button
+                  type="button"
+                  disabled={savingControls || currentPause}
+                  onClick={() => savePublishingControls({ global_pause: true })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  {currentPause ? 'Paused' : 'Pause Now'}
+                </button>
+              )}
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Music-only Reels remain the default with zero TTS API calls unless narration mode is explicitly enabled per Reel.
-            </p>
+
+            {!isLive ? (
+              <div className="p-3 rounded-lg border border-amber-500/25 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300">
+                Sign in to a Django workspace in Integrations to manage persisted publishing controls.
+              </div>
+            ) : !isAdminOrOwner ? (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060D1A] text-xs text-slate-500">
+                Read-only view ({role || 'viewer'}). Owner or admin role is required to change preview mode, workspace automation, or global pause.
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] cursor-pointer">
+                <div className="space-y-1">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 block">
+                    Preview mode
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                    When ON, live publishing is blocked even if server flags are open.
+                  </span>
+                  <span className={`font-mono font-semibold text-[11px] ${draftPreviewMode ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {draftPreviewMode ? 'true (safe)' : 'false'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={!isLive || !isAdminOrOwner || savingControls}
+                  checked={draftPreviewMode}
+                  onChange={(e) => {
+                    setDraftPreviewMode(e.target.checked);
+                    setConfirmLiveControls(false);
+                  }}
+                  className="w-4 h-4 mt-0.5 accent-amber-500"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] cursor-pointer">
+                <div className="space-y-1">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 block">
+                    Workspace automation
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                    Enables scheduled execution when global pause is also off.
+                  </span>
+                  <span className={`font-mono font-semibold text-[11px] ${draftAutomationEnabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                    {draftAutomationEnabled ? 'true' : 'false (safe)'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={!isLive || !isAdminOrOwner || savingControls}
+                  checked={draftAutomationEnabled}
+                  onChange={(e) => {
+                    setDraftAutomationEnabled(e.target.checked);
+                    setConfirmLiveControls(false);
+                  }}
+                  className="w-4 h-4 mt-0.5 accent-emerald-600"
+                />
+              </label>
+
+              <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] cursor-pointer">
+                <div className="space-y-1">
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 block">
+                    Global pause
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                    Halts scheduled queue execution. Manual dry-runs still work while paused.
+                  </span>
+                  <span className={`font-mono font-semibold text-[11px] ${draftGlobalPause ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {draftGlobalPause ? 'true (paused)' : 'false (resumed)'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={!isLive || !isAdminOrOwner || savingControls}
+                  checked={draftGlobalPause}
+                  onChange={(e) => {
+                    setDraftGlobalPause(e.target.checked);
+                    setConfirmLiveControls(false);
+                  }}
+                  className="w-4 h-4 mt-0.5 accent-amber-500"
+                />
+              </label>
+            </div>
+
+            {needsLiveConfirmation && (
+              <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 space-y-2 text-xs text-rose-800 dark:text-rose-200">
+                <p className="font-semibold inline-flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  Confirm enabling live publishing readiness
+                </p>
+                {!serverReady ? (
+                  <p>
+                    Server environment safeguards currently block live publishing ({safeguards?.blockers.join(' ')}).
+                    Save in a paused or preview state until server gates allow live publishing.
+                  </p>
+                ) : (
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmLiveControls}
+                      onChange={(e) => setConfirmLiveControls(e.target.checked)}
+                      className="mt-0.5 accent-rose-600"
+                    />
+                    <span>
+                      I confirm disabling preview mode, enabling workspace automation, and resuming this workspace.
+                      New schedules will still default to <b>DRY_RUN</b> unless explicitly confirmed as live.
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            {controlError && (
+              <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300">
+                {controlError}
+              </div>
+            )}
+            {controlNotice && (
+              <div className="p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-300">
+                {controlNotice}
+              </div>
+            )}
+
+            {isLive && isAdminOrOwner && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  Effective mode:{' '}
+                  <b className={safeguards?.live_publishing_allowed ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                    {safeguards?.live_publishing_allowed ? 'live_permitted' : 'dry_run_only'}
+                  </b>
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!hasControlChanges || savingControls}
+                    onClick={() => {
+                      setDraftPreviewMode(currentPreview);
+                      setDraftAutomationEnabled(currentAutomation);
+                      setDraftGlobalPause(currentPause);
+                      setConfirmLiveControls(false);
+                      setControlError(null);
+                    }}
+                    className="px-3.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 disabled:opacity-45"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      !hasControlChanges ||
+                      savingControls ||
+                      (needsLiveConfirmation && (!confirmLiveControls || !serverReady))
+                    }
+                    onClick={() => savePublishingControls()}
+                    className={`px-4 py-2 text-xs font-semibold rounded-lg text-white disabled:opacity-50 ${
+                      needsLiveConfirmation ? 'bg-rose-600 hover:bg-rose-500' : 'bg-emerald-600 hover:bg-emerald-500'
+                    }`}
+                  >
+                    {savingControls ? 'Saving...' : 'Save Publishing Controls'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
-            <h2 className="text-base font-semibold">Active Server Safeguards (Read-only)</h2>
-            <ul className="space-y-2 text-xs font-mono">
-              <li className="flex justify-between"><span>DRY_RUN</span><span className="text-emerald-600 dark:text-emerald-400">true</span></li>
-              <li className="flex justify-between"><span>ALLOW_LIVE_PUBLISHING</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
-              <li className="flex justify-between"><span>ENABLE_SCHEDULED_LIVE_PUBLISHING</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
-              <li className="flex justify-between"><span>AUTOMATION_ENABLED</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
-            </ul>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
-              Publishing safeguards are enforced server-side on Django and cannot be bypassed from the browser.
-            </p>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+              <h2 className="text-base font-semibold">Daily Publishing Quotas & AI Defaults</h2>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Max images / day</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={6}
+                    value={workspace.maxImagesPerDay}
+                    onChange={(e) => onUpdateWorkspace({ maxImagesPerDay: Math.max(0, Math.min(6, Number(e.target.value))) })}
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Max Reels / day</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={2}
+                    value={workspace.maxReelsPerDay}
+                    onChange={(e) => onUpdateWorkspace({ maxReelsPerDay: Math.max(0, Math.min(2, Number(e.target.value))) })}
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Music-only Reels remain the default with zero TTS API calls unless narration mode is explicitly enabled per Reel.
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
+              <h2 className="text-base font-semibold">Effective Server Safeguards (Live from Django)</h2>
+              <ul className="space-y-2 text-xs font-mono">
+                <li className="flex justify-between">
+                  <span>DRY_RUN</span>
+                  <span className={safeguards ? (safeguards.server.dry_run ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400') : 'text-slate-400'}>
+                    {safeguards ? String(safeguards.server.dry_run) : String(workspace.dryRun)}
+                  </span>
+                </li>
+                <li className="flex justify-between">
+                  <span>ALLOW_LIVE_PUBLISHING</span>
+                  <span className={safeguards ? (safeguards.server.allow_live_publishing ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400') : 'text-slate-400'}>
+                    {safeguards ? String(safeguards.server.allow_live_publishing) : String(workspace.allowLivePublishing)}
+                  </span>
+                </li>
+                <li className="flex justify-between">
+                  <span>ENABLE_SCHEDULED_LIVE_PUBLISHING</span>
+                  <span className={safeguards ? (safeguards.server.enable_scheduled_live_publishing ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400') : 'text-slate-400'}>
+                    {safeguards ? String(safeguards.server.enable_scheduled_live_publishing) : String(workspace.scheduledLivePublishing)}
+                  </span>
+                </li>
+                <li className="flex justify-between">
+                  <span>AUTOMATION_ENABLED</span>
+                  <span className={safeguards ? (safeguards.server.automation_enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400') : 'text-slate-400'}>
+                    {safeguards ? String(safeguards.server.automation_enabled) : String(Boolean(workspace.serverAutomationEnabled))}
+                  </span>
+                </li>
+              </ul>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                {safeguards
+                  ? safeguards.live_publishing_allowed
+                    ? 'All server and workspace gates permit explicit live scheduling.'
+                    : `Blockers: ${safeguards.blockers.join(' ')}`
+                  : 'Connect to Django to read real server safeguards; safe defaults remain active.'}
+              </p>
+            </div>
           </div>
         </div>
       )}

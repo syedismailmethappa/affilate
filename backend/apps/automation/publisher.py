@@ -52,8 +52,12 @@ def is_effective_dry_run(scheduled_post: ScheduledPost | None = None, force_dry_
         return True
     if not getattr(settings, "AUTOMATION_ENABLED", False):
         return True
-    if scheduled_post is not None and scheduled_post.is_dry_run:
-        return True
+    if scheduled_post is not None:
+        if scheduled_post.is_dry_run:
+            return True
+        ws = scheduled_post.workspace
+        if ws.preview_mode or not ws.automation_enabled or ws.global_pause:
+            return True
     return False
 
 

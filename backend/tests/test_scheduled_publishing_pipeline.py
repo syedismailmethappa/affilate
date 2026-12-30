@@ -416,6 +416,7 @@ def test_uncertain_live_publish_flags_reconciliation_and_blocks_retry(
     settings.ALLOW_LIVE_PUBLISHING = True
     settings.ENABLE_SCHEDULED_LIVE_PUBLISHING = True
     settings.AUTOMATION_ENABLED = True
+    workspace_a.preview_mode = False
     workspace_a.automation_enabled = True
     workspace_a.global_pause = False
     workspace_a.save()
