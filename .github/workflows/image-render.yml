@@ -37,12 +37,14 @@ jobs:
             exit 1
           fi
 
-      - name: Install Noto Tamil fonts and RAQM shaping libraries
+      - name: Install Noto Tamil, Latin fallback fonts, and RAQM shaping libraries
         run: |
           timeout 180 bash -c '
             sudo apt-get update &&
-            sudo apt-get install -y --no-install-recommends fonts-noto-core libharfbuzz0b libfribidi0 libraqm0
+            sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core libharfbuzz0b libfribidi0 libraqm0 &&
+            sudo fc-cache -f
           '
+          fc-list :lang=ta family | head -n 5
 
       - name: Install Python dependencies
         working-directory: backend

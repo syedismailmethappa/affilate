@@ -1,7 +1,13 @@
-"""Synchronized SRT and ASS subtitle generator supporting Tamil (Noto Sans Tamil) and English."""
+"""Synchronized SRT and ASS subtitle generator supporting Tamil (Noto Sans Tamil) and English.
+
+Uses dual ASS styles ('Tamil' and 'Latin') so mixed-script captions (e.g. Tamil narration with
+brand names, model codes, numbers, or ₹ amounts) never render as square tofu glyphs in libass.
+"""
 from __future__ import annotations
 
 import re
+
+_TAMIL_RE = re.compile(r"([\u0B80-\u0BFF\u200C\u200D]+)")
 
 
 def _fmt_srt_time(seconds: float) -> str:
@@ -26,7 +32,57 @@ def _fmt_ass_time(seconds: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}.{cs:02d}"
 
 
-def _wrap_caption_lines(text: str, max_chars_per_line: int = 34) -> str:
+def _spoken_weight(text: str) -> float:
+    """Estimate relative speaking duration weight, ignoring excessive whitespace/punctuation."""
+    compact = re.sub(r"[\s.,!?;:|—–\-]+", "", text or "")
+    return max(1.0, float(len(compact)))
+
+
+def _split_long_clause(sentence: str, max_cue_chars: int) -> list[str]:
+    """Break long sentences at natural punctuation or word boundaries for mobile readability."""
+    cleaned = re.sub(r"\s+", " ", (sentence or "").strip())
+    if len(cleaned) <= max_cue_chars:
+        return [cleaned] if cleaned else []
+
+    # First try splitting on clause delimiters (commas, semicolons, dashes)
+    clauses = [c.strip() for c in re.split(r"(?<=[,;:])\s+|\s+[—–]\s+", cleaned) if c.strip()]
+    if len(clauses) == 1:
+        # Fall back to balanced word-count split
+        words = cleaned.split(" ")
+        chunks: list[str] = []
+        current = ""
+        for word in words:
+            cand = word if not current else f"{current} {word}"
+            if len(cand) <= max_cue_chars:
+                current = cand
+            else:
+                if current:
+                    chunks.append(current)
+                current = word
+        if current:
+            chunks.append(current)
+        return chunks
+
+    merged: list[str] = []
+    current = ""
+    for clause in clauses:
+        cand = clause if not current else f"{current} {clause}"
+        if len(cand) <= max_cue_chars:
+            current = cand
+        else:
+            if current:
+                merged.append(current)
+            if len(clause) > max_cue_chars:
+                merged.extend(_split_long_clause(clause, max_cue_chars))
+                current = ""
+            else:
+                current = clause
+    if current:
+        merged.append(current)
+    return merged
+
+
+def _wrap_caption_lines(text: str, max_chars_per_line: int = 34) -> list[str]:
     words = text.split()
     lines: list[str] = []
     current = ""
@@ -40,35 +96,80 @@ def _wrap_caption_lines(text: str, max_chars_per_line: int = 34) -> str:
             current = word
     if current:
         lines.append(current)
-    return "\\N".join(lines)
+    return lines
 
 
-def split_caption_segments(script: str, total_duration: float) -> list[tuple[float, float, str]]:
-    """Split narration script into proportionally timed subtitle cues synchronized to audio duration."""
+def _format_ass_mixed_line(line: str, primary_style: str) -> str:
+    """Tag Tamil and Latin/numeric runs with dedicated ASS styles to prevent square glyphs."""
+    safe = (line or "").replace("{", "").replace("}", "").replace("\\", "")
+    if not safe:
+        return ""
+    if primary_style != "Tamil":
+        # Even in English captions, switch to Tamil style if a Tamil word appears
+        if not _TAMIL_RE.search(safe):
+            return safe
+    parts = _TAMIL_RE.split(safe)
+    out: list[str] = []
+    active = primary_style
+    for part in parts:
+        if not part:
+            continue
+        if part.isspace():
+            out.append(part)
+            continue
+        target = "Tamil" if _TAMIL_RE.fullmatch(part) else "Latin"
+        if target != active:
+            out.append(f"{{\\r{target}}}")
+            active = target
+        out.append(part)
+    return "".join(out)
+
+
+def split_caption_segments(
+    script: str,
+    total_duration: float,
+    *,
+    language: str = "ta",
+) -> list[tuple[float, float, str]]:
+    """Split narration script into non-overlapping cues synchronized to exact audio duration."""
     cleaned = re.sub(r"\s+", " ", (script or "").strip())
     if not cleaned:
         return []
     duration = max(0.5, float(total_duration))
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", cleaned) if s.strip()]
-    if not sentences:
-        sentences = [cleaned]
+    max_cue_chars = 56 if language == "ta" else 68
 
-    total_chars = sum(len(s) for s in sentences) or 1
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", cleaned) if s.strip()]
+    cues: list[str] = []
+    for sentence in sentences or [cleaned]:
+        cues.extend(_split_long_clause(sentence, max_cue_chars=max_cue_chars))
+    if not cues:
+        cues = [cleaned]
+
+    weights = [_spoken_weight(c) for c in cues]
+    total_weight = sum(weights) or 1.0
+
     cursor = 0.0
     segments: list[tuple[float, float, str]] = []
-    for idx, sentence in enumerate(sentences):
-        share = (len(sentence) / total_chars) * duration
-        # Keep short cues readable without exceeding total audio length
-        end = duration if idx == len(sentences) - 1 else min(duration, cursor + max(0.8, share))
-        if end <= cursor:
-            end = min(duration, cursor + 0.4)
-        segments.append((cursor, end, sentence))
+    last_idx = len(cues) - 1
+    for idx, (cue, w) in enumerate(zip(cues, weights)):
+        if idx == last_idx:
+            start = min(cursor, max(0.0, duration - 0.1))
+            end = duration
+        else:
+            share = (w / total_weight) * duration
+            remaining_cues = last_idx - idx
+            max_end = max(cursor + 0.25, duration - remaining_cues * 0.25)
+            start = cursor
+            end = min(max_end, cursor + max(0.65, share))
+        if end <= start:
+            end = min(duration, start + 0.1)
+        segments.append((round(start, 3), round(end, 3), cue))
         cursor = end
     return segments
 
 
-def build_srt(script: str, total_duration: float) -> str:
-    segments = split_caption_segments(script, total_duration)
+def build_srt(script: str, total_duration: float, language: str = "ta") -> str:
+    segments = split_caption_segments(script, total_duration, language=language)
     lines: list[str] = []
     for i, (start, end, text) in enumerate(segments, start=1):
         lines.append(f"{i}\n{_fmt_srt_time(start)} --> {_fmt_srt_time(end)}\n{text}\n")
@@ -76,9 +177,11 @@ def build_srt(script: str, total_duration: float) -> str:
 
 
 def build_ass(script: str, total_duration: float, language: str = "ta") -> str:
-    font_name = "Noto Sans Tamil" if language == "ta" else "Noto Sans"
-    font_size = 46 if language == "ta" else 50
-    max_chars = 30 if language == "ta" else 36
+    """Build mobile-optimized 1080x1920 ASS subtitles with dual Tamil/English font fallback."""
+    primary_style = "Tamil" if language == "ta" else "Latin"
+    max_chars = 28 if language == "ta" else 34
+
+    # BorderStyle=3 adds a sleek translucent dark backdrop behind captions for high contrast on mobile
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -90,14 +193,22 @@ def build_ass(script: str, total_duration: float, language: str = "ta") -> str:
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font_name},{font_size},&H00FFFFFF,&H0010B981,&H00060D1A,&H90060D1A,"
-        "1,0,0,0,100,100,0,0,1,3,1,2,72,72,220,1\n\n"
+        "Style: Tamil,Noto Sans Tamil,42,&H00FFFFFF,&H0010B981,&H8C060D1A,&H8C060D1A,"
+        "1,0,0,0,100,100,0,0,3,10,0,2,72,72,210,1\n"
+        "Style: Latin,Noto Sans,46,&H00FFFFFF,&H0010B981,&H8C060D1A,&H8C060D1A,"
+        "1,0,0,0,100,100,0,0,3,10,0,2,72,72,210,1\n"
+        f"Style: Default,{'Noto Sans Tamil' if language == 'ta' else 'Noto Sans'},"
+        f"{42 if language == 'ta' else 46},&H00FFFFFF,&H0010B981,&H8C060D1A,&H8C060D1A,"
+        "1,0,0,0,100,100,0,0,3,10,0,2,72,72,210,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     events = []
-    for start, end, text in split_caption_segments(script, total_duration):
+    for start, end, text in split_caption_segments(script, total_duration, language=language):
         safe_text = text.replace("{", "").replace("}", "").replace("\n", " ")
-        wrapped = _wrap_caption_lines(safe_text, max_chars_per_line=max_chars)
-        events.append(f"Dialogue: 0,{_fmt_ass_time(start)},{_fmt_ass_time(end)},Default,,0,0,0,,{wrapped}")
+        wrapped_lines = _wrap_caption_lines(safe_text, max_chars_per_line=max_chars)
+        formatted = "\\N".join(_format_ass_mixed_line(ln, primary_style) for ln in wrapped_lines)
+        events.append(
+            f"Dialogue: 0,{_fmt_ass_time(start)},{_fmt_ass_time(end)},{primary_style},,0,0,0,,{formatted}"
+        )
     return header + "\n".join(events) + "\n"

@@ -137,14 +137,29 @@ def _get_brand_kit_dict(workspace) -> dict[str, str]:
     }
 
 
-def _extract_verified_specs(product, draft=None) -> list[str]:
+def _verified_original_price_text(product) -> str | None:
+    """Return formatted original price ONLY when verified and legally displayable."""
+    if getattr(product, "is_amazon_product", False) and not getattr(product, "is_price_authorized", False):
+        return None
+    if (
+        bool(product.original_price_verified)
+        and product.original_price is not None
+        and product.current_price is not None
+        and Decimal(product.original_price) > Decimal(product.current_price)
+        and Decimal(product.current_price) > 0
+    ):
+        return f"{product.currency} {product.original_price}"
+    return None
+
+
+def _extract_verified_specs(product, draft=None, *, max_items: int = 6) -> list[str]:
     if draft and isinstance(draft.features_summary, list) and draft.features_summary:
-        return [str(s).strip() for s in draft.features_summary if str(s).strip()][:4]
+        return [str(s).strip() for s in draft.features_summary if str(s).strip()][:max_items]
     raw_desc = (product.description or "").strip()
     if not raw_desc:
         return []
     parts = [p.strip() for p in raw_desc.replace("\n", ",").split(",") if p.strip()]
-    return [p for p in parts if len(p) >= 3][:4]
+    return [p for p in parts if len(p) >= 3][:max_items]
 
 
 class _LeaseHeartbeat:
@@ -246,6 +261,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
         out_png = tmp / f"render_{job.id}.png"
 
         _update_progress(str(job.id), worker_id, 45, "rendering_image")
+        verified_deal = _is_verified_deal(product)
         render_info = render_promotional_graphic(
             output_path=out_png,
             format_type=format_type,
@@ -253,6 +269,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
             product_title=product.title,
             merchant=product.merchant,
             price_text=product.public_price_display,
+            original_price_text=_verified_original_price_text(product),
             disclosure=disclosure,
             has_media_rights=bool(image_path is not None),
             block_without_rights=bool(job.workspace.block_render_without_media_rights),
@@ -261,9 +278,10 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
             brand_primary_color=brand["primary_color"],
             brand_secondary_color=brand["secondary_color"],
             brand_bg_color=brand["background_color"],
-            specs=_extract_verified_specs(product, draft),
-            is_verified_deal=_is_verified_deal(product),
+            specs=_extract_verified_specs(product, draft, max_items=4),
+            is_verified_deal=verified_deal,
             language=language,
+            category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
         )
 
         _update_progress(str(job.id), worker_id, 75, "uploading_cloudinary")
@@ -285,6 +303,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
             "format_type": format_type,
             "language": language,
             "raqm_enabled": render_info["raqm_enabled"],
+            "font_diagnostics": render_info.get("font_diagnostics"),
             "header_label": render_info["header_label"],
             "is_verified_deal": render_info["is_verified_deal"],
         },
@@ -315,10 +334,10 @@ def execute_video_render(
     """Execute vertical 1080x1920 H.264/AAC Reel render for a VideoProject and/or AutomationJob."""
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.cloudinary_storage import upload_media_asset
-    from apps.media_pipeline.image_renderer import render_promotional_graphic
+    from apps.media_pipeline.image_renderer import render_reel_storyboard_frames
     from apps.media_pipeline.subtitles import build_ass, build_srt
     from apps.media_pipeline.tts_service import synthesize_narration
-    from apps.media_pipeline.video_renderer import render_vertical_reel
+    from apps.media_pipeline.video_renderer import render_dynamic_reel
 
     started = time.monotonic()
     resolved_project_id = project_id or ((job.payload or {}).get("project_id") if job else None)
@@ -378,20 +397,19 @@ def execute_video_render(
             normalized_script = tts_info["normalized_script"]
 
             _update_progress(job_id_str, worker_id, 45, "generating_subtitles")
-            srt_text = build_srt(normalized_script, actual_duration)
+            srt_text = build_srt(normalized_script, actual_duration, language=language)
             ass_text = build_ass(normalized_script, actual_duration, language=language)
             ass_path = tmp / "captions.ass"
             ass_path.write_text(ass_text, encoding="utf-8")
 
-            _update_progress(job_id_str, worker_id, 55, "rendering_poster")
-            poster_path = tmp / "poster_1080x1920.png"
-            poster_info = render_promotional_graphic(
-                output_path=poster_path,
-                format_type="1080x1920",
+            _update_progress(job_id_str, worker_id, 55, "rendering_storyboard")
+            storyboard = render_reel_storyboard_frames(
+                output_dir=tmp / "scenes",
                 preset_key="featured_product",
                 product_title=product.title,
                 merchant=product.merchant,
                 price_text=product.public_price_display,
+                original_price_text=_verified_original_price_text(product),
                 disclosure=disclosure,
                 has_media_rights=bool(image_path is not None),
                 block_without_rights=bool(workspace.block_render_without_media_rights),
@@ -400,18 +418,21 @@ def execute_video_render(
                 brand_primary_color=brand["primary_color"],
                 brand_secondary_color=brand["secondary_color"],
                 brand_bg_color=brand["background_color"],
-                specs=_extract_verified_specs(product, project.draft),
+                specs=_extract_verified_specs(product, project.draft, max_items=6),
                 is_verified_deal=_is_verified_deal(product),
                 language=language,
+                category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
             )
+            scene_paths = [s["path"] for s in storyboard["scenes"]]
 
             _update_progress(job_id_str, worker_id, 70, "rendering_video")
             mp4_path = tmp / f"reel_{project.id}.mp4"
-            probe = render_vertical_reel(
-                poster_image_path=poster_path,
+            probe = render_dynamic_reel(
+                scene_paths=scene_paths,
                 narration_audio_path=audio_path,
                 ass_subtitle_path=ass_path,
                 output_mp4_path=mp4_path,
+                total_duration=actual_duration,
                 fonts_dir=repo_fonts_dir if repo_fonts_dir.exists() else None,
             )
 
@@ -434,9 +455,11 @@ def execute_video_render(
                 "voice_name": project.voice_name,
                 "tts_provider": tts_info["provider"],
                 "narration_duration_seconds": actual_duration,
+                "scene_count": storyboard["scene_count"],
+                "font_diagnostics": storyboard.get("font_diagnostics"),
                 "format": upload_res.get("format") or "mp4",
             },
-            used_text_only_fallback=poster_info["used_text_only_fallback"],
+            used_text_only_fallback=storyboard["used_text_only_fallback"],
             verified_by_ffprobe=True,
         )
 

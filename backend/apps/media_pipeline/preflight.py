@@ -1,4 +1,4 @@
-"""Preflight test for Tamil shaping, subtitles, and FFmpeg availability in CI/workers.
+"""Preflight test for Tamil shaping, font fallback, subtitles, and FFmpeg availability in CI/workers.
 
 When run with --require-raqm and/or --require-ffmpeg, exits non-zero so GitHub Actions
 halts BEFORE claiming any AutomationJob from the queue.
@@ -10,7 +10,7 @@ import shutil
 import sys
 
 from apps.content.services.tamil_validator import validate_tamil_script
-from apps.media_pipeline.image_renderer import check_raqm_support
+from apps.media_pipeline.image_renderer import check_raqm_support, get_font_diagnostics
 from apps.media_pipeline.subtitles import build_ass, build_srt
 
 
@@ -19,11 +19,12 @@ def run_preflight(*, require_raqm: bool = False, require_ffmpeg: bool = False) -
     validation = validate_tamil_script(sample_ta)
     if not validation.valid:
         raise AssertionError(f"Tamil preflight validation failed: {validation.errors}")
-    srt = build_srt(validation.normalized_text, 20.0)
+    srt = build_srt(validation.normalized_text, 20.0, language="ta")
     ass = build_ass(validation.normalized_text, 20.0, language="ta")
     assert "-->" in srt and "Dialogue:" in ass
 
     raqm_available = check_raqm_support()
+    font_diag = get_font_diagnostics()
     ffmpeg_available = bool(shutil.which("ffmpeg"))
     ffprobe_available = bool(shutil.which("ffprobe"))
 
@@ -41,6 +42,9 @@ def run_preflight(*, require_raqm: bool = False, require_ffmpeg: bool = False) -
     return {
         "tamil_valid": validation.valid,
         "raqm_available": raqm_available,
+        "fonts_ready": font_diag["fonts_ready"],
+        "tamil_font": font_diag["tamil_font"],
+        "latin_font": font_diag["latin_font"],
         "ffmpeg_available": ffmpeg_available,
         "ffprobe_available": ffprobe_available,
         "python": sys.version.split()[0],

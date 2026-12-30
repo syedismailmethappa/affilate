@@ -53,17 +53,19 @@ jobs:
             exit 1
           fi
 
-      - name: Ensure FFmpeg and Noto Tamil fonts (reuse preinstalled FFmpeg)
+      - name: Ensure FFmpeg, fontconfig, and Noto Tamil/Latin fallback fonts
         run: |
           timeout 180 bash -c '
             sudo apt-get update &&
             if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
               sudo apt-get install -y --no-install-recommends ffmpeg
             fi &&
-            sudo apt-get install -y --no-install-recommends fonts-noto-core libharfbuzz0b libfribidi0 libraqm0
+            sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core libharfbuzz0b libfribidi0 libraqm0 &&
+            sudo fc-cache -f
           '
           ffmpeg -version | head -n 1
           ffprobe -version | head -n 1
+          fc-list :lang=ta family | head -n 5
 
       - name: Install Python dependencies
         working-directory: backend
