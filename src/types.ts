@@ -217,7 +217,11 @@ export interface InstagramIntegrationStatus {
   authorized: boolean;
   connected: boolean;
   can_publish: boolean;
+  selection_required?: boolean;
+  token_type?: string;
+  is_non_expiring?: boolean;
   account: SocialConnectionInfo | null;
+  accounts?: SocialConnectionInfo[];
 }
 
 export interface FacebookIntegrationStatus {

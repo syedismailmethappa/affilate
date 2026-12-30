@@ -61,7 +61,10 @@ class SocialAccountConnection(TimeStampedUUIDModel):
             )
         ]
         indexes = [
-            models.Index(fields=["workspace", "provider", "status"]),
+            models.Index(
+                fields=["workspace", "provider", "status"],
+                name="publishing__workspa_social_idx",
+            ),
         ]
 
     def set_access_token(self, plaintext: str) -> None:

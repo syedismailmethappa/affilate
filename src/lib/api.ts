@@ -152,6 +152,17 @@ export function refreshInstagramStatus(
   });
 }
 
+export function selectInstagramAccount(
+  baseUrl: string,
+  workspaceId: string,
+  accountId: string
+): Promise<{ selected_account: SocialConnectionInfo }> {
+  return apiRequest(baseUrl, '/publishing/instagram/select/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, account_id: accountId }),
+  });
+}
+
 export function disconnectInstagram(
   baseUrl: string,
   workspaceId: string

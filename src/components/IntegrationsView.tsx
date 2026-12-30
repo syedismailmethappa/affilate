@@ -32,6 +32,7 @@ import {
   loginToDjango,
   refreshInstagramStatus,
   selectFacebookPage,
+  selectInstagramAccount,
   sendTelegramTestMessage,
   setAccessToken,
   startInstagramOAuth,
@@ -210,6 +211,23 @@ export function IntegrationsView({
     },
   });
 
+  const igSelectMutation = useMutation({
+    mutationFn: (accountId: string) => selectInstagramAccount(baseUrl, liveWorkspaceId!, accountId),
+    onSuccess: (res) => {
+      invalidateStatus();
+      const label = res.selected_account.username
+        ? `@${res.selected_account.username}`
+        : res.selected_account.account_name || res.selected_account.external_account_id;
+      setActionMessage({
+        tone: res.selected_account.can_publish ? 'emerald' : 'amber',
+        text: res.selected_account.can_publish
+          ? `Selected Instagram account ${label} with publishing permissions verified.`
+          : `Selected Instagram account ${label}. Additional permissions are required before publishing.`,
+      });
+    },
+    onError: (err: Error) => setActionMessage({ tone: 'rose', text: err.message }),
+  });
+
   const igDisconnectMutation = useMutation({
     mutationFn: () => disconnectInstagram(baseUrl, liveWorkspaceId!),
     onSuccess: () => {
@@ -356,7 +374,7 @@ export function IntegrationsView({
           className={`flex items-start justify-between gap-3 p-4 rounded-xl border text-xs ${
             oauthNotice.status === 'connected'
               ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : oauthNotice.status === 'state_verified'
+              : oauthNotice.status === 'state_verified' || oauthNotice.status === 'selection_required'
                 ? 'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300'
                 : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
           }`}
@@ -509,8 +527,8 @@ export function IntegrationsView({
                   </p>
                 </div>
               </div>
-              <StatusLabel tone={formatConnectionTone(ig.account)}>
-                {formatConnectionStatusText(ig.account)}
+              <StatusLabel tone={ig.selection_required ? 'amber' : formatConnectionTone(ig.account)}>
+                {ig.selection_required ? 'Select an account' : formatConnectionStatusText(ig.account)}
               </StatusLabel>
             </div>
 
@@ -522,7 +540,11 @@ export function IntegrationsView({
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Account</span>
                 <span className="font-medium">
-                  {ig.account?.username ? `@${ig.account.username}` : 'Not connected'}
+                  {ig.account?.username
+                    ? `@${ig.account.username}`
+                    : ig.selection_required
+                      ? 'Pending selection'
+                      : 'Not connected'}
                 </span>
               </div>
               <div>
@@ -541,8 +563,20 @@ export function IntegrationsView({
               </div>
               <div>
                 <span className="text-slate-500 dark:text-slate-400 block">Token expires</span>
-                <span>{ig.account?.token_expires_at ? formatDateTime(ig.account.token_expires_at) : 'Unavailable'}</span>
+                <span>
+                  {ig.is_non_expiring
+                    ? 'Non-expiring (System User)'
+                    : ig.account?.token_expires_at
+                      ? formatDateTime(ig.account.token_expires_at)
+                      : 'Unavailable'}
+                </span>
               </div>
+              {ig.token_type && (
+                <div className="col-span-2">
+                  <span className="text-slate-500 dark:text-slate-400">Token type: </span>
+                  <span className="font-mono text-[11px]">{ig.token_type}</span>
+                </div>
+              )}
             </div>
 
             {ig.account && (
@@ -569,6 +603,46 @@ export function IntegrationsView({
                 {ig.account.last_error && (
                   <p className="text-rose-600 dark:text-rose-400">Last error: {ig.account.last_error}</p>
                 )}
+              </div>
+            )}
+
+            {ig.accounts && (ig.selection_required || ig.accounts.length > 1) && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {ig.selection_required
+                    ? `Select the Instagram account to connect (${ig.accounts.length} authorized):`
+                    : `Authorized Instagram accounts (${ig.accounts.length}):`}
+                </p>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800/70 max-h-48 overflow-y-auto border border-slate-200 dark:border-slate-800/70 rounded-lg px-3">
+                  {ig.accounts.map((acc) => (
+                    <div key={acc.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">
+                          {acc.username ? `@${acc.username}` : acc.account_name || acc.external_account_id}
+                          {acc.is_selected && (
+                            <span className="text-emerald-600 dark:text-emerald-400 font-normal"> · Selected</span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                          ID: {acc.external_account_id}
+                          {acc.can_publish ? ' · Publish ready' : ' · Permissions needed'}
+                        </p>
+                        {acc.missing_permissions.length > 0 && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                            Missing: {acc.missing_permissions.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => igSelectMutation.mutate(acc.external_account_id)}
+                        disabled={acc.is_selected || igSelectMutation.isPending}
+                        className="px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0"
+                      >
+                        {acc.is_selected ? 'Active' : 'Select'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -606,7 +680,7 @@ export function IntegrationsView({
               </button>
               <button
                 onClick={() => igDisconnectMutation.mutate()}
-                disabled={!ig.account || igDisconnectMutation.isPending}
+                disabled={(!ig.account && (ig.accounts?.length ?? 0) === 0) || igDisconnectMutation.isPending}
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg text-rose-600 dark:text-rose-400 border border-rose-500/30 hover:bg-rose-500/10 disabled:opacity-40"
               >
                 <Unplug className="w-3.5 h-3.5" />

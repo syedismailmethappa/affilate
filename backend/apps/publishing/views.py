@@ -1,4 +1,5 @@
 from html import escape
+import logging
 from urllib.parse import urlencode
 
 from django.conf import settings
@@ -32,6 +33,8 @@ from .oauth import (
     replace_token_safely,
     verify_meta_token_and_app,
 )
+
+logger = logging.getLogger("apps.publishing.views")
 
 
 def _resolve_workspace_for_user(request, workspace_id: str | None, min_role: str = "viewer"):
@@ -207,7 +210,15 @@ class InstagramOAuthCallbackView(APIView):
             long_data = exchange_long_lived_token(short_data["access_token"])
             user_token = long_data["access_token"]
             debug = verify_meta_token_and_app(user_token)
-            discovered = discover_meta_accounts(user_token)
+            logger.info(
+                "oauth.callback.token_inspected ws=%s token_type=%s non_expiring=%s scopes=%d granular=%d",
+                workspace.id,
+                debug.get("token_type", "UNKNOWN"),
+                debug.get("is_non_expiring", False),
+                len(debug.get("scopes", [])),
+                len(debug.get("asset_permissions", [])),
+            )
+            discovered = discover_meta_accounts(user_token, debug_info=debug)
         except Exception as exc:
             sanitized = sanitize_error_message(str(exc))
             if existing_ig:
@@ -291,72 +302,176 @@ class InstagramOAuthCallbackView(APIView):
                 conn.save()
 
         ig_list = discovered["instagram_accounts"]
+        diagnostics = discovered.get("diagnostics", {})
         if not ig_list:
+            classification = diagnostics.get("classification", "empty_account_list")
+            detail_map = {
+                "missing_permissions": (
+                    "Meta token is missing required Instagram permissions (instagram_basic and/or instagram_content_publish)."
+                ),
+                "missing_asset_assignments": (
+                    "Meta token was verified, but no Instagram asset is assigned to this user/system user. "
+                    "Assign the Instagram Professional account in Meta Business Settings and reauthorize."
+                ),
+                "api_failure": (
+                    "Meta Graph API failed while discovering Instagram accounts. Retry or inspect integration diagnostics."
+                ),
+                "empty_account_list": (
+                    "No linked or assigned Instagram Professional account was returned by Meta for this token."
+                ),
+            }
+            logger.warning(
+                "oauth.callback.no_instagram_accounts ws=%s token_type=%s classification=%s pages=%d unauthorized=%d",
+                workspace.id,
+                diagnostics.get("token_type", "UNKNOWN"),
+                classification,
+                len(discovered["pages"]),
+                diagnostics.get("unauthorized_assets", 0),
+            )
             # Preserve prior IG connection if one existed.
             return _callback_redirect_or_json(
                 request,
                 {
                     "status": "error",
-                    "detail": "No linked Instagram Professional account was returned by Meta for this user.",
+                    "classification": classification,
+                    "detail": detail_map.get(classification, detail_map["empty_account_list"]),
                     "existing_token_preserved": bool(existing_ig and existing_ig.encrypted_access_token),
                     "pages_discovered": len(discovered["pages"]),
+                    "diagnostics": diagnostics,
                 },
                 http_status=status.HTTP_400_BAD_REQUEST,
             )
 
-        primary_ig = ig_list[0]
-        ig_caps = evaluate_instagram_capabilities(
-            debug["scopes"], debug["asset_permissions"], primary_ig["id"]
+        # Preserve previously selected account if it is still among the discovered authorized accounts.
+        previously_selected_ig = (
+            SocialAccountConnection.objects.filter(
+                workspace=workspace,
+                provider=SocialAccountConnection.Provider.INSTAGRAM,
+                is_selected=True,
+            )
+            .exclude(status=SocialAccountConnection.Status.DISCONNECTED)
+            .first()
         )
-        ig_status = (
-            SocialAccountConnection.Status.CONNECTED
-            if ig_caps["can_publish"]
-            else SocialAccountConnection.Status.PERMISSION_MISSING
-        )
-        ig_token = primary_ig.get("page_access_token") or user_token
-        ig_conn, _ = SocialAccountConnection.objects.get_or_create(
-            workspace=workspace,
-            provider=SocialAccountConnection.Provider.INSTAGRAM,
-            external_account_id=primary_ig["id"],
-            defaults={"account_name": primary_ig.get("name", ""), "username": primary_ig.get("username", "")},
-        )
-        ig_conn.encrypted_access_token = replace_token_safely(
-            ig_conn.encrypted_access_token, ig_token, True
-        )
-        ig_conn.encrypted_user_token = replace_token_safely(
-            ig_conn.encrypted_user_token, user_token, True
-        )
-        ig_conn.account_name = primary_ig.get("name", "")
-        ig_conn.username = primary_ig.get("username", "")
-        ig_conn.linked_page_id = primary_ig.get("linked_page_id", "")
-        ig_conn.granted_scopes = debug["scopes"]
-        ig_conn.missing_permissions = ig_caps["missing_permissions"]
-        ig_conn.asset_permissions = debug["asset_permissions"]
-        ig_conn.can_publish = ig_caps["can_publish"]
-        ig_conn.is_selected = True
-        ig_conn.token_expires_at = debug["expires_at"]
-        ig_conn.token_app_id = debug["app_id"]
-        ig_conn.status = ig_status
-        ig_conn.last_verified_at = now
-        ig_conn.last_error = ""
-        ig_conn.save()
+        previously_selected_id = previously_selected_ig.external_account_id if previously_selected_ig else ""
+        discovered_ids = {item["id"] for item in ig_list}
+
+        auto_select_id = ""
+        if len(ig_list) == 1:
+            if not previously_selected_id or previously_selected_id == ig_list[0]["id"]:
+                auto_select_id = ig_list[0]["id"]
+        elif previously_selected_id and previously_selected_id in discovered_ids:
+            auto_select_id = previously_selected_id
+
+        persisted_ig_conns: list[SocialAccountConnection] = []
+        for item in ig_list:
+            ig_caps = evaluate_instagram_capabilities(
+                debug["scopes"], debug["asset_permissions"], item["id"]
+            )
+            is_selected = bool(auto_select_id and item["id"] == auto_select_id)
+            if not is_selected:
+                ig_status = SocialAccountConnection.Status.AUTHORIZATION_REQUIRED
+            elif ig_caps["can_publish"]:
+                ig_status = SocialAccountConnection.Status.CONNECTED
+            else:
+                ig_status = SocialAccountConnection.Status.PERMISSION_MISSING
+
+            ig_token = item.get("page_access_token") or user_token
+            ig_conn, _ = SocialAccountConnection.objects.get_or_create(
+                workspace=workspace,
+                provider=SocialAccountConnection.Provider.INSTAGRAM,
+                external_account_id=item["id"],
+                defaults={"account_name": item.get("name", ""), "username": item.get("username", "")},
+            )
+            ig_conn.encrypted_access_token = replace_token_safely(
+                ig_conn.encrypted_access_token, ig_token, True
+            )
+            ig_conn.encrypted_user_token = replace_token_safely(
+                ig_conn.encrypted_user_token, user_token, True
+            )
+            ig_conn.account_name = item.get("name", "")
+            ig_conn.username = item.get("username", "")
+            ig_conn.linked_page_id = item.get("linked_page_id", "")
+            ig_conn.granted_scopes = debug["scopes"]
+            ig_conn.missing_permissions = ig_caps["missing_permissions"]
+            ig_conn.asset_permissions = debug["asset_permissions"]
+            ig_conn.can_publish = ig_caps["can_publish"]
+            ig_conn.is_selected = is_selected
+            ig_conn.token_expires_at = debug["expires_at"]
+            ig_conn.token_app_id = debug["app_id"]
+            ig_conn.status = ig_status
+            ig_conn.last_verified_at = now
+            ig_conn.last_error = ""
+            ig_conn.metadata = {
+                **(ig_conn.metadata or {}),
+                "token_type": debug.get("token_type", "UNKNOWN"),
+                "is_non_expiring": debug.get("is_non_expiring", False),
+                "discovery_sources": item.get("discovery_sources", []),
+            }
+            ig_conn.save()
+            persisted_ig_conns.append(ig_conn)
+            logger.info(
+                "oauth.callback.instagram_persisted ws=%s account_id=%s selected=%s can_publish=%s missing=%d",
+                workspace.id,
+                ig_conn.external_account_id,
+                is_selected,
+                ig_conn.can_publish,
+                len(ig_caps["missing_permissions"]),
+            )
+
+        selected_conn = next((c for c in persisted_ig_conns if c.is_selected), None)
+        if not selected_conn:
+            # Multiple authorized accounts discovered with no prior selection: require explicit user choice.
+            AuditLog.objects.create(
+                workspace=workspace,
+                actor_id=record["user_id"],
+                action="oauth.instagram.selection_required",
+                resource_type="Workspace",
+                resource_id=str(workspace.id),
+                summary=f"Discovered {len(persisted_ig_conns)} Instagram accounts; awaiting explicit owner selection.",
+            )
+            return _callback_redirect_or_json(
+                request,
+                {
+                    "status": "selection_required",
+                    "workspace_id": str(workspace.id),
+                    "accounts_count": len(persisted_ig_conns),
+                    "accounts": [
+                        {
+                            "id": c.external_account_id,
+                            "username": c.username,
+                            "account_name": c.account_name,
+                            "can_publish": c.can_publish,
+                            "missing_permissions": c.missing_permissions,
+                        }
+                        for c in persisted_ig_conns
+                    ],
+                    "diagnostics": diagnostics,
+                    "message": (
+                        f"Discovered {len(persisted_ig_conns)} authorized Instagram accounts. "
+                        "Select your intended account in Integrations to complete connection."
+                    ),
+                },
+                http_status=status.HTTP_200_OK,
+            )
 
         AuditLog.objects.create(
             workspace=workspace,
             actor_id=record["user_id"],
             action="oauth.instagram.connected",
             resource_type="SocialAccountConnection",
-            resource_id=str(ig_conn.id),
-            summary=f"Instagram account @{escape(ig_conn.username)} verified (can_publish={ig_conn.can_publish}).",
+            resource_id=str(selected_conn.id),
+            summary=f"Instagram account @{escape(selected_conn.username)} verified (can_publish={selected_conn.can_publish}).",
         )
         return _callback_redirect_or_json(
             request,
             {
-                "status": "connected" if ig_conn.can_publish else "permission_missing",
+                "status": "connected" if selected_conn.can_publish else "permission_missing",
                 "workspace_id": str(workspace.id),
-                "username": ig_conn.username,
-                "account_id": ig_conn.external_account_id,
-                "can_publish": ig_conn.can_publish,
+                "username": selected_conn.username,
+                "account_id": selected_conn.external_account_id,
+                "can_publish": selected_conn.can_publish,
+                "accounts_count": len(persisted_ig_conns),
+                "diagnostics": diagnostics,
                 "message": "Instagram account verified. Live publishing remains gated by DRY_RUN safeguards.",
             },
             http_status=status.HTTP_200_OK,
@@ -375,14 +490,16 @@ class IntegrationsStatusView(APIView):
             return err
 
         meta_cfg = get_meta_config_status()
-        ig_conn = (
+        ig_accounts = list(
             SocialAccountConnection.objects.filter(
                 workspace=ws, provider=SocialAccountConnection.Provider.INSTAGRAM
             )
             .exclude(status=SocialAccountConnection.Status.DISCONNECTED)
             .order_by("-is_selected", "-last_verified_at")
-            .first()
         )
+        selected_ig = next((c for c in ig_accounts if c.is_selected), None)
+        ig_meta = (selected_ig or (ig_accounts[0] if ig_accounts else None))
+        ig_metadata = (ig_meta.metadata or {}) if ig_meta else {}
         fb_pages = SocialAccountConnection.objects.filter(
             workspace=ws, provider=SocialAccountConnection.Provider.FACEBOOK_PAGE
         ).order_by("-is_selected", "account_name")
@@ -408,14 +525,18 @@ class IntegrationsStatusView(APIView):
                     "config_id_present": meta_cfg["config_id_present"],
                     "login_mode": meta_cfg["login_mode"],
                     "redirect_uri": meta_cfg["redirect_uri"],
-                    "authorized": bool(ig_conn and ig_conn.encrypted_access_token),
+                    "authorized": any(bool(c.encrypted_access_token) for c in ig_accounts),
                     "connected": bool(
-                        ig_conn
-                        and ig_conn.status == SocialAccountConnection.Status.CONNECTED
-                        and not ig_conn.is_token_expired
+                        selected_ig
+                        and selected_ig.status == SocialAccountConnection.Status.CONNECTED
+                        and not selected_ig.is_token_expired
                     ),
-                    "can_publish": bool(ig_conn and ig_conn.can_publish and not ig_conn.is_token_expired),
-                    "account": _serialize_connection(ig_conn),
+                    "can_publish": bool(selected_ig and selected_ig.can_publish and not selected_ig.is_token_expired),
+                    "selection_required": bool(not selected_ig and len(ig_accounts) > 0),
+                    "token_type": ig_metadata.get("token_type", ""),
+                    "is_non_expiring": bool(ig_metadata.get("is_non_expiring", False)),
+                    "account": _serialize_connection(selected_ig),
+                    "accounts": [_serialize_connection(c) for c in ig_accounts],
                 },
                 "facebook": {
                     "configured": meta_cfg["configured"],
@@ -435,6 +556,76 @@ class IntegrationsStatusView(APIView):
         )
 
 
+class InstagramAccountSelectView(APIView):
+    """Explicitly select one authorized Instagram Professional account for this workspace."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    required_role = "admin"
+
+    def post(self, request):
+        ws, err = _resolve_workspace_for_user(request, request.data.get("workspace"), min_role="admin")
+        if err:
+            return err
+        account_id = str(request.data.get("account_id", "")).strip()
+        if not account_id:
+            return Response({"detail": "account_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        target = (
+            SocialAccountConnection.objects.filter(
+                workspace=ws,
+                provider=SocialAccountConnection.Provider.INSTAGRAM,
+                external_account_id=account_id,
+            )
+            .exclude(status=SocialAccountConnection.Status.DISCONNECTED)
+            .first()
+        )
+        if not target or not target.encrypted_access_token:
+            return Response(
+                {"detail": "Authorized Instagram account not found in this workspace."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Re-evaluate asset-level permissions before marking connected.
+        caps = evaluate_instagram_capabilities(
+            target.granted_scopes or [],
+            target.asset_permissions if isinstance(target.asset_permissions, list) else [],
+            target.external_account_id,
+        )
+        SocialAccountConnection.objects.filter(
+            workspace=ws, provider=SocialAccountConnection.Provider.INSTAGRAM
+        ).exclude(id=target.id).update(is_selected=False)
+
+        target.is_selected = True
+        target.missing_permissions = caps["missing_permissions"]
+        target.can_publish = caps["can_publish"] and not target.is_token_expired
+        target.status = (
+            SocialAccountConnection.Status.TOKEN_EXPIRED
+            if target.is_token_expired
+            else SocialAccountConnection.Status.CONNECTED
+            if caps["can_publish"]
+            else SocialAccountConnection.Status.PERMISSION_MISSING
+        )
+        target.last_verified_at = timezone.now()
+        target.save(
+            update_fields=[
+                "is_selected",
+                "missing_permissions",
+                "can_publish",
+                "status",
+                "last_verified_at",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            workspace=ws,
+            actor=request.user,
+            action="oauth.instagram.selected",
+            resource_type="SocialAccountConnection",
+            resource_id=str(target.id),
+            summary=f"Selected Instagram account @{escape(target.username)} (can_publish={target.can_publish}).",
+        )
+        return Response({"selected_account": _serialize_connection(target)})
+
+
 class InstagramRefreshView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
     required_role = "admin"
@@ -443,9 +634,14 @@ class InstagramRefreshView(APIView):
         ws, err = _resolve_workspace_for_user(request, request.data.get("workspace"), min_role="admin")
         if err:
             return err
-        conn = SocialAccountConnection.objects.filter(
-            workspace=ws, provider=SocialAccountConnection.Provider.INSTAGRAM
-        ).first()
+        conn = (
+            SocialAccountConnection.objects.filter(
+                workspace=ws, provider=SocialAccountConnection.Provider.INSTAGRAM
+            )
+            .exclude(status=SocialAccountConnection.Status.DISCONNECTED)
+            .order_by("-is_selected", "-last_verified_at")
+            .first()
+        )
         if not conn or not conn.encrypted_access_token:
             return Response({"detail": "No connected Instagram account to refresh."}, status=status.HTTP_404_NOT_FOUND)
         try:
@@ -465,6 +661,11 @@ class InstagramRefreshView(APIView):
                 if caps["can_publish"]
                 else SocialAccountConnection.Status.PERMISSION_MISSING
             )
+            conn.metadata = {
+                **(conn.metadata or {}),
+                "token_type": debug.get("token_type", "UNKNOWN"),
+                "is_non_expiring": debug.get("is_non_expiring", False),
+            }
             conn.last_verified_at = timezone.now()
             conn.last_error = ""
             conn.save()
@@ -529,7 +730,7 @@ class FacebookPagesDiscoverView(APIView):
         try:
             user_token = read_token_for_server_call(source_conn.encrypted_user_token)
             debug = verify_meta_token_and_app(user_token)
-            discovered = discover_meta_accounts(user_token)
+            discovered = discover_meta_accounts(user_token, debug_info=debug)
         except Exception as exc:
             return Response(
                 {"detail": sanitize_error_message(str(exc))},
