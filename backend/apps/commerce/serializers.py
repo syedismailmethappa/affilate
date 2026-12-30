@@ -183,7 +183,12 @@ class ProductSerializer(serializers.ModelSerializer):
         return validate_safe_external_url(value, resolve_dns=False)
 
     def validate_affiliate_url(self, value):
-        return validate_safe_external_url(value, resolve_dns=False)
+        try:
+            return validate_safe_external_url(value, resolve_dns=False)
+        except ValueError as exc:
+            raise serializers.ValidationError(
+                "Enter a valid public HTTP or HTTPS affiliate URL."
+            ) from exc
 
     def validate(self, attrs):
         current_price = attrs.get("current_price")
