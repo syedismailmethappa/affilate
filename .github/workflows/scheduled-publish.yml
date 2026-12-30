@@ -9,14 +9,23 @@ jobs:
   tick:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+
+    env:
+      BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+      WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+
     steps:
-      - name: Trigger backend worker tick
-        if: ${{ secrets.BACKEND_API_URL != '' && secrets.WORKER_SERVICE_TOKEN != '' }}
-        env:
-          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
-          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+      - name: Validate configuration
         run: |
-          curl -fsSL -X POST "$BACKEND_API_URL/api/v1/automation/worker/tick/" \
+          if [ -z "$BACKEND_API_URL" ] || [ -z "$WORKER_SERVICE_TOKEN" ]; then
+            echo "Required backend configuration is missing."
+            exit 1
+          fi
+
+      - name: Trigger backend worker tick
+        run: |
+          curl -fsS --max-time 90 \
+            -X POST "${BACKEND_API_URL%/}/api/v1/automation/worker/tick/" \
             -H "Content-Type: application/json" \
             -H "X-Worker-Token: $WORKER_SERVICE_TOKEN" \
             -d '{"worker_id":"github-actions-schedule"}'
