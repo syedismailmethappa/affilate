@@ -157,7 +157,8 @@ FIELD_ENCRYPTION_KEY = os.environ.get("FIELD_ENCRYPTION_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_DEFAULT_MODEL = os.environ.get("GEMINI_DEFAULT_MODEL", "gemini-helium")
 
-# Social OAuth
+# Social OAuth (Meta Unified Login / Facebook Login)
+META_GRAPH_API_VERSION = os.environ.get("META_GRAPH_API_VERSION", "v22.0")
 INSTAGRAM_APP_ID = os.environ.get("INSTAGRAM_APP_ID", "")
 INSTAGRAM_APP_SECRET = os.environ.get("INSTAGRAM_APP_SECRET", "")
 INSTAGRAM_CONFIG_ID = os.environ.get("INSTAGRAM_CONFIG_ID", "")
@@ -165,10 +166,12 @@ INSTAGRAM_REDIRECT_URI = os.environ.get(
     "INSTAGRAM_REDIRECT_URI",
     "http://localhost:8000/api/v1/publishing/oauth/instagram/callback/",
 )
+# Used only when INSTAGRAM_CONFIG_ID is NOT configured. Never mixed with config_id.
 INSTAGRAM_OAUTH_SCOPES = env_list(
     "INSTAGRAM_OAUTH_SCOPES",
     "instagram_basic,instagram_content_publish,instagram_manage_insights,pages_show_list,pages_read_engagement",
 )
+FACEBOOK_PAGE_REQUIRED_TASKS = ("CREATE_CONTENT", "MANAGE")
 
 # Media / Cloudinary
 CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")

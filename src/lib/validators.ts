@@ -159,3 +159,31 @@ export function formatCurrency(amount: number, currency = 'INR'): string {
     maximumFractionDigits: amount % 1 === 0 ? 0 : 2,
   }).format(amount);
 }
+
+interface PriceCheckProduct {
+  networkSlug?: string;
+  merchant?: string;
+  sourceUrl?: string;
+  affiliateUrl?: string;
+  currentPrice: number;
+  currency: string;
+  priceAuthorized?: boolean;
+}
+
+export function isAmazonProduct(product: PriceCheckProduct): boolean {
+  const fields = [product.networkSlug, product.merchant, product.sourceUrl, product.affiliateUrl]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase());
+  return fields.some((f) => f.includes('amazon') || f.includes('amzn.to'));
+}
+
+export function isProductPriceRestricted(product: PriceCheckProduct): boolean {
+  return isAmazonProduct(product) && product.priceAuthorized !== true;
+}
+
+export function getPublicPriceLabel(product: PriceCheckProduct): string {
+  if (isProductPriceRestricted(product)) {
+    return 'Check price on Amazon';
+  }
+  return formatCurrency(product.currentPrice, product.currency);
+}

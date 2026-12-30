@@ -1,6 +1,14 @@
 // Typed Django 5.2 REST Framework API client.
 // Tokens are kept strictly in JS memory rather than localStorage.
 
+import type {
+  CloudinaryTestResponse,
+  DjangoWorkspaceSummary,
+  IntegrationsStatusResponse,
+  SocialConnectionInfo,
+  TelegramTestResponse,
+} from '../types';
+
 let accessTokenMemory: string | null = null;
 
 export function setAccessToken(token: string | null): void {
@@ -71,11 +79,138 @@ export async function apiRequest<T>(
     let message = `Request failed (${res.status})`;
     try {
       const payload = await res.json();
-      message = payload.detail || message;
+      message = payload.detail || payload.message || message;
     } catch {
       // keep fallback
     }
-    throw new Error(message);
+    const err = new Error(message) as Error & { status?: number; payload?: unknown };
+    err.status = res.status;
+    throw err;
   }
   return res.json() as Promise<T>;
 }
+
+export interface DjangoAuthMeResponse {
+  user: {
+    id: string;
+    email: string;
+    full_name?: string;
+  };
+  workspaces: DjangoWorkspaceSummary[];
+}
+
+export async function loginToDjango(
+  baseUrl: string,
+  email: string,
+  password: string
+): Promise<{ access: string; me: DjangoAuthMeResponse }> {
+  const tokenPayload = await apiRequest<{ access: string; refresh?: string }>(
+    baseUrl,
+    '/auth/login/',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }
+  );
+  setAccessToken(tokenPayload.access);
+  const me = await fetchDjangoMe(baseUrl);
+  return { access: tokenPayload.access, me };
+}
+
+export function fetchDjangoMe(baseUrl: string): Promise<DjangoAuthMeResponse> {
+  return apiRequest<DjangoAuthMeResponse>(baseUrl, '/auth/me/', { method: 'GET' });
+}
+
+export function fetchIntegrationsStatus(
+  baseUrl: string,
+  workspaceId: string
+): Promise<IntegrationsStatusResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<IntegrationsStatusResponse>(baseUrl, `/publishing/integrations/?${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function startInstagramOAuth(
+  baseUrl: string,
+  workspaceId: string,
+  mode: 'connect' | 'reauthorize' = 'connect'
+): Promise<{ authorization_url: string; state_expires_in: number; mode: string; login_mode: string }> {
+  return apiRequest(baseUrl, '/publishing/oauth/instagram/start/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, mode }),
+  });
+}
+
+export function refreshInstagramStatus(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{ account: SocialConnectionInfo }> {
+  return apiRequest(baseUrl, '/publishing/instagram/refresh/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function disconnectInstagram(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{ disconnected: boolean }> {
+  return apiRequest(baseUrl, '/publishing/instagram/disconnect/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function discoverFacebookPages(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{ pages: SocialConnectionInfo[]; count: number }> {
+  return apiRequest(baseUrl, '/publishing/facebook/pages/discover/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function selectFacebookPage(
+  baseUrl: string,
+  workspaceId: string,
+  pageId: string
+): Promise<{ selected_page: SocialConnectionInfo }> {
+  return apiRequest(baseUrl, '/publishing/facebook/pages/select/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, page_id: pageId }),
+  });
+}
+
+export function disconnectFacebookPage(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{ disconnected: boolean }> {
+  return apiRequest(baseUrl, '/publishing/facebook/pages/disconnect/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function testCloudinaryConnection(
+  baseUrl: string,
+  workspaceId: string
+): Promise<CloudinaryTestResponse> {
+  return apiRequest<CloudinaryTestResponse>(baseUrl, '/publishing/cloudinary/test/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function sendTelegramTestMessage(
+  baseUrl: string,
+  workspaceId: string,
+  confirm: boolean
+): Promise<TelegramTestResponse> {
+  return apiRequest<TelegramTestResponse>(baseUrl, '/publishing/telegram/test/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, confirm }),
+  });
+}
+

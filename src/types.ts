@@ -55,6 +55,7 @@ export interface Product {
   status: 'draft' | 'approved' | 'paused' | 'expired' | 'unavailable';
   favorite: boolean;
   merchantRestricted: boolean;
+  priceAuthorized?: boolean;
 }
 
 export interface AffiliateNetworkAccount {
@@ -187,3 +188,108 @@ export interface WorkspaceConfig {
   telegramDailyReportTime: string;
   brandKit: BrandKit;
 }
+
+export interface SocialConnectionInfo {
+  id: string;
+  provider: 'instagram' | 'facebook_page';
+  external_account_id: string;
+  account_name: string;
+  username: string;
+  linked_page_id: string;
+  category: string;
+  status: 'connected' | 'authorization_required' | 'permission_missing' | 'token_expired' | 'disconnected' | 'error';
+  can_publish: boolean;
+  is_selected: boolean;
+  has_token: boolean;
+  token_expires_at: string | null;
+  granted_scopes: string[];
+  missing_permissions: string[];
+  asset_permissions: Array<string | { scope: string; target_ids: string[] }>;
+  last_verified_at: string | null;
+  last_error: string;
+}
+
+export interface InstagramIntegrationStatus {
+  configured: boolean;
+  config_id_present: boolean;
+  login_mode: string;
+  redirect_uri: string;
+  authorized: boolean;
+  connected: boolean;
+  can_publish: boolean;
+  account: SocialConnectionInfo | null;
+}
+
+export interface FacebookIntegrationStatus {
+  configured: boolean;
+  authorized: boolean;
+  connected: boolean;
+  can_publish: boolean;
+  selected_page: SocialConnectionInfo | null;
+  pages: SocialConnectionInfo[];
+}
+
+export interface CloudinaryIntegrationStatus {
+  configured: boolean;
+  credentials_present: {
+    CLOUDINARY_CLOUD_NAME: boolean;
+    CLOUDINARY_API_KEY: boolean;
+    CLOUDINARY_API_SECRET: boolean;
+  };
+  missing: string[];
+}
+
+export interface TelegramIntegrationStatus {
+  configured: boolean;
+  destination_configured: boolean;
+  masked_destination: string;
+  enabled: boolean;
+  ready: boolean;
+  token_source: 'workspace_override' | 'server_default' | 'missing';
+  daily_report_time_ist: string;
+}
+
+export interface IntegrationsStatusResponse {
+  workspace_id: string;
+  workspace_name: string;
+  checked_at: string;
+  safeguards: {
+    dry_run: boolean;
+    allow_live_publishing: boolean;
+    enable_scheduled_live_publishing: boolean;
+    automation_enabled: boolean;
+    workspace_global_pause: boolean;
+  };
+  instagram: InstagramIntegrationStatus;
+  facebook: FacebookIntegrationStatus;
+  cloudinary: CloudinaryIntegrationStatus;
+  telegram: TelegramIntegrationStatus;
+}
+
+export interface CloudinaryTestResponse {
+  ok: boolean;
+  status?: string;
+  configured?: boolean;
+  credentials_present?: CloudinaryIntegrationStatus['credentials_present'];
+  missing?: string[];
+  test_asset_ref?: string;
+  cleaned_up?: boolean;
+  cleanup_error?: string;
+  checked_at?: string;
+  message: string;
+}
+
+export interface TelegramTestResponse {
+  ok: boolean;
+  status?: string;
+  sent_at?: string;
+  message: string;
+}
+
+export interface DjangoWorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: string;
+}
+

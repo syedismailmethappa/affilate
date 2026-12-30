@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
 import { Product, WorkspaceConfig } from '../types';
-import { formatCurrency, isSafeHttpUrl } from '../lib/validators';
+import { formatCurrency, getPublicPriceLabel, isProductPriceRestricted, isSafeHttpUrl } from '../lib/validators';
 import { SafeImage } from './ui';
 
 interface StorefrontViewProps {
@@ -118,13 +118,21 @@ export function StorefrontView({ workspace, products, onBack, onOutboundClick }:
                       {product.description}
                     </p>
                     <div className="pt-2 border-t border-slate-200 dark:border-slate-800/80 flex items-baseline gap-2.5">
-                      <span className="text-lg font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                        {formatCurrency(product.currentPrice, product.currency)}
-                      </span>
-                      {product.originalPrice && product.originalPriceVerified && (
-                        <span className="text-xs font-mono tabular-nums text-slate-400 line-through">
-                          {formatCurrency(product.originalPrice, product.currency)}
+                      {isProductPriceRestricted(product) ? (
+                        <span className="text-sm font-semibold text-amber-600 dark:text-amber-400">
+                          {getPublicPriceLabel(product)}
                         </span>
+                      ) : (
+                        <>
+                          <span className="text-lg font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                            {formatCurrency(product.currentPrice, product.currency)}
+                          </span>
+                          {product.originalPrice && product.originalPriceVerified && (
+                            <span className="text-xs font-mono tabular-nums text-slate-400 line-through">
+                              {formatCurrency(product.originalPrice, product.currency)}
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">

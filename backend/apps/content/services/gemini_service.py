@@ -16,6 +16,7 @@ ABSOLUTE PROHIBITIONS:
 - Never invent customer reviews, star ratings, or testimonials.
 - Never claim personal use ("I tested", "I bought", "In my daily routine").
 - Never fabricate original prices, fake MRP, or fake discounts.
+- Never state a numeric price for an Amazon product when price_restricted is true; write "Check price on Amazon" instead.
 - Never promise guaranteed results or create misleading urgency ("last 2 left").
 - Never add unsupported specifications beyond the provided description.
 - Clearly frame recommendations as curated highlights based on verified specifications.
@@ -28,22 +29,31 @@ call_to_action, hashtags (array), reel_narration, story_content.
 
 
 def _build_product_context(product) -> dict[str, Any]:
-    return {
+    price_restricted = bool(
+        getattr(product, "is_amazon_product", False)
+        and not getattr(product, "is_price_authorized", True)
+    )
+    context: dict[str, Any] = {
         "title": product.title,
         "merchant": product.merchant,
         "category": product.get_category_display(),
         "description": product.description,
-        "current_price": str(product.current_price),
         "currency": product.currency,
-        "original_price_if_verified": (
-            str(product.original_price)
-            if (product.original_price and product.original_price_verified)
-            else None
-        ),
         "availability": product.availability,
         "offer_expires_at": product.offer_expires_at.isoformat() if product.offer_expires_at else None,
         "affiliate_network": product.network.name,
+        "price_restricted": price_restricted,
     }
+    if price_restricted:
+        context["price_display"] = "Check price on Amazon"
+    else:
+        context["current_price"] = str(product.current_price)
+        context["original_price_if_verified"] = (
+            str(product.original_price)
+            if (product.original_price and product.original_price_verified)
+            else None
+        )
+    return context
 
 
 def append_affiliate_disclosure(text: str, language: str, workspace) -> str:

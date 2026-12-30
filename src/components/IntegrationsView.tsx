@@ -1,0 +1,905 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ExternalLink,
+  Image as ImageIcon,
+  Instagram,
+  Loader2,
+  Lock,
+  RefreshCw,
+  Send,
+  Share2,
+  ShieldCheck,
+  Unplug,
+  XCircle,
+} from 'lucide-react';
+import {
+  CloudinaryTestResponse,
+  DjangoWorkspaceSummary,
+  IntegrationsStatusResponse,
+  SocialConnectionInfo,
+  TelegramTestResponse,
+  WorkspaceConfig,
+} from '../types';
+import {
+  disconnectFacebookPage,
+  disconnectInstagram,
+  discoverFacebookPages,
+  fetchIntegrationsStatus,
+  getAccessToken,
+  loginToDjango,
+  refreshInstagramStatus,
+  selectFacebookPage,
+  sendTelegramTestMessage,
+  setAccessToken,
+  startInstagramOAuth,
+  testCloudinaryConnection,
+} from '../lib/api';
+import { PageHeader } from './ui';
+
+const DEFAULT_CALLBACK_URI =
+  'https://affilate-api-zoor.onrender.com/api/v1/publishing/oauth/instagram/callback/';
+
+interface IntegrationsViewProps {
+  workspace: WorkspaceConfig;
+  liveWorkspaceId: string | null;
+  liveWorkspaces: DjangoWorkspaceSummary[];
+  onLiveAuthSuccess: (email: string, workspaces: DjangoWorkspaceSummary[]) => void;
+  onSelectLiveWorkspace: (id: string) => void;
+  onLiveSignOut: () => void;
+  oauthNotice?: { status: string; message: string } | null;
+  onDismissOAuthNotice?: () => void;
+}
+
+function StatusLabel({
+  tone,
+  children,
+}: {
+  tone: 'emerald' | 'amber' | 'rose' | 'slate';
+  children: React.ReactNode;
+}) {
+  const styles = {
+    emerald: 'text-emerald-600 dark:text-emerald-400',
+    amber: 'text-amber-600 dark:text-amber-400',
+    rose: 'text-rose-600 dark:text-rose-400',
+    slate: 'text-slate-500 dark:text-slate-400',
+  }[tone];
+  return <span className={`text-xs font-medium whitespace-nowrap ${styles}`}>{children}</span>;
+}
+
+function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return 'Never';
+  try {
+    return new Date(iso).toLocaleString('en-IN', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatConnectionTone(conn: SocialConnectionInfo | null): 'emerald' | 'amber' | 'rose' | 'slate' {
+  if (!conn) return 'slate';
+  if (conn.status === 'connected' && conn.can_publish) return 'emerald';
+  if (conn.status === 'permission_missing' || conn.status === 'authorization_required') return 'amber';
+  if (conn.status === 'token_expired' || conn.status === 'error') return 'rose';
+  return 'slate';
+}
+
+function formatConnectionStatusText(conn: SocialConnectionInfo | null): string {
+  if (!conn) return 'Not connected';
+  switch (conn.status) {
+    case 'connected':
+      return conn.can_publish ? 'Connected · Ready' : 'Connected · Limited';
+    case 'authorization_required':
+      return 'Authorization required';
+    case 'permission_missing':
+      return 'Permissions missing';
+    case 'token_expired':
+      return 'Token expired';
+    case 'disconnected':
+      return 'Disconnected';
+    case 'error':
+      return 'Error';
+    default:
+      return conn.status;
+  }
+}
+
+function formatAssetPermissions(perms: SocialConnectionInfo['asset_permissions']): string[] {
+  if (!Array.isArray(perms)) return [];
+  return perms.map((entry) => {
+    if (typeof entry === 'string') return entry;
+    const count = Array.isArray(entry.target_ids) ? entry.target_ids.length : 0;
+    return count > 0 ? `${entry.scope} (${count} asset${count === 1 ? '' : 's'})` : entry.scope;
+  });
+}
+
+function isSafeMetaOAuthUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'www.facebook.com' ||
+        parsed.hostname === 'facebook.com' ||
+        parsed.hostname === 'www.instagram.com' ||
+        parsed.hostname === 'api.instagram.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function IntegrationsView({
+  workspace,
+  liveWorkspaceId,
+  liveWorkspaces,
+  onLiveAuthSuccess,
+  onSelectLiveWorkspace,
+  onLiveSignOut,
+  oauthNotice,
+  onDismissOAuthNotice,
+}: IntegrationsViewProps) {
+  const queryClient = useQueryClient();
+  const baseUrl = workspace.apiBaseUrl;
+  const hasLiveSession = Boolean(getAccessToken() && liveWorkspaceId);
+
+  const [actionMessage, setActionMessage] = useState<{ tone: 'emerald' | 'rose' | 'amber'; text: string } | null>(null);
+  const [cloudinaryResult, setCloudinaryResult] = useState<CloudinaryTestResponse | null>(null);
+  const [telegramResult, setTelegramResult] = useState<TelegramTestResponse | null>(null);
+  const [telegramConfirmOpen, setTelegramConfirmOpen] = useState(false);
+
+  // Inline live Django login form state (when not signed in yet)
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+
+  const statusQuery = useQuery<IntegrationsStatusResponse, Error>({
+    queryKey: ['integrations-status', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchIntegrationsStatus(baseUrl, liveWorkspaceId!),
+    enabled: hasLiveSession,
+    staleTime: 15_000,
+    retry: 1,
+  });
+
+  const invalidateStatus = () => {
+    queryClient.invalidateQueries({ queryKey: ['integrations-status', baseUrl, liveWorkspaceId] });
+  };
+
+  const igStartMutation = useMutation({
+    mutationFn: (mode: 'connect' | 'reauthorize') =>
+      startInstagramOAuth(baseUrl, liveWorkspaceId!, mode),
+    onSuccess: (data) => {
+      if (!isSafeMetaOAuthUrl(data.authorization_url)) {
+        setActionMessage({
+          tone: 'rose',
+          text: 'Blocked unexpected OAuth redirect URL from server.',
+        });
+        return;
+      }
+      setActionMessage({
+        tone: 'emerald',
+        text: 'Redirecting to official Meta Unified Login…',
+      });
+      window.location.assign(data.authorization_url);
+    },
+    onError: (err: Error) => {
+      setActionMessage({ tone: 'rose', text: err.message });
+    },
+  });
+
+  const igRefreshMutation = useMutation({
+    mutationFn: () => refreshInstagramStatus(baseUrl, liveWorkspaceId!),
+    onSuccess: () => {
+      invalidateStatus();
+      setActionMessage({
+        tone: 'emerald',
+        text: 'Instagram token and permissions re-verified against Meta Graph API.',
+      });
+    },
+    onError: (err: Error) => {
+      invalidateStatus();
+      setActionMessage({
+        tone: 'amber',
+        text: `${err.message} Any previously working encrypted token was preserved.`,
+      });
+    },
+  });
+
+  const igDisconnectMutation = useMutation({
+    mutationFn: () => disconnectInstagram(baseUrl, liveWorkspaceId!),
+    onSuccess: () => {
+      invalidateStatus();
+      setActionMessage({
+        tone: 'emerald',
+        text: 'Instagram account disconnected and encrypted tokens cleared.',
+      });
+    },
+    onError: (err: Error) => setActionMessage({ tone: 'rose', text: err.message }),
+  });
+
+  const fbDiscoverMutation = useMutation({
+    mutationFn: () => discoverFacebookPages(baseUrl, liveWorkspaceId!),
+    onSuccess: (res) => {
+      invalidateStatus();
+      setActionMessage({
+        tone: 'emerald',
+        text: `Discovered ${res.count} Facebook Page(s) from Meta.`,
+      });
+    },
+    onError: (err: Error) => setActionMessage({ tone: 'rose', text: err.message }),
+  });
+
+  const fbSelectMutation = useMutation({
+    mutationFn: (pageId: string) => selectFacebookPage(baseUrl, liveWorkspaceId!, pageId),
+    onSuccess: (res) => {
+      invalidateStatus();
+      setActionMessage({
+        tone: res.selected_page.can_publish ? 'emerald' : 'amber',
+        text: res.selected_page.can_publish
+          ? `Selected Page "${res.selected_page.account_name}" with publishing access.`
+          : `Selected Page "${res.selected_page.account_name}". Additional Page tasks/permissions are still required before publishing.`,
+      });
+    },
+    onError: (err: Error) => setActionMessage({ tone: 'rose', text: err.message }),
+  });
+
+  const fbDisconnectMutation = useMutation({
+    mutationFn: () => disconnectFacebookPage(baseUrl, liveWorkspaceId!),
+    onSuccess: () => {
+      invalidateStatus();
+      setActionMessage({
+        tone: 'emerald',
+        text: 'Facebook Pages disconnected and tokens cleared.',
+      });
+    },
+    onError: (err: Error) => setActionMessage({ tone: 'rose', text: err.message }),
+  });
+
+  const cloudinaryMutation = useMutation({
+    mutationFn: () => testCloudinaryConnection(baseUrl, liveWorkspaceId!),
+    onSuccess: (res) => {
+      setCloudinaryResult(res);
+      invalidateStatus();
+    },
+    onError: (err: Error) => {
+      setCloudinaryResult({ ok: false, message: err.message });
+    },
+  });
+
+  const telegramMutation = useMutation({
+    mutationFn: () => sendTelegramTestMessage(baseUrl, liveWorkspaceId!, true),
+    onSuccess: (res) => {
+      setTelegramConfirmOpen(false);
+      setTelegramResult(res);
+      invalidateStatus();
+    },
+    onError: (err: Error) => {
+      setTelegramConfirmOpen(false);
+      setTelegramResult({ ok: false, message: err.message });
+    },
+  });
+
+  const handleLiveSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      const { me } = await loginToDjango(baseUrl, email.trim(), password);
+      if (!me.workspaces || me.workspaces.length === 0) {
+        setAccessToken(null);
+        setAuthError('Signed in, but no workspaces belong to this account yet.');
+        return;
+      }
+      setPassword('');
+      onLiveAuthSuccess(me.user.email, me.workspaces);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sign in to Django backend.');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const data = statusQuery.data;
+  const ig = data?.instagram;
+  const fb = data?.facebook;
+  const cld = data?.cloudinary;
+  const tg = data?.telegram;
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Integrations"
+        subtitle="Live, workspace-scoped status from your Django backend. Connecting an integration never triggers live social publishing."
+        action={
+          hasLiveSession ? (
+            <div className="flex items-center gap-2">
+              {liveWorkspaces.length > 1 && (
+                <select
+                  aria-label="Select live workspace"
+                  value={liveWorkspaceId || ''}
+                  onChange={(e) => onSelectLiveWorkspace(e.target.value)}
+                  className="px-2.5 py-2 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                >
+                  {liveWorkspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.role})
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                onClick={() => statusQuery.refetch()}
+                disabled={statusQuery.isFetching}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${statusQuery.isFetching ? 'animate-spin' : ''}`} />
+                Refresh All
+              </button>
+              <button
+                onClick={onLiveSignOut}
+                className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                Sign out API
+              </button>
+            </div>
+          ) : undefined
+        }
+      />
+
+      {oauthNotice && (
+        <div
+          className={`flex items-start justify-between gap-3 p-4 rounded-xl border text-xs ${
+            oauthNotice.status === 'connected'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : oauthNotice.status === 'state_verified'
+                ? 'border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+          }`}
+        >
+          <span>
+            Meta OAuth callback ({oauthNotice.status}): {oauthNotice.message || 'Verification completed.'}
+          </span>
+          {onDismissOAuthNotice && (
+            <button onClick={onDismissOAuthNotice} className="underline shrink-0">
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+
+      {actionMessage && (
+        <div
+          className={`flex items-start justify-between gap-3 p-3.5 rounded-xl border text-xs ${
+            actionMessage.tone === 'emerald'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : actionMessage.tone === 'amber'
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{actionMessage.text}</span>
+          <button onClick={() => setActionMessage(null)} className="underline shrink-0">
+            Close
+          </button>
+        </div>
+      )}
+
+      {/* Unauthenticated honest connect prompt */}
+      {!hasLiveSession && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-7 space-y-3">
+            <div className="flex items-center gap-2 text-amber-600 dark:text-amber-400">
+              <Lock className="w-4 h-4 shrink-0" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Sign in to your live Django workspace
+              </h2>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Integration status, OAuth tokens, Cloudinary credential checks, and Telegram destinations are loaded directly from your Django API ({baseUrl}). Preview data never pretends external accounts are connected.
+            </p>
+            <div className="pt-2 space-y-1 text-xs text-slate-500 dark:text-slate-400">
+              <p>
+                Meta OAuth Callback URI:{' '}
+                <code className="font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
+                  {DEFAULT_CALLBACK_URI}
+                </code>
+              </p>
+              <p>JWT access tokens stay strictly in memory and are never written to localStorage.</p>
+            </div>
+          </div>
+
+          <form onSubmit={handleLiveSignIn} className="lg:col-span-5 space-y-3">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Django account email</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="admin@example.com"
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Password</label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            {authError && <p className="text-xs text-rose-600 dark:text-rose-400">{authError}</p>}
+            <button
+              type="submit"
+              disabled={signingIn}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-60"
+            >
+              {signingIn && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Connect to Live Workspace
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Loading / Error state when live session is active */}
+      {hasLiveSession && statusQuery.isLoading && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-10 flex items-center justify-center gap-2.5 text-sm text-slate-500">
+          <Loader2 className="w-4 h-4 animate-spin" />
+          Loading live integration readiness from Django…
+        </div>
+      )}
+
+      {hasLiveSession && statusQuery.isError && (
+        <div className="bg-white dark:bg-[#0C1527] border border-rose-500/30 rounded-xl p-6 flex items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-rose-600 dark:text-rose-400">
+              Unable to load live integration status
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-400">
+              {statusQuery.error?.message || 'Check that your Django API is reachable and CORS allows this frontend origin.'}
+            </p>
+          </div>
+          <button
+            onClick={() => statusQuery.refetch()}
+            className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Live Safeguards Strip */}
+      {data && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
+            <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
+            <span>Workspace Safeguards ({data.workspace_name})</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-[11px] font-mono">
+            <span>DRY_RUN={String(data.safeguards.dry_run)}</span>
+            <span>AUTOMATION={String(data.safeguards.automation_enabled)}</span>
+            <span>LIVE_PUBLISH={String(data.safeguards.allow_live_publishing)}</span>
+            <span>SCHEDULED_LIVE={String(data.safeguards.enable_scheduled_live_publishing)}</span>
+            <span>PAUSED={String(data.safeguards.workspace_global_pause)}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Live 4-Card Integration Grid */}
+      {data && ig && fb && cld && tg && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          {/* 1. Instagram Unified Login */}
+          <section className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Instagram className="w-5 h-5 text-purple-500 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold">Instagram Unified Login</h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {ig.login_mode === 'unified_config_id'
+                      ? 'Mode: INSTAGRAM_CONFIG_ID (Unified Login)'
+                      : 'Mode: Facebook Login scopes (no mixed scopes)'}
+                  </p>
+                </div>
+              </div>
+              <StatusLabel tone={formatConnectionTone(ig.account)}>
+                {formatConnectionStatusText(ig.account)}
+              </StatusLabel>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs border-y border-slate-200 dark:border-slate-800/70 py-3">
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Server config</span>
+                <span className="font-medium">{ig.configured ? 'Configured' : 'Env vars missing'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Account</span>
+                <span className="font-medium">
+                  {ig.account?.username ? `@${ig.account.username}` : 'Not connected'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Account ID</span>
+                <span className="font-mono text-[11px]">{ig.account?.external_account_id || 'Unavailable'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Can publish</span>
+                <span className={`font-medium ${ig.can_publish ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                  {ig.can_publish ? 'Verified (gated by DRY_RUN)' : 'No'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Last verified</span>
+                <span>{formatDateTime(ig.account?.last_verified_at)}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Token expires</span>
+                <span>{ig.account?.token_expires_at ? formatDateTime(ig.account.token_expires_at) : 'Unavailable'}</span>
+              </div>
+            </div>
+
+            {ig.account && (
+              <div className="space-y-2 text-xs">
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Granted scopes: </span>
+                  <span className="font-mono text-[11px]">
+                    {ig.account.granted_scopes.length > 0 ? ig.account.granted_scopes.join(', ') : 'None returned'}
+                  </span>
+                </div>
+                {formatAssetPermissions(ig.account.asset_permissions).length > 0 && (
+                  <div>
+                    <span className="text-slate-500 dark:text-slate-400">Asset-scoped permissions: </span>
+                    <span className="font-mono text-[11px]">
+                      {formatAssetPermissions(ig.account.asset_permissions).join(', ')}
+                    </span>
+                  </div>
+                )}
+                {ig.account.missing_permissions.length > 0 && (
+                  <p className="text-amber-600 dark:text-amber-400">
+                    Missing permissions: {ig.account.missing_permissions.join(', ')}
+                  </p>
+                )}
+                {ig.account.last_error && (
+                  <p className="text-rose-600 dark:text-rose-400">Last error: {ig.account.last_error}</p>
+                )}
+              </div>
+            )}
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 break-all">
+              Callback URL: <code className="font-mono">{ig.redirect_uri || DEFAULT_CALLBACK_URI}</code>
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 mt-auto">
+              <button
+                onClick={() => igStartMutation.mutate('connect')}
+                disabled={!ig.configured || igStartMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              >
+                {igStartMutation.isPending ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <ExternalLink className="w-3.5 h-3.5" />
+                )}
+                Connect Instagram
+              </button>
+              <button
+                onClick={() => igStartMutation.mutate('reauthorize')}
+                disabled={!ig.configured || igStartMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Reauthorize
+              </button>
+              <button
+                onClick={() => igRefreshMutation.mutate()}
+                disabled={!ig.authorized || igRefreshMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {igRefreshMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Refresh Status
+              </button>
+              <button
+                onClick={() => igDisconnectMutation.mutate()}
+                disabled={!ig.account || igDisconnectMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg text-rose-600 dark:text-rose-400 border border-rose-500/30 hover:bg-rose-500/10 disabled:opacity-40"
+              >
+                <Unplug className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
+          </section>
+
+          {/* 2. Facebook Pages */}
+          <section className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Share2 className="w-5 h-5 text-blue-500 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold">Facebook Pages</h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Env configuration, OAuth authorization, and Page publish tasks tracked separately.
+                  </p>
+                </div>
+              </div>
+              <StatusLabel tone={fb.connected ? 'emerald' : fb.authorized ? 'amber' : 'slate'}>
+                {fb.connected
+                  ? 'Page Connected'
+                  : fb.authorized
+                    ? 'Select a Page'
+                    : fb.configured
+                      ? 'Not authorized'
+                      : 'Not configured'}
+              </StatusLabel>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 text-xs border-y border-slate-200 dark:border-slate-800/70 py-3">
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Configured</span>
+                <span className="font-medium">{fb.configured ? 'Yes' : 'No'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Authorized</span>
+                <span className="font-medium">{fb.authorized ? 'Yes' : 'No'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Can publish</span>
+                <span className={`font-medium ${fb.can_publish ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                  {fb.can_publish ? 'Yes' : 'No'}
+                </span>
+              </div>
+            </div>
+
+            {fb.pages.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                No Facebook Pages discovered yet. Complete Meta Unified Login first, then click Discover Pages.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800/70 max-h-52 overflow-y-auto">
+                {fb.pages.map((page) => {
+                  const tasks = formatAssetPermissions(page.asset_permissions);
+                  return (
+                    <div key={page.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">
+                          {page.account_name || page.external_account_id}{' '}
+                          {page.is_selected && (
+                            <span className="text-emerald-600 dark:text-emerald-400 font-normal">· Selected</span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                          ID: {page.external_account_id}
+                          {tasks.length > 0 ? ` · Tasks: ${tasks.join(', ')}` : ''}
+                        </p>
+                        {page.missing_permissions.length > 0 && (
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                            Missing: {page.missing_permissions.join(', ')}
+                          </p>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => fbSelectMutation.mutate(page.external_account_id)}
+                        disabled={page.is_selected || fbSelectMutation.isPending}
+                        className="px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0"
+                      >
+                        {page.is_selected ? 'Active' : 'Select'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1 mt-auto">
+              <button
+                onClick={() => fbDiscoverMutation.mutate()}
+                disabled={fbDiscoverMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+              >
+                {fbDiscoverMutation.isPending ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                Discover Pages
+              </button>
+              <button
+                onClick={() => fbDisconnectMutation.mutate()}
+                disabled={fb.pages.length === 0 || fbDisconnectMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg text-rose-600 dark:text-rose-400 border border-rose-500/30 hover:bg-rose-500/10 disabled:opacity-40"
+              >
+                <Unplug className="w-3.5 h-3.5" />
+                Disconnect
+              </button>
+            </div>
+          </section>
+
+          {/* 3. Cloudinary Media Storage */}
+          <section className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <ImageIcon className="w-5 h-5 text-emerald-500 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold">Cloudinary Media Storage</h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Presence verified server-side. Secrets are never returned to the browser.
+                  </p>
+                </div>
+              </div>
+              <StatusLabel tone={cld.configured ? 'emerald' : 'amber'}>
+                {cld.configured ? '3/3 Credentials Present' : 'Credentials Missing'}
+              </StatusLabel>
+            </div>
+
+            <div className="space-y-1.5 text-xs border-y border-slate-200 dark:border-slate-800/70 py-3 font-mono">
+              {[
+                { name: 'CLOUDINARY_CLOUD_NAME', ok: cld.credentials_present.CLOUDINARY_CLOUD_NAME },
+                { name: 'CLOUDINARY_API_KEY', ok: cld.credentials_present.CLOUDINARY_API_KEY },
+                { name: 'CLOUDINARY_API_SECRET', ok: cld.credentials_present.CLOUDINARY_API_SECRET },
+              ].map((row) => (
+                <div key={row.name} className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-600 dark:text-slate-300">{row.name}</span>
+                  <span className={`inline-flex items-center gap-1 text-[11px] ${row.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    {row.ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                    {row.ok ? 'Configured' : 'Missing'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {cloudinaryResult && (
+              <div
+                className={`p-3 rounded-lg border text-xs space-y-1 ${
+                  cloudinaryResult.ok
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                <p>{cloudinaryResult.message}</p>
+                {cloudinaryResult.test_asset_ref && (
+                  <p className="font-mono text-[11px] opacity-90">
+                    Test asset: {cloudinaryResult.test_asset_ref} · Cleaned up: {cloudinaryResult.cleaned_up ? 'Yes' : 'No'}
+                  </p>
+                )}
+                {cloudinaryResult.cleanup_error && (
+                  <p className="text-amber-600 dark:text-amber-400">Cleanup note: {cloudinaryResult.cleanup_error}</p>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1 mt-auto">
+              <button
+                onClick={() => cloudinaryMutation.mutate()}
+                disabled={cloudinaryMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              >
+                {cloudinaryMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Test Connection
+              </button>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Uploads and deletes a unique 1×1 PNG healthcheck asset.
+              </span>
+            </div>
+          </section>
+
+          {/* 4. Telegram Bot Reports */}
+          <section className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Send className="w-5 h-5 text-blue-400 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold">Telegram Bot Reports</h2>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Workspace-isolated notifications and scheduled daily summaries.
+                  </p>
+                </div>
+              </div>
+              <StatusLabel tone={tg.ready ? 'emerald' : tg.destination_configured ? 'amber' : 'slate'}>
+                {tg.ready ? 'Ready' : tg.destination_configured ? 'Needs attention' : 'Destination missing'}
+              </StatusLabel>
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs border-y border-slate-200 dark:border-slate-800/70 py-3">
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Token source</span>
+                <span className="font-mono text-[11px]">{tg.token_source}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Destination</span>
+                <span className="font-mono text-[11px]">
+                  {tg.destination_configured ? tg.masked_destination : 'Not configured'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Channel enabled</span>
+                <span className="font-medium">{tg.enabled ? 'Yes' : 'No'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-slate-400 block">Daily report time</span>
+                <span>{tg.daily_report_time_ist ? `${tg.daily_report_time_ist} IST` : 'Not scheduled'}</span>
+              </div>
+            </div>
+
+            {telegramResult && (
+              <div
+                className={`p-3 rounded-lg border text-xs ${
+                  telegramResult.ok
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {telegramResult.message}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1 mt-auto">
+              <button
+                onClick={() => setTelegramConfirmOpen(true)}
+                disabled={!tg.ready || telegramMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+              >
+                {telegramMutation.isPending ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                Send Test Message
+              </button>
+              {!tg.ready && (
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Requires enabled workspace destination and bot token.
+                </span>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Explicit Confirmation Modal for Telegram Test Message */}
+      {telegramConfirmOpen && tg && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => setTelegramConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-md bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold">Confirm Telegram Test Message</h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Send a single non-promotional connectivity check for workspace{' '}
+                  <strong>{data?.workspace_name || workspace.name}</strong> to destination{' '}
+                  <code className="font-mono">{tg.masked_destination}</code>? No other workspace data will be included.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                onClick={() => setTelegramConfirmOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => telegramMutation.mutate()}
+                disabled={telegramMutation.isPending}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60"
+              >
+                {telegramMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Confirm & Send
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

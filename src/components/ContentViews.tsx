@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Download, Sparkles } from 'lucide-react';
 import { ContentDraft, Product, WorkspaceConfig } from '../types';
-import { buildSrtPreview, formatCurrency, validateTamilScript } from '../lib/validators';
+import { buildSrtPreview, getPublicPriceLabel, isProductPriceRestricted, validateTamilScript } from '../lib/validators';
 import { PageHeader } from './ui';
 
 interface ContentStudioProps {
@@ -24,17 +24,28 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
 
   const generateDraftFromFacts = () => {
     if (!selectedProduct) return;
-    const priceStr = formatCurrency(selectedProduct.currentPrice, selectedProduct.currency);
+    const priceRestricted = isProductPriceRestricted(selectedProduct);
+    const priceStr = getPublicPriceLabel(selectedProduct);
     if (language === 'ta') {
-      const text = `${selectedProduct.title} இப்போது ${priceStr} விலையில் கிடைக்கிறது. சரிபார்க்கப்பட்ட விவரங்கள்: ${selectedProduct.merchant} மூலம் கிடைக்கும் தயாரிப்பு.`;
+      const pricePhrase = priceRestricted
+        ? 'தற்போதைய விலையை அமேசானில் சரிபார்க்கவும்'
+        : `இப்போது ${priceStr} விலையில் கிடைக்கிறது`;
+      const text = `${selectedProduct.title} — ${pricePhrase}. சரிபார்க்கப்பட்ட விவரங்கள்: ${selectedProduct.merchant} மூலம் கிடைக்கும் தயாரிப்பு.`;
       setCaption(`${text}\n\n${workspace.disclosureTa}`);
-      setNarration(`இன்று ${priceStr} விலையில் கிடைக்கும் ${selectedProduct.title} விவரங்களைப் பார்க்கலாம். தற்போதைய விலையும் இருப்பும் ${selectedProduct.merchant} தளத்தில் சரிபார்க்கப்பட்டது.`);
+      setNarration(`இன்று ${selectedProduct.title} விவரங்களைப் பார்க்கலாம். ${pricePhrase}. தற்போதைய இருப்பும் விவரங்களும் ${selectedProduct.merchant} தளத்தில் சரிபார்க்கப்பட்டது.`);
     } else {
-      const text = `${selectedProduct.title} is currently listed at ${priceStr} from ${selectedProduct.merchant}. Key detail: ${selectedProduct.description}`;
+      const pricePhrase = priceRestricted
+        ? 'Check price on Amazon'
+        : `currently listed at ${priceStr}`;
+      const text = `${selectedProduct.title} — ${pricePhrase} via ${selectedProduct.merchant}. Key detail: ${selectedProduct.description}`;
       setCaption(`${text}\n\n${workspace.disclosureEn}`);
-      setNarration(`Take a look at ${selectedProduct.title}, verified at ${priceStr} via ${selectedProduct.merchant}. Check the storefront link for current availability and full specs.`);
+      setNarration(`Take a look at ${selectedProduct.title}, ${pricePhrase} via ${selectedProduct.merchant}. Check the storefront link for current availability and full specs.`);
     }
-    setNotice('Draft composed from verified product fields only. Live Gemini generation runs server-side via Django GEMINI_API_KEY.');
+    setNotice(
+      priceRestricted
+        ? 'Amazon price suppressed pending authorized PA-API pricing data. Live Gemini generation runs server-side.'
+        : 'Draft composed from verified product fields only. Live Gemini generation runs server-side via Django GEMINI_API_KEY.'
+    );
   };
 
   const handleSave = () => {
@@ -58,7 +69,7 @@ export function ContentStudioView({ workspace, products, drafts, onSaveDraft, on
       callToAction: language === 'ta' ? 'ஸ்டோர்ஃப்ரண்ட் இணைப்பைப் பார்க்கவும்.' : 'View full details on the storefront.',
       hashtags: ['#VerifiedOffer', language === 'ta' ? '#TechTamil' : '#AffiliatePick'],
       reelNarration: narration,
-      storyContent: `${selectedProduct.title} — ${formatCurrency(selectedProduct.currentPrice)}`,
+      storyContent: `${selectedProduct.title} — ${getPublicPriceLabel(selectedProduct)}`,
       disclosure,
       validationPassed: taCheck ? taCheck.valid : true,
       validationErrors: taCheck ? taCheck.errors : [],
@@ -221,7 +232,7 @@ export function MediaStudioView({ workspace, products }: { workspace: WorkspaceC
   const [presetKey, setPresetKey] = useState('deal_of_the_day');
   const [voice, setVoice] = useState<'ta-IN-ValluvarNeural' | 'ta-IN-PallaviNeural' | 'en-IN-NeerjaNeural'>('ta-IN-ValluvarNeural');
   const [reelScript, setReelScript] = useState(
-    'இன்று ₹2,499 விலையில் கிடைக்கும் SoundCore Studio இயர்பட்ஸ் விவரங்களைப் பார்க்கலாம். இதில் ANC மற்றும் USB-C வேகமான சார்ஜிங் வசதி உள்ளது.'
+    'இன்று SoundCore Studio இயர்பட்ஸ் விவரங்களைப் பார்க்கலாம். இதில் ANC மற்றும் USB-C வேகமான சார்ஜிங் வசதி உள்ளது. தற்போதைய விலையை அமேசானில் சரிபார்க்கவும்.'
   );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -270,9 +281,10 @@ export function MediaStudioView({ workspace, products }: { workspace: WorkspaceC
     ctx.font = '700 46px "Plus Jakarta Sans", sans-serif';
     ctx.fillText(selectedProduct.title.slice(0, 34), 72, textStart + 62);
 
-    ctx.fillStyle = '#10B981';
-    ctx.font = '700 66px "JetBrains Mono", monospace';
-    ctx.fillText(formatCurrency(selectedProduct.currentPrice, selectedProduct.currency), 72, textStart + 148);
+    const priceRestricted = isProductPriceRestricted(selectedProduct);
+    ctx.fillStyle = priceRestricted ? '#F59E0B' : '#10B981';
+    ctx.font = priceRestricted ? '700 44px "Plus Jakarta Sans", sans-serif' : '700 66px "JetBrains Mono", monospace';
+    ctx.fillText(getPublicPriceLabel(selectedProduct), 72, textStart + 148);
 
     ctx.fillStyle = '#94A3B8';
     ctx.font = '400 24px "DM Sans", sans-serif';

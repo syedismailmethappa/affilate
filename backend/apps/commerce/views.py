@@ -147,9 +147,44 @@ class PublicStorefrontView(APIView):
         brand = BrandKit.objects.filter(workspace=workspace, storefront_enabled=True).first()
         if not brand:
             return Response({"detail": "Storefront is disabled."}, status=status.HTTP_404_NOT_FOUND)
-        products = Product.objects.filter(
-            workspace=workspace, status=Product.Status.APPROVED
-        ).prefetch_related("media_items")[:60]
+        products = (
+            Product.objects.filter(workspace=workspace, status=Product.Status.APPROVED)
+            .select_related("network", "account")
+            .prefetch_related("media_items", "price_history")[:60]
+        )
+        serialized_products = []
+        for p in products:
+            price_restricted = p.is_amazon_product and not p.is_price_authorized
+            serialized_products.append(
+                {
+                    "id": str(p.id),
+                    "title": p.title,
+                    "merchant": p.merchant,
+                    "category": p.category,
+                    "description": p.description,
+                    "current_price": None if price_restricted else str(p.current_price),
+                    "original_price": (
+                        None
+                        if price_restricted
+                        else (
+                            str(p.original_price)
+                            if (p.original_price and p.original_price_verified)
+                            else None
+                        )
+                    ),
+                    "price_display": "Check price on Amazon" if price_restricted else str(p.current_price),
+                    "price_restricted": price_restricted,
+                    "currency": p.currency,
+                    "availability": p.availability,
+                    "affiliate_url": p.affiliate_url,
+                    "verified_at": p.verified_at.isoformat() if p.verified_at else None,
+                    "offer_expires_at": p.offer_expires_at.isoformat() if p.offer_expires_at else None,
+                    "image_url": next(
+                        (m.image_url for m in p.media_items.all() if m.can_use_in_render),
+                        None,
+                    ),
+                }
+            )
         return Response(
             {
                 "store": {
@@ -162,26 +197,6 @@ class PublicStorefrontView(APIView):
                     "disclosure_en": workspace.affiliate_disclosure_en,
                     "disclosure_ta": workspace.affiliate_disclosure_ta,
                 },
-                "products": [
-                    {
-                        "id": str(p.id),
-                        "title": p.title,
-                        "merchant": p.merchant,
-                        "category": p.category,
-                        "description": p.description,
-                        "current_price": str(p.current_price),
-                        "original_price": str(p.original_price) if (p.original_price and p.original_price_verified) else None,
-                        "currency": p.currency,
-                        "availability": p.availability,
-                        "affiliate_url": p.affiliate_url,
-                        "verified_at": p.verified_at.isoformat() if p.verified_at else None,
-                        "offer_expires_at": p.offer_expires_at.isoformat() if p.offer_expires_at else None,
-                        "image_url": next(
-                            (m.image_url for m in p.media_items.all() if m.can_use_in_render),
-                            None,
-                        ),
-                    }
-                    for p in products
-                ],
+                "products": serialized_products,
             }
         )

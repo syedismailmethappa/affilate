@@ -125,6 +125,40 @@ def generate_pdf_report(workspace, summary: dict[str, Any]) -> bytes:
     return buf.getvalue()
 
 
+def get_telegram_workspace_status(workspace) -> dict[str, Any]:
+    """Return workspace-scoped Telegram readiness without exposing tokens."""
+    channel = NotificationChannel.objects.filter(
+        workspace=workspace,
+        channel_type=NotificationChannel.ChannelType.TELEGRAM,
+    ).first()
+    has_server_token = bool((settings.TELEGRAM_BOT_TOKEN or "").strip())
+    has_workspace_token = bool(channel and channel.encrypted_token)
+    has_destination = bool(channel and (channel.destination_id or "").strip())
+    token_source = (
+        "workspace_override"
+        if has_workspace_token
+        else "server_default"
+        if has_server_token
+        else "missing"
+    )
+    enabled = bool(channel and channel.is_enabled)
+    ready = enabled and has_destination and token_source != "missing"
+    # Mask chat ID partially so status is recognizable without exposing full internal ID.
+    masked_dest = ""
+    if channel and channel.destination_id:
+        raw = channel.destination_id.strip()
+        masked_dest = f"•••{raw[-4:]}" if len(raw) > 4 else "••••"
+    return {
+        "configured": token_source != "missing",
+        "destination_configured": has_destination,
+        "masked_destination": masked_dest,
+        "enabled": enabled,
+        "ready": ready,
+        "token_source": token_source,
+        "daily_report_time_ist": channel.daily_report_time_ist if channel else "22:00",
+    }
+
+
 def send_workspace_telegram_message(workspace, text: str) -> bool:
     """Send a Telegram notification strictly scoped to the target workspace's configured chat."""
     channel = NotificationChannel.objects.filter(
@@ -136,7 +170,7 @@ def send_workspace_telegram_message(workspace, text: str) -> bool:
         return False
 
     token = channel.get_token() if channel.encrypted_token else settings.TELEGRAM_BOT_TOKEN
-    chat_id = channel.destination_id
+    chat_id = (channel.destination_id or "").strip()
     if not token or not chat_id:
         return False
 
@@ -146,3 +180,54 @@ def send_workspace_telegram_message(workspace, text: str) -> bool:
         timeout=15,
     )
     return resp.status_code == 200
+
+
+def send_workspace_telegram_test(workspace) -> dict[str, Any]:
+    """Send a harmless workspace-isolated connectivity test message via Telegram Bot API."""
+    from apps.core.security import sanitize_error_message
+
+    channel = NotificationChannel.objects.filter(
+        workspace=workspace,
+        channel_type=NotificationChannel.ChannelType.TELEGRAM,
+        is_enabled=True,
+    ).first()
+    if not channel or not (channel.destination_id or "").strip():
+        return {
+            "ok": False,
+            "status": "not_configured",
+            "message": "No enabled Telegram destination is configured for this workspace.",
+        }
+    token = channel.get_token() if channel.encrypted_token else settings.TELEGRAM_BOT_TOKEN
+    if not token:
+        return {
+            "ok": False,
+            "status": "missing_token",
+            "message": "TELEGRAM_BOT_TOKEN is not configured for this server or workspace.",
+        }
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": channel.destination_id.strip(),
+                "text": f"[{workspace.name}] AffiliatePilot AI connectivity test succeeded. No live social media posts were triggered.",
+            },
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            return {
+                "ok": True,
+                "status": "sent",
+                "sent_at": timezone.now().isoformat(),
+                "message": "Test message delivered strictly to this workspace's Telegram destination.",
+            }
+        return {
+            "ok": False,
+            "status": "error",
+            "message": sanitize_error_message(f"Telegram API returned HTTP {resp.status_code}."),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "message": sanitize_error_message(f"Telegram delivery failed: {exc}"),
+        }

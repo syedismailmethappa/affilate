@@ -102,6 +102,9 @@ class ProductSerializer(serializers.ModelSerializer):
     network_name = serializers.CharField(source="network.name", read_only=True)
     media_items = ProductMediaSerializer(many=True, read_only=True)
     is_offer_expired = serializers.BooleanField(read_only=True)
+    is_amazon_product = serializers.BooleanField(read_only=True)
+    is_price_authorized = serializers.BooleanField(read_only=True)
+    public_price_display = serializers.CharField(read_only=True)
 
     class Meta:
         model = Product
@@ -130,12 +133,24 @@ class ProductSerializer(serializers.ModelSerializer):
             "merchant_restricted",
             "last_promoted_at",
             "is_offer_expired",
+            "is_amazon_product",
+            "is_price_authorized",
+            "public_price_display",
             "is_preview_fixture",
             "media_items",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "last_promoted_at", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "last_promoted_at",
+            "is_offer_expired",
+            "is_amazon_product",
+            "is_price_authorized",
+            "public_price_display",
+            "created_at",
+            "updated_at",
+        ]
 
     def validate_source_url(self, value):
         return validate_safe_external_url(value, resolve_dns=False)

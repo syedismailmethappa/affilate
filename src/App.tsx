@@ -29,11 +29,13 @@ import {
   AutomationJob,
   CommissionRecord,
   ContentDraft,
+  DjangoWorkspaceSummary,
   NotificationItem,
   Product,
   PublishingSlot,
   WorkspaceConfig,
 } from './types';
+import { setAccessToken } from './lib/api';
 import {
   INITIAL_WORKSPACE,
   PREVIEW_COMMISSIONS,
@@ -122,6 +124,9 @@ function AffiliatePilotShell() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const [liveWorkspaces, setLiveWorkspaces] = useState<DjangoWorkspaceSummary[]>([]);
+  const [liveWorkspaceId, setLiveWorkspaceId] = useState<string | null>(null);
+  const [oauthNotice, setOauthNotice] = useState<{ status: string; message: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [workspace, setWorkspace] = useState<WorkspaceConfig>(INITIAL_WORKSPACE);
@@ -142,6 +147,23 @@ function AffiliatePilotShell() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const provider = params.get('oauth_provider');
+    const oauthStatus = params.get('oauth_status');
+    const oauthMsg = params.get('oauth_message') || '';
+    if (provider && oauthStatus) {
+      setOauthNotice({ status: oauthStatus, message: oauthMsg });
+      setRoute('integrations');
+      params.delete('oauth_provider');
+      params.delete('oauth_status');
+      params.delete('oauth_message');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -455,7 +477,39 @@ function AffiliatePilotShell() {
             />
           )}
 
-          {route === 'integrations' && <IntegrationsView workspace={workspace} />}
+          {route === 'integrations' && (
+            <IntegrationsView
+              workspace={workspace}
+              liveWorkspaceId={liveWorkspaceId}
+              liveWorkspaces={liveWorkspaces}
+              oauthNotice={oauthNotice}
+              onDismissOAuthNotice={() => setOauthNotice(null)}
+              onLiveAuthSuccess={(email, workspaces) => {
+                setSignedInEmail(email);
+                setLiveWorkspaces(workspaces);
+                setLiveWorkspaceId(workspaces[0]?.id ?? null);
+                setWorkspace((prev) => ({
+                  ...prev,
+                  name: workspaces[0]?.name || prev.name,
+                  dataMode: 'production',
+                }));
+                notify(`Connected to Django workspace: ${workspaces[0]?.name || email}`);
+              }}
+              onSelectLiveWorkspace={(id) => {
+                setLiveWorkspaceId(id);
+                const chosen = liveWorkspaces.find((w) => w.id === id);
+                if (chosen) {
+                  setWorkspace((prev) => ({ ...prev, name: chosen.name }));
+                }
+              }}
+              onLiveSignOut={() => {
+                setAccessToken(null);
+                setLiveWorkspaces([]);
+                setLiveWorkspaceId(null);
+                notify('Signed out of Django API session.');
+              }}
+            />
+          )}
 
           {route === 'notifications' && (
             <NotificationsView

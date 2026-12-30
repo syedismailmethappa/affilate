@@ -140,49 +140,7 @@ export function AnalyticsView({ workspace, commissions, localClicks, onImportCom
   );
 }
 
-export function IntegrationsView({ workspace }: { workspace: WorkspaceConfig }) {
-  const items = [
-    {
-      name: 'Instagram Professional Account',
-      status: 'OAuth setup required',
-      detail: 'Uses Meta Unified Login / Facebook Login with INSTAGRAM_CONFIG_ID, single-use state validation, and safe token replacement.',
-    },
-    {
-      name: 'Facebook Pages',
-      status: 'OAuth setup required',
-      detail: 'Requires official Meta app review for pages_manage_posts and pages_read_engagement permissions.',
-    },
-    {
-      name: 'Cloudinary Media Storage',
-      status: 'Env vars required',
-      detail: 'Configure CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET on Render and GitHub Actions.',
-    },
-    {
-      name: 'Telegram Bot Reports',
-      status: workspace.telegramChatId ? 'Chat ID configured' : 'Optional',
-      detail: `Daily summary scheduled for ${workspace.telegramDailyReportTime} IST with strict workspace isolation.`,
-    },
-  ];
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        title="Integrations"
-        subtitle="Official APIs and OAuth workflows only. No password-based browser bots or exposed raw tokens."
-      />
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {items.map((item) => (
-          <div key={item.name} className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-2">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="text-base font-semibold">{item.name}</h2>
-              <span className="text-xs text-amber-600 dark:text-amber-400 whitespace-nowrap">{item.status}</span>
-            </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{item.detail}</p>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
+export { IntegrationsView } from './IntegrationsView';
 
 export function NotificationsView({
   notifications,

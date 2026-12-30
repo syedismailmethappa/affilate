@@ -43,3 +43,11 @@ class NotificationChannelSerializer(serializers.ModelSerializer):
             obj.set_token(token)
             obj.save(update_fields=["encrypted_token"])
         return obj
+
+    def update(self, instance, validated_data):
+        token = validated_data.pop("bot_token", None)
+        obj = super().update(instance, validated_data)
+        if token:
+            obj.set_token(token)
+            obj.save(update_fields=["encrypted_token"])
+        return obj

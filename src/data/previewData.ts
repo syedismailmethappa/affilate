@@ -70,6 +70,7 @@ export const PREVIEW_PRODUCTS: Product[] = [
     status: 'approved',
     favorite: true,
     merchantRestricted: false,
+    priceAuthorized: false,
   },
   {
     id: 'prod-2',
@@ -319,17 +320,17 @@ export const PREVIEW_DRAFTS: ContentDraft[] = [
     productTitle: 'SoundCore Studio ANC Wireless Earbuds',
     language: 'ta',
     recommendation:
-      'சரிபார்க்கப்பட்ட விவரங்களின் அடிப்படையில் ₹2,499 விலையில் ANC மற்றும் 36 மணி நேர பேட்டரி ஆதரவுடன் கிடைக்கும் குறிப்பிடத்தக்க வயர்லெஸ் இயர்பட்ஸ்.',
+      'சரிபார்க்கப்பட்ட விவரங்களின் அடிப்படையில் ANC மற்றும் 36 மணி நேர பேட்டரி ஆதரவுடன் கிடைக்கும் வயர்லெஸ் இயர்பட்ஸ். தற்போதைய விலையை அமேசானில் சரிபார்க்கவும்.',
     shortCaption:
-      'Active Noise Canceling மற்றும் 36 மணி நேர பேட்டரி கேஸுடன் SoundCore Studio இயர்பட்ஸ் இப்போது ₹2,499-க்கு கிடைக்கிறது. USB-C வேகமான சார்ஜிங் வசதியுடன்.\n\nவெளிப்படுத்தல்: இந்தப் பதிவில் affiliate இணைப்புகள் உள்ளன. உங்கள் கூடுதல் செலவின்றி தகுதியான கொள்முதலுக்கு நாங்கள் கமிஷன் பெறலாம்.',
+      'Active Noise Canceling மற்றும் 36 மணி நேர பேட்டரி கேஸுடன் SoundCore Studio இயர்பட்ஸ். USB-C வேகமான சார்ஜிங் வசதியுடன். தற்போதைய விலையை அமேசானில் சரிபார்க்கவும்.\n\nவெளிப்படுத்தல்: இந்தப் பதிவில் affiliate இணைப்புகள் உள்ளன. உங்கள் கூடுதல் செலவின்றி தகுதியான கொள்முதலுக்கு நாங்கள் கமிஷன் பெறலாம்.',
     features: ['Active Noise Canceling', '36-hour combined battery case', 'USB-C fast charge', 'Dual-mic voice clarity'],
-    advantages: ['Verified price below ₹2,500', 'USB-C charging convenience'],
-    limitations: ['Availability subject to merchant stock changes'],
-    callToAction: 'விவரங்களையும் தற்போதைய விலையையும் ஸ்டோர்ஃப்ரண்ட் இணைப்பில் பார்க்கவும்.',
+    advantages: ['USB-C charging convenience', 'Dual-mic voice clarity'],
+    limitations: ['Availability and price must be verified on Amazon'],
+    callToAction: 'விவரங்களையும் தற்போதைய விலையையும் அமேசான் இணைப்பில் சரிபார்க்கவும்.',
     hashtags: ['#WirelessEarbuds', '#TechTamil', '#VerifiedDeal', '#AffiliatePick'],
     reelNarration:
-      'இன்று ₹2,499 விலையில் கிடைக்கும் SoundCore Studio இயர்பட்ஸ் விவரங்களைப் பார்க்கலாம். இதில் ANC மற்றும் USB-C வேகமான சார்ஜிங் வசதி உள்ளது. கூடுதல் விவரங்களுக்கு இணைப்பைப் பார்க்கவும். வெளிப்படுத்தல்: இது ஒரு affiliate இணைப்பு.',
-    storyContent: 'SoundCore Studio ANC — ₹2,499 | Link in Storefront',
+      'இன்று SoundCore Studio இயர்பட்ஸ் விவரங்களைப் பார்க்கலாம். இதில் ANC மற்றும் USB-C வேகமான சார்ஜிங் வசதி உள்ளது. தற்போதைய விலையை அமேசானில் சரிபார்க்கவும். வெளிப்படுத்தல்: இது ஒரு affiliate இணைப்பு.',
+    storyContent: 'SoundCore Studio ANC — Check price on Amazon',
     disclosure: INITIAL_WORKSPACE.disclosureTa,
     validationPassed: true,
     validationErrors: [],

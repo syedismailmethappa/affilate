@@ -119,9 +119,43 @@ class Product(TimeStampedUUIDModel):
             models.Index(fields=["workspace", "offer_expires_at"]),
         ]
 
+    AUTHORIZED_API_PRICE_SOURCES = frozenset({"pa_api", "official_api", "amazon_paapi", "api_sync"})
+
     @property
     def is_offer_expired(self) -> bool:
         return bool(self.offer_expires_at and self.offer_expires_at <= timezone.now())
+
+    @property
+    def is_amazon_product(self) -> bool:
+        net_slug = (self.network.slug if self.network_id else "").lower()
+        merchant = (self.merchant or "").lower()
+        source = (self.source_url or "").lower()
+        affiliate = (self.affiliate_url or "").lower()
+        return any(
+            marker in field
+            for marker in ("amazon", "amzn.to")
+            for field in (net_slug, merchant, source, affiliate)
+        )
+
+    @property
+    def is_price_authorized(self) -> bool:
+        if not self.is_amazon_product:
+            return True
+        if not self.account_id or not self.account or self.account.status != AffiliateAccount.Status.CONNECTED:
+            return False
+        if not self.network.supports_api:
+            return False
+        # Inspect prefetched cache if available to avoid N+1 queries.
+        history = list(self.price_history.all())
+        if not history:
+            return False
+        return (history[0].source or "").strip().lower() in self.AUTHORIZED_API_PRICE_SOURCES
+
+    @property
+    def public_price_display(self) -> str:
+        if self.is_amazon_product and not self.is_price_authorized:
+            return "Check price on Amazon"
+        return f"{self.currency} {self.current_price}"
 
     def is_eligible_for_promotion(self, max_verification_age_hours: int = 48) -> tuple[bool, str]:
         if self.status != self.Status.APPROVED:
