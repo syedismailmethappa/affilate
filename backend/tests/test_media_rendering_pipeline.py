@@ -34,7 +34,7 @@ from apps.automation.queue import (
 from apps.commerce.models import AffiliateNetwork, Product, ProductMedia
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.core.security import sanitize_error_message
-from apps.media_pipeline.subtitles import _fmt_ass_time, _fmt_srt_time, build_subtitles
+from apps.media_pipeline.subtitles import _fmt_ass_time, _fmt_srt_time, build_srt, build_ass
 from apps.media_pipeline.worker import _download_authorized_image, _is_verified_deal
 
 
@@ -118,7 +118,7 @@ def test_product_media_upload_rbac_validation_and_persistence(workspace_a, works
     # Valid upload persists ProductMedia and MediaAsset via Cloudinary
     valid_file = SimpleUploadedFile("photo.png", _tiny_png_bytes(), content_type="image/png")
     with patch(
-        "apps.commerce.views.upload_media_asset",
+        "apps.media_pipeline.cloudinary_storage.upload_media_asset",
         return_value={
             "secure_url": "https://res.cloudinary.com/demo/image/upload/v1/products/photo.png",
             "public_id": "affiliatepilot/alpha/products/photo",
@@ -151,7 +151,7 @@ def test_product_media_upload_rbac_validation_and_persistence(workspace_a, works
     # Upload second image, toggle primary, then delete
     second_file = SimpleUploadedFile("photo2.png", _tiny_png_bytes(), content_type="image/png")
     with patch(
-        "apps.commerce.views.upload_media_asset",
+        "apps.media_pipeline.cloudinary_storage.upload_media_asset",
         return_value={
             "secure_url": "https://res.cloudinary.com/demo/image/upload/v1/products/photo2.png",
             "public_id": "affiliatepilot/alpha/products/photo2",
@@ -377,7 +377,9 @@ def test_worker_auth_manual_render_under_pause_and_retry_recovery(settings, work
     # Manual retry on completed job is refused
     owner = _make_member(workspace_a, "owner_retry@alpha.example", WorkspaceMember.Role.OWNER)
     client.force_authenticate(user=owner)
-    assert client.post(f"/api/v1/automation/jobs/{job.id}/retry/").status_code == 400
+    assert client.post(f"/api/v1/automation/jobs/{job.id}/retry/").status_code == 409
+    job.refresh_from_db()
+    assert job.status == AutomationJob.Status.COMPLETED
 
     # Failure recovery with backoff and manual retry after exhaustion
     job2, _ = enqueue_job(
@@ -475,7 +477,9 @@ def test_amazon_image_download_blocked_and_subtitle_rounding_fixed(tmp_path):
     assert _fmt_srt_time(1.9999) == "00:00:02,000"
     assert _fmt_ass_time(59.999) == "0:01:00.00"
 
-    srt, ass = build_subtitles("இன்று தயாரிப்பின் விவரங்களைப் பார்க்கலாம்.", 12.5, language="ta")
+    script = "இன்று தயாரிப்பின் விவரங்களைப் பார்க்கலாம்."
+    srt = build_srt(script, 12.5)
+    ass = build_ass(script, 12.5, language="ta")
     assert "00:00:12,500" in srt
     assert "Noto Sans Tamil" in ass
 
