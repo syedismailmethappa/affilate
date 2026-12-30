@@ -202,13 +202,59 @@ class ScheduledPostViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        qs = ScheduledPost.objects.filter(
-            workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
-        ).select_related("product").distinct()
+        qs = (
+            ScheduledPost.objects.filter(
+                workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
+            )
+            .select_related("product", "draft", "media_asset")
+            .distinct()
+        )
         workspace_id = self.request.query_params.get("workspace")
         if workspace_id:
             qs = qs.filter(workspace_id=workspace_id)
         return qs.order_by("scheduled_for")
+
+    def _enforce_editor_and_draft_gate(self, serializer, existing=None):
+        from django.conf import settings
+        from rest_framework.exceptions import PermissionDenied, ValidationError
+        from apps.content.models import ContentDraft
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        ws = serializer.validated_data.get("workspace") or (existing.workspace if existing else None)
+        role = get_workspace_role(self.request.user, str(ws.id) if ws else None)
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Requires editor permission in this workspace to manage scheduled posts.")
+
+        draft = serializer.validated_data.get("draft") if "draft" in serializer.validated_data else (existing.draft if existing else None)
+        if draft:
+            if ws and draft.workspace_id != ws.id:
+                raise ValidationError({"draft": "Draft does not belong to this workspace."})
+            if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
+                raise ValidationError({"draft": "Only approved drafts can be scheduled."})
+
+        is_dry_run = bool(
+            settings.DRY_RUN
+            or not settings.ALLOW_LIVE_PUBLISHING
+            or not settings.ENABLE_SCHEDULED_LIVE_PUBLISHING
+        )
+        return is_dry_run
+
+    def perform_create(self, serializer):
+        is_dry_run = self._enforce_editor_and_draft_gate(serializer)
+        serializer.save(is_dry_run=True if is_dry_run else serializer.validated_data.get("is_dry_run", True))
+
+    def perform_update(self, serializer):
+        is_dry_run = self._enforce_editor_and_draft_gate(serializer, existing=serializer.instance)
+        serializer.save(is_dry_run=True if is_dry_run else serializer.validated_data.get("is_dry_run", serializer.instance.is_dry_run))
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import PermissionDenied
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        role = get_workspace_role(self.request.user, str(instance.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Requires editor permission in this workspace to delete scheduled posts.")
+        instance.delete()
 
 
 class PublishedPostViewSet(viewsets.ReadOnlyModelViewSet):

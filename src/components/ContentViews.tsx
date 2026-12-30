@@ -36,7 +36,9 @@ import {
   WorkspaceConfig,
 } from '../types';
 import {
+  approveWorkspaceDraft,
   buildCloudinaryDownloadUrl,
+  createWorkspaceDraft,
   deleteMusicTrack,
   enqueueImageRender,
   enqueueReelRender,
@@ -46,8 +48,11 @@ import {
   fetchVideoProjects,
   fetchWorkspaceDrafts,
   fetchWorkspaceProducts,
+  rejectWorkspaceDraft,
+  requestDraftChanges,
   retryAutomationJob,
-  scheduleApprovedContent,
+  submitDraftForReview,
+  updateWorkspaceDraft,
   uploadMusicTrack,
 } from '../lib/api';
 import { buildSrtPreview, getPublicPriceLabel, isProductPriceRestricted, validateTamilScript } from '../lib/validators';
@@ -60,6 +65,7 @@ import {
   getTemplateById,
 } from '../lib/templates';
 import { PageHeader, SafeImage } from './ui';
+import { SchedulePostModal } from './SchedulePostModal';
 
 interface ContentStudioProps {
   workspace: WorkspaceConfig;
@@ -67,8 +73,10 @@ interface ContentStudioProps {
   drafts: ContentDraft[];
   liveWorkspaceId?: string | null;
   onNavigate?: (route: AppRoute) => void;
+  onOpenReviewQueue?: () => void;
   onSaveDraft: (draft: ContentDraft) => void;
   onApproveDraft: (id: string) => void;
+  onNotify?: (msg: string) => void;
 }
 
 export function ContentStudioView({
@@ -77,9 +85,12 @@ export function ContentStudioView({
   drafts,
   liveWorkspaceId,
   onNavigate,
+  onOpenReviewQueue,
   onSaveDraft,
   onApproveDraft,
+  onNotify,
 }: ContentStudioProps) {
+  const queryClient = useQueryClient();
   const baseUrl = workspace.apiBaseUrl;
   const isLive = Boolean(liveWorkspaceId && baseUrl);
 
@@ -95,10 +106,19 @@ export function ContentStudioView({
     enabled: isLive,
   });
 
+  const liveAssetsQuery = useQuery({
+    queryKey: ['workspace-media-assets', baseUrl, liveWorkspaceId],
+    queryFn: () => fetchMediaAssets(baseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
   const activeDrafts = isLive ? (liveDraftsQuery.data ?? []) : drafts;
+  const mediaAssets: MediaAssetRecord[] = liveAssetsQuery.data ?? [];
 
   const [productId, setProductId] = useState('');
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [selectedMediaAssetId, setSelectedMediaAssetId] = useState('');
   const [language, setLanguage] = useState<'ta' | 'en'>('ta');
   const [tone, setTone] = useState<'editorial' | 'technical' | 'concise' | 'warm'>('editorial');
   const [platform, setPlatform] = useState<'instagram_feed' | 'instagram_reel' | 'facebook_page'>('instagram_feed');
@@ -106,7 +126,12 @@ export function ContentStudioView({
   const [caption, setCaption] = useState('');
   const [hashtagsText, setHashtagsText] = useState('#VerifiedOffer #TechTamil');
   const [narration, setNarration] = useState('');
-  const [notice, setNotice] = useState<string | null>(null);
+  const [savingMode, setSavingMode] = useState<'draft' | 'awaiting_review' | null>(null);
+  const [notice, setNotice] = useState<{ tone: 'ok' | 'err' | 'warn' | 'info'; text: string } | null>(null);
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const [noteAction, setNoteAction] = useState<{ draftId: string; mode: 'reject' | 'changes' } | null>(null);
+  const [noteText, setNoteText] = useState('');
+  const [scheduleDraftTarget, setScheduleDraftTarget] = useState<ContentDraft | null>(null);
 
   useEffect(() => {
     if (activeProducts.length === 0) {
@@ -117,6 +142,23 @@ export function ContentStudioView({
       setProductId(activeProducts[0].id);
     }
   }, [activeProducts, productId]);
+
+  const productCompletedAssets = useMemo(
+    () =>
+      mediaAssets.filter(
+        (a) =>
+          (!productId || a.product === productId) &&
+          (a.asset_type === 'image' || a.asset_type === 'video') &&
+          a.codec_info?.kind !== 'product_media'
+      ),
+    [mediaAssets, productId]
+  );
+
+  useEffect(() => {
+    if (selectedMediaAssetId && !productCompletedAssets.some((a) => a.id === selectedMediaAssetId)) {
+      setSelectedMediaAssetId('');
+    }
+  }, [productCompletedAssets, selectedMediaAssetId]);
 
   const selectedProduct = activeProducts.find((p) => p.id === productId) || activeProducts[0];
   const disclosure = language === 'ta' ? workspace.disclosureTa : workspace.disclosureEn;
@@ -176,65 +218,190 @@ export function ContentStudioView({
       setHashtagsText('#VerifiedOffer #AffiliatePick #ProductSpecs');
       setNarration(`Take a look at ${selectedProduct.title}, ${pricePhrase} via ${selectedProduct.merchant}. Check the storefront link for current availability and full specs.`);
     }
-    setNotice(
-      priceRestricted
+    setNotice({
+      tone: 'info',
+      text: priceRestricted
         ? 'Amazon price suppressed pending authorized PA-API pricing data. Live Gemini generation runs server-side.'
-        : 'Draft composed strictly from verified product fields. Live Gemini generation runs server-side via Django.'
-    );
+        : 'Draft composed strictly from verified product fields. Click Save Draft or Save for Review to persist to Django.',
+    });
   };
 
-  const handleSave = () => {
-    if (!selectedProduct) return;
-    if (language === 'ta' && taCheck && !taCheck.valid) {
-      setNotice('Resolve Tamil script validation errors before saving.');
+  const refreshDraftQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
+      queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
+      queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+    ]);
+  };
+
+  const handleSave = async (targetStatus: 'draft' | 'awaiting_review') => {
+    if (!selectedProduct) {
+      setNotice({ tone: 'err', text: 'Select a product before saving content.' });
       return;
     }
-    const finalCaption = caption.includes(disclosure) ? caption : `${caption.trim()}\n\n${disclosure}`;
-    onSaveDraft({
-      id: `draft-${Date.now()}`,
-      productId: selectedProduct.id,
-      productTitle: selectedProduct.title,
-      language,
-      recommendation: caption.slice(0, 140),
-      shortCaption: finalCaption,
-      features: selectedProduct.description.split(',').map((s) => s.trim()).filter(Boolean),
-      advantages: ['Verified product price and merchant URL'],
-      limitations: ['Prices and stock may change at merchant checkout'],
-      callToAction: language === 'ta' ? 'ஸ்டோர்ஃப்ரண்ட் இணைப்பைப் பார்க்கவும்.' : 'View full details on the storefront.',
-      hashtags: parsedHashtags.length ? parsedHashtags : ['#VerifiedOffer'],
-      reelNarration: narration,
-      storyContent: `${selectedProduct.title} — ${getPublicPriceLabel(selectedProduct)}`,
-      disclosure,
-      validationPassed: taCheck ? taCheck.valid : true,
-      validationErrors: taCheck ? taCheck.errors : [],
-      modelUsed: `${tone} · ${platform} · preview-fact-composer`,
-      status: 'awaiting_review',
-      createdAt: new Date().toLocaleString('en-IN'),
-    });
-    setNotice('Draft saved and queued for human approval.');
+    if (!caption.trim() && !narration.trim()) {
+      setNotice({ tone: 'err', text: 'Compose or generate caption copy before saving.' });
+      return;
+    }
+    if (language === 'ta' && taCheck && !taCheck.valid) {
+      setNotice({
+        tone: 'err',
+        text: `Resolve Tamil script validation errors before saving: ${taCheck.errors.join(' ')}`,
+      });
+      return;
+    }
+    const finalCaption = caption.includes(disclosure) ? caption.trim() : `${caption.trim()}\n\n${disclosure}`;
+    const hashtags = parsedHashtags.length ? parsedHashtags : ['#VerifiedOffer'];
+
+    if (!isLive) {
+      onSaveDraft({
+        id: editingDraftId || `draft-${Date.now()}`,
+        productId: selectedProduct.id,
+        productTitle: selectedProduct.title,
+        language,
+        recommendation: caption.trim().slice(0, 140),
+        shortCaption: finalCaption,
+        features: selectedProduct.description.split(',').map((s) => s.trim()).filter(Boolean),
+        advantages: ['Verified product price and merchant URL'],
+        limitations: ['Prices and stock may change at merchant checkout'],
+        callToAction: language === 'ta' ? 'ஸ்டோர்ஃப்ரண்ட் இணைப்பைப் பார்க்கவும்.' : 'View full details on the storefront.',
+        hashtags,
+        reelNarration: narration,
+        storyContent: `${selectedProduct.title} — ${getPublicPriceLabel(selectedProduct)}`,
+        disclosure,
+        validationPassed: taCheck ? taCheck.valid : true,
+        validationErrors: taCheck ? taCheck.errors : [],
+        modelUsed: `${tone} · ${platform} · preview-fact-composer`,
+        status: targetStatus,
+        createdAt: new Date().toLocaleString('en-IN'),
+      });
+      setNotice({
+        tone: 'warn',
+        text: 'Preview Mode only: draft stored in browser session, not Neon PostgreSQL. Sign in via Integrations to persist.',
+      });
+      return;
+    }
+
+    setSavingMode(targetStatus);
+    setNotice(null);
+    try {
+      const payload = {
+        workspace: liveWorkspaceId!,
+        product: selectedProduct.id,
+        language,
+        recommendation: caption.trim().slice(0, 140),
+        short_caption: finalCaption,
+        features_summary: selectedProduct.description.split(',').map((s) => s.trim()).filter(Boolean),
+        call_to_action: language === 'ta' ? 'ஸ்டோர்ஃப்ரண்ட் இணைப்பைப் பார்க்கவும்.' : 'View full details on the storefront.',
+        hashtags,
+        reel_narration: narration.trim(),
+        story_content: `${selectedProduct.title} — ${getPublicPriceLabel(selectedProduct)}`,
+        affiliate_disclosure: disclosure,
+        approval_status: targetStatus,
+        media_asset: selectedMediaAssetId || null,
+        platform,
+        content_type: contentType,
+        tone,
+      };
+      const saved = editingDraftId
+        ? await updateWorkspaceDraft(baseUrl, editingDraftId, payload)
+        : await createWorkspaceDraft(baseUrl, payload);
+
+      setEditingDraftId(saved.id);
+      setCaption(saved.shortCaption);
+      await refreshDraftQueries();
+      const msg =
+        targetStatus === 'awaiting_review'
+          ? 'Draft persisted to database and submitted for owner/admin review.'
+          : 'Draft persisted to database.';
+      setNotice({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Failed to persist content draft to Django.';
+      setNotice({ tone: 'err', text: errMsg });
+      onNotify?.(errMsg);
+    } finally {
+      setSavingMode(null);
+    }
+  };
+
+  const handleDraftReviewAction = async (
+    draftId: string,
+    action: 'approve' | 'submit' | 'reject' | 'changes',
+    note = ''
+  ) => {
+    if (!isLive) {
+      if (action === 'approve') {
+        onApproveDraft(draftId);
+      } else {
+        setNotice({ tone: 'warn', text: 'Sign in to Django in Integrations to run server-backed review actions.' });
+      }
+      return;
+    }
+    if ((action === 'reject' || action === 'changes') && !note.trim()) {
+      setNotice({ tone: 'err', text: 'Enter a review note before rejecting or requesting changes.' });
+      return;
+    }
+    setReviewBusyId(draftId);
+    setNotice(null);
+    try {
+      if (action === 'approve') {
+        await approveWorkspaceDraft(baseUrl, draftId, note.trim());
+        onNotify?.('Draft approved and ready for IST scheduling.');
+        setNotice({ tone: 'ok', text: 'Draft approved in Django. Scheduling is now enabled.' });
+      } else if (action === 'submit') {
+        await submitDraftForReview(baseUrl, draftId, selectedMediaAssetId || undefined);
+        onNotify?.('Draft submitted to Review Queue.');
+        setNotice({ tone: 'ok', text: 'Draft submitted for owner/admin review.' });
+      } else if (action === 'reject') {
+        await rejectWorkspaceDraft(baseUrl, draftId, note.trim());
+        onNotify?.('Draft rejected.');
+        setNotice({ tone: 'ok', text: 'Draft marked rejected with review note.' });
+      } else {
+        await requestDraftChanges(baseUrl, draftId, note.trim());
+        onNotify?.('Requested changes recorded on draft.');
+        setNotice({ tone: 'ok', text: 'Returned to draft with requested changes note.' });
+      }
+      setNoteAction(null);
+      setNoteText('');
+      await refreshDraftQueries();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Unable to update review status.';
+      setNotice({ tone: 'err', text: errMsg });
+      onNotify?.(errMsg);
+    } finally {
+      setReviewBusyId(null);
+    }
   };
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="AI Content Studio"
-        subtitle="Three-panel editing workspace grounded strictly in verified product facts with automatic affiliate disclosures and Tamil validation."
+        subtitle="Three-panel editing workspace grounded strictly in verified product facts with real Django persistence, disclosures, and Tamil validation."
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={generateDraftFromFacts}
-              disabled={!selectedProduct}
+              disabled={!selectedProduct || savingMode !== null}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50 whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5" />
               Draft Copy
             </button>
             <button
-              onClick={handleSave}
-              disabled={!selectedProduct}
+              onClick={() => handleSave('draft')}
+              disabled={!selectedProduct || savingMode !== null}
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            >
+              {savingMode === 'draft' ? 'Saving...' : 'Save Draft'}
+            </button>
+            <button
+              onClick={() => handleSave('awaiting_review')}
+              disabled={!selectedProduct || savingMode !== null}
               className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 whitespace-nowrap"
             >
-              Save for Review
+              {savingMode === 'awaiting_review' ? 'Submitting...' : 'Save for Review'}
             </button>
           </div>
         }
@@ -378,6 +545,32 @@ export function ContentStudioView({
                 <option value="script">Optional Narration Script</option>
               </select>
             </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                Linked Completed Media (optional)
+              </label>
+              <select
+                value={selectedMediaAssetId}
+                onChange={(e) => setSelectedMediaAssetId(e.target.value)}
+                disabled={!isLive || productCompletedAssets.length === 0}
+                className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-60"
+              >
+                <option value="">
+                  {!isLive
+                    ? 'Sign in to link rendered media'
+                    : productCompletedAssets.length === 0
+                      ? 'No rendered media for product yet'
+                      : 'No media linked yet'}
+                </option>
+                {productCompletedAssets.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.asset_type.toUpperCase()} · {a.width || '?'}×{a.height || '?'}
+                    {a.duration_seconds ? ` · ${Math.round(a.duration_seconds)}s` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800/80 space-y-2 text-xs">
@@ -476,35 +669,73 @@ export function ContentStudioView({
             </div>
           )}
 
-          {notice && <p className="text-xs text-slate-500 dark:text-slate-400">{notice}</p>}
+          {notice && (
+            <div
+              className={`p-3 rounded-lg border text-xs ${
+                notice.tone === 'ok'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : notice.tone === 'err'
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : notice.tone === 'warn'
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060D1A] text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {notice.text}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800/80">
-            <button
-              type="button"
-              onClick={generateDraftFromFacts}
-              disabled={!selectedProduct}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Regenerate from facts
-            </button>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={generateDraftFromFacts}
+                disabled={!selectedProduct || savingMode !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Regenerate
+              </button>
+              {editingDraftId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingDraftId(null);
+                    setCaption('');
+                    setNarration('');
+                    setSelectedMediaAssetId('');
+                  }}
+                  className="text-xs text-slate-500 hover:text-slate-200 underline"
+                >
+                  New draft
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
               {onNavigate && (
                 <button
                   type="button"
                   onClick={() => onNavigate('media')}
-                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
-                  Open Media Studio
+                  Media Studio
                 </button>
               )}
               <button
                 type="button"
-                onClick={handleSave}
-                disabled={!selectedProduct}
+                onClick={() => handleSave('draft')}
+                disabled={!selectedProduct || savingMode !== null}
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {savingMode === 'draft' ? 'Saving...' : 'Save Draft'}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSave('awaiting_review')}
+                disabled={!selectedProduct || savingMode !== null}
                 className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
               >
-                Save Draft
+                {savingMode === 'awaiting_review' ? 'Submitting...' : 'Save for Review'}
               </button>
             </div>
           </div>
@@ -579,52 +810,212 @@ export function ContentStudioView({
 
           {/* Saved Draft History */}
           <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
-            <h2 className="text-sm font-semibold">Saved drafts ({activeDrafts.length})</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Saved drafts ({activeDrafts.length})</h2>
+              <div className="flex items-center gap-2">
+                {isLive && (
+                  <button
+                    type="button"
+                    onClick={() => liveDraftsQuery.refetch()}
+                    className="text-[11px] text-slate-500 hover:text-slate-200 inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${liveDraftsQuery.isFetching ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                )}
+                {(onOpenReviewQueue || onNavigate) && (
+                  <button
+                    type="button"
+                    onClick={() => (onOpenReviewQueue ? onOpenReviewQueue() : onNavigate?.('queue'))}
+                    className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                  >
+                    Open Review Queue
+                  </button>
+                )}
+              </div>
+            </div>
+            {isLive && liveDraftsQuery.isError && (
+              <p className="text-xs text-rose-500">
+                {liveDraftsQuery.error instanceof Error
+                  ? liveDraftsQuery.error.message
+                  : 'Unable to load saved drafts from Django.'}
+              </p>
+            )}
             {isLive && liveDraftsQuery.isLoading ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">Loading workspace drafts...</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Loading workspace drafts from Django...</p>
             ) : activeDrafts.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">No drafts saved in this workspace yet.</p>
             ) : (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800/60 max-h-72 overflow-y-auto">
-                {activeDrafts.map((d) => (
-                  <div key={d.id} className="py-3 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold truncate">{d.productTitle}</span>
-                      <span className="text-[11px] text-slate-500 whitespace-nowrap">{d.language.toUpperCase()} · {d.status}</span>
-                    </div>
-                    <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-2">{d.shortCaption}</p>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProductId(d.productId);
-                          setLanguage(d.language);
-                          setCaption(d.shortCaption);
-                          if (d.hashtags.length) setHashtagsText(d.hashtags.join(' '));
-                          if (d.reelNarration) setNarration(d.reelNarration);
-                        }}
-                        className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                      >
-                        Load into editor
-                      </button>
-                      {d.status !== 'approved' && (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800/60 max-h-96 overflow-y-auto">
+                {activeDrafts.map((d) => {
+                  const busy = reviewBusyId === d.id;
+                  const reviewState = d.reviewMetadata?.review_state || d.status;
+                  return (
+                    <div key={d.id} className="py-3 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          {d.mediaAssetDetail?.storage_url &&
+                            (d.mediaAssetDetail.asset_type === 'video' ? (
+                              <span className="w-8 h-8 rounded bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
+                                <Film className="w-3.5 h-3.5" />
+                              </span>
+                            ) : (
+                              <SafeImage
+                                src={d.mediaAssetDetail.storage_url}
+                                alt={d.productTitle}
+                                className="w-8 h-8 rounded object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                              />
+                            ))}
+                          <div className="min-w-0">
+                            <span className="text-xs font-semibold truncate block">{d.productTitle}</span>
+                            <span className="text-[10px] font-mono text-slate-500">
+                              {d.language.toUpperCase()} · {reviewState.replace(/_/g, ' ')}
+                              {d.approvedByEmail ? ` · by ${d.approvedByEmail}` : ''}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-2">{d.shortCaption}</p>
+                      {d.reviewMetadata?.review_note && (
+                        <p className="text-[11px] px-2 py-1 rounded bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-500/20">
+                          Note: {d.reviewMetadata.review_note}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                         <button
                           type="button"
-                          onClick={() => onApproveDraft(d.id)}
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                          onClick={() => {
+                            setEditingDraftId(d.id);
+                            setProductId(d.productId);
+                            setLanguage(d.language);
+                            setCaption(d.shortCaption);
+                            setSelectedMediaAssetId(d.mediaAssetId || '');
+                            if (d.hashtags.length) setHashtagsText(d.hashtags.join(' '));
+                            if (d.reelNarration) setNarration(d.reelNarration);
+                          }}
+                          className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
                         >
-                          <Check className="w-3 h-3" />
-                          Approve
+                          Edit
                         </button>
+                        {d.status === 'draft' && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDraftReviewAction(d.id, 'submit')}
+                            className="text-[11px] font-medium text-violet-600 dark:text-violet-400 hover:underline disabled:opacity-50"
+                          >
+                            Submit for Review
+                          </button>
+                        )}
+                        {d.status !== 'approved' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDraftReviewAction(d.id, 'approve')}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline disabled:opacity-50"
+                            >
+                              <Check className="w-3 h-3" />
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setNoteAction({ draftId: d.id, mode: 'changes' });
+                                setNoteText('');
+                              }}
+                              className="text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:underline disabled:opacity-50"
+                            >
+                              Request Changes
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setNoteAction({ draftId: d.id, mode: 'reject' });
+                                setNoteText('');
+                              }}
+                              className="text-[11px] font-medium text-rose-500 hover:underline disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        )}
+                        {d.status === 'approved' && (
+                          <button
+                            type="button"
+                            disabled={!isLive}
+                            onClick={() => setScheduleDraftTarget(d)}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline disabled:opacity-50"
+                          >
+                            <CalendarClock className="w-3 h-3" />
+                            Schedule (IST)
+                          </button>
+                        )}
+                      </div>
+                      {noteAction?.draftId === d.id && (
+                        <div className="pt-2 space-y-1.5">
+                          <input
+                            value={noteText}
+                            onChange={(e) => setNoteText(e.target.value)}
+                            placeholder={
+                              noteAction.mode === 'reject'
+                                ? 'Reason for rejection (required)...'
+                                : 'Describe requested changes (required)...'
+                            }
+                            className="w-full px-2.5 py-1.5 text-[11px] rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDraftReviewAction(d.id, noteAction.mode, noteText)}
+                              className={`px-2.5 py-1 text-[11px] font-semibold rounded text-white disabled:opacity-50 ${
+                                noteAction.mode === 'reject' ? 'bg-rose-600' : 'bg-amber-600'
+                              }`}
+                            >
+                              {noteAction.mode === 'reject' ? 'Confirm Reject' : 'Send Feedback'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNoteAction(null);
+                                setNoteText('');
+                              }}
+                              className="text-[11px] text-slate-500 hover:underline"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         </div>
       </div>
+
+      <SchedulePostModal
+        open={Boolean(scheduleDraftTarget)}
+        onClose={() => setScheduleDraftTarget(null)}
+        apiBaseUrl={baseUrl}
+        workspaceId={liveWorkspaceId}
+        productId={scheduleDraftTarget?.productId || ''}
+        productTitle={scheduleDraftTarget?.productTitle || ''}
+        draft={scheduleDraftTarget}
+        mediaAssets={mediaAssets}
+        dryRun={workspace.dryRun}
+        maxImagesPerDay={workspace.maxImagesPerDay}
+        maxReelsPerDay={workspace.maxReelsPerDay}
+        onScheduled={(msg) => {
+          setNotice({ tone: 'ok', text: msg });
+          onNotify?.(msg);
+        }}
+      />
     </div>
   );
 }
@@ -788,6 +1179,7 @@ interface MediaStudioProps {
   drafts?: ContentDraft[];
   liveWorkspaceId?: string | null;
   onNavigate?: (route: AppRoute) => void;
+  onOpenReviewQueue?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -797,6 +1189,7 @@ export function MediaStudioView({
   drafts = [],
   liveWorkspaceId,
   onNavigate,
+  onOpenReviewQueue,
   onNotify,
 }: MediaStudioProps) {
   const queryClient = useQueryClient();
@@ -840,7 +1233,7 @@ export function MediaStudioView({
   const [confirmDeleteTrackId, setConfirmDeleteTrackId] = useState<string | null>(null);
   const [musicFeedback, setMusicFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'schedule' | null>(null);
+  const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'review' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'warn'; text: string } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     kind: 'image' | 'video' | 'canvas';
@@ -849,14 +1242,8 @@ export function MediaStudioView({
     meta?: string;
   } | null>(null);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
-  const [scheduleDraftId, setScheduleDraftId] = useState('');
-  const [scheduleAssetId, setScheduleAssetId] = useState('');
-  const [scheduleKind, setScheduleKind] = useState<'image' | 'reel'>('image');
-  const [scheduleChannel, setScheduleChannel] = useState('instagram');
-  const [scheduleDatetime, setScheduleDatetime] = useState(() => {
-    const d = new Date(Date.now() + 2 * 3600 * 1000);
-    return d.toISOString().slice(0, 16);
-  });
+  const [scheduleDefaultAssetId, setScheduleDefaultAssetId] = useState<string | null>(null);
+  const [scheduleDefaultKind, setScheduleDefaultKind] = useState<'image' | 'reel'>('image');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1697,37 +2084,102 @@ export function MediaStudioView({
     });
   };
 
-  const handleScheduleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedProduct || !isLive) {
-      setFeedback({ kind: 'warn', text: 'Sign in to a Django workspace to schedule approved content.' });
+  const handleSendToReviewQueue = async () => {
+    setFeedback(null);
+    if (!isLive || !liveWorkspaceId) {
+      setFeedback({
+        kind: 'warn',
+        text: 'Sign in to a Django workspace in Integrations to create a persisted review record.',
+      });
       return;
     }
-    setBusyAction('schedule');
-    setFeedback(null);
-    try {
-      const iso = new Date(scheduleDatetime).toISOString();
-      const res = await scheduleApprovedContent(baseUrl, {
-        workspace: liveWorkspaceId!,
-        product: selectedProduct.id,
-        draft: scheduleDraftId || null,
-        media_asset: scheduleAssetId || null,
-        content_kind: scheduleKind,
-        channel: scheduleChannel,
-        scheduled_for: iso,
-      });
-      setShowScheduleModal(false);
+    if (!selectedProduct) {
+      setFeedback({ kind: 'err', text: 'Select a product before sending media to the review queue.' });
+      return;
+    }
+
+    const chosenAsset =
+      format === '1080x1920'
+        ? latestRenderedVideo || latestRenderedImage
+        : latestRenderedVideo || latestRenderedImage;
+
+    if (!chosenAsset) {
       setFeedback({
-        kind: 'ok',
-        text: res.duplicate
-          ? 'An identical scheduled slot already exists.'
-          : `Scheduled safely (${res.is_dry_run ? 'DRY_RUN mode — no live publish' : 'live'}).`,
+        kind: 'err',
+        text: 'Render an image or Reel for this product first before sending it to the review queue.',
       });
-      onNotify?.('Approved content scheduled.');
+      return;
+    }
+
+    setBusyAction('review');
+    try {
+      const existingDraft = selectedDraftId
+        ? activeDrafts.find((d) => d.id === selectedDraftId && d.productId === selectedProduct.id)
+        : undefined;
+
+      if (existingDraft) {
+        await submitDraftForReview(baseUrl, existingDraft.id, chosenAsset.id);
+      } else {
+        const useTamil = !musicOnly && language === 'ta' && Boolean(reelScript.trim());
+        if (useTamil) {
+          const check = validateTamilScript(reelScript);
+          if (!check.valid) {
+            setFeedback({
+              kind: 'err',
+              text: `Tamil script validation failed: ${check.errors.join(' ')}`,
+            });
+            setBusyAction(null);
+            return;
+          }
+        }
+        const disclosure = useTamil
+          ? workspace.disclosureTa ||
+            'இதில் இணைப்பு (அஃபிலியேட்) லிங்க் உள்ளது. இதன் மூலம் நீங்கள் வாங்கினால் எங்களுக்கு சிறு கமிஷன் கிடைக்கலாம்.'
+          : workspace.disclosureEn ||
+            'Affiliate link — we may earn a small commission at no extra cost to you.';
+        const draftLanguage: 'en' | 'ta' = useTamil ? 'ta' : 'en';
+        const captionText = useTamil
+          ? reelScript.trim()
+          : `${selectedProduct.title} — Check the current verified price and availability on the official storefront via our affiliate link.`;
+        const isReel = chosenAsset.asset_type === 'video';
+
+        await createWorkspaceDraft(baseUrl, {
+          workspace: liveWorkspaceId,
+          product: selectedProduct.id,
+          language: draftLanguage,
+          short_caption: captionText,
+          reel_narration: isReel ? (useTamil ? reelScript.trim() : captionText) : '',
+          affiliate_disclosure: disclosure,
+          media_asset: chosenAsset.id,
+          approval_status: 'awaiting_review',
+          platform: isReel ? 'instagram_reel' : 'instagram_feed',
+          content_type: isReel ? 'script' : 'caption',
+        });
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] }),
+      ]);
+
+      const msg = existingDraft
+        ? 'Draft and linked media submitted for review in Django.'
+        : 'New reviewable draft saved with linked media and sent to Content Review.';
+      setFeedback({ kind: 'ok', text: msg });
+      onNotify?.(msg);
+      if (onOpenReviewQueue) {
+        onOpenReviewQueue();
+      } else {
+        onNavigate?.('queue');
+      }
     } catch (err) {
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Unable to schedule approved content.',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to save reviewable draft. Check your permissions and try again.',
       });
     } finally {
       setBusyAction(null);
@@ -2009,9 +2461,16 @@ export function MediaStudioView({
               </button>
               <button
                 onClick={() => {
-                  setScheduleDraftId(approvedDrafts.find((d) => d.productId === selectedProduct?.id)?.id || '');
-                  setScheduleAssetId(latestRenderedImage?.id || latestRenderedVideo?.id || '');
-                  setScheduleKind(latestRenderedVideo && !latestRenderedImage ? 'reel' : 'image');
+                  const hasApproved = approvedDrafts.some((d) => d.productId === selectedProduct?.id);
+                  if (!hasApproved) {
+                    setFeedback({
+                      kind: 'warn',
+                      text: 'No approved draft exists for this product yet. Send it to Review Queue and approve it first.',
+                    });
+                    return;
+                  }
+                  setScheduleDefaultAssetId(latestRenderedImage?.id || latestRenderedVideo?.id || null);
+                  setScheduleDefaultKind(latestRenderedVideo && !latestRenderedImage ? 'reel' : 'image');
                   setShowScheduleModal(true);
                 }}
                 disabled={!selectedProduct}
@@ -2427,11 +2886,13 @@ export function MediaStudioView({
                 {busyAction === 'reel' ? 'Queuing...' : musicOnly ? 'Render Showcase Reel' : 'Render Narrated Reel'}
               </button>
               <button
-                onClick={() => onNavigate?.('queue')}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                type="button"
+                onClick={handleSendToReviewQueue}
+                disabled={busyAction !== null || !selectedProduct}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
               >
                 <ListChecks className="w-3.5 h-3.5" />
-                Send to Review Queue
+                {busyAction === 'review' ? 'Saving Review...' : 'Send to Review Queue'}
               </button>
             </div>
 
@@ -2718,108 +3179,26 @@ export function MediaStudioView({
         </div>
       )}
 
-      {/* Schedule Approved Content Modal */}
-      {showScheduleModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
-          onClick={() => setShowScheduleModal(false)}
-        >
-          <div
-            className="w-full max-w-md bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold">Schedule Approved Content</h3>
-              <button onClick={() => setShowScheduleModal(false)} className="p-1 text-slate-400">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <form onSubmit={handleScheduleSubmit} className="space-y-3 text-xs">
-              <label className="block space-y-1">
-                <span className="text-slate-500">Content type</span>
-                <select
-                  value={scheduleKind}
-                  onChange={(e) => setScheduleKind(e.target.value as 'image' | 'reel')}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="image">Promotional Image (PNG)</option>
-                  <option value="reel">Vertical Reel (MP4)</option>
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="text-slate-500">Approved draft</span>
-                <select
-                  value={scheduleDraftId}
-                  onChange={(e) => setScheduleDraftId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="">No draft selected</option>
-                  {approvedDrafts.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      [{d.language.toUpperCase()}] {d.productTitle.slice(0, 36)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="text-slate-500">Rendered media asset</span>
-                <select
-                  value={scheduleAssetId}
-                  onChange={(e) => setScheduleAssetId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="">No asset linked yet</option>
-                  {productAssets.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.asset_type.toUpperCase()} ({a.width || '?'}×{a.height || '?'})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="text-slate-500">Channel</span>
-                <select
-                  value={scheduleChannel}
-                  onChange={(e) => setScheduleChannel(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                >
-                  <option value="instagram">Instagram</option>
-                  <option value="facebook_page">Facebook Page</option>
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="text-slate-500">Scheduled time (local / IST)</span>
-                <input
-                  type="datetime-local"
-                  value={scheduleDatetime}
-                  onChange={(e) => setScheduleDatetime(e.target.value)}
-                  required
-                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                />
-              </label>
-              <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                Safeguards active: DRY_RUN=true. Scheduled posts are recorded for review without live publishing.
-              </p>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowScheduleModal(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={busyAction !== null || !isLive}
-                  className="px-4 py-2 font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
-                >
-                  {busyAction === 'schedule' ? 'Scheduling...' : 'Schedule (DRY_RUN)'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Schedule Approved Content Modal (IST) */}
+      <SchedulePostModal
+        open={showScheduleModal}
+        onClose={() => setShowScheduleModal(false)}
+        apiBaseUrl={baseUrl}
+        workspaceId={liveWorkspaceId}
+        productId={selectedProduct?.id || ''}
+        productTitle={selectedProduct?.title || 'Selected product'}
+        approvedDrafts={approvedDrafts.filter((d) => !selectedProduct || d.productId === selectedProduct.id)}
+        mediaAssets={productAssets}
+        defaultAssetId={scheduleDefaultAssetId}
+        defaultContentKind={scheduleDefaultKind}
+        dryRun={workspace.dryRun}
+        maxImagesPerDay={workspace.maxImagesPerDay}
+        maxReelsPerDay={workspace.maxReelsPerDay}
+        onScheduled={(msg) => {
+          setFeedback({ kind: 'ok', text: msg });
+          onNotify?.(msg);
+        }}
+      />
     </div>
   );
 }

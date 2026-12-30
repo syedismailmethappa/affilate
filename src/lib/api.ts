@@ -380,7 +380,7 @@ interface RawDraft {
   recommendation?: string;
   short_caption?: string;
   features_summary?: string[];
-  advantages_limitations?: { advantages?: string[]; limitations?: string[] };
+  advantages_limitations?: { advantages?: string[]; limitations?: string[] } | Record<string, unknown>;
   call_to_action?: string;
   hashtags?: string[];
   reel_narration?: string;
@@ -390,10 +390,20 @@ interface RawDraft {
   script_validation_errors?: string[];
   model_used?: string;
   approval_status?: ContentDraft['status'];
+  approved_by_email?: string | null;
+  media_asset_id?: string | null;
+  media_asset_detail?: ContentDraft['mediaAssetDetail'];
+  review_metadata?: ContentDraft['reviewMetadata'];
+  scheduled_posts_count?: number;
   created_at: string;
+  updated_at?: string;
 }
 
 export function mapApiDraft(raw: RawDraft): ContentDraft {
+  const al =
+    raw.advantages_limitations && typeof raw.advantages_limitations === 'object'
+      ? (raw.advantages_limitations as { advantages?: string[]; limitations?: string[] })
+      : {};
   return {
     id: raw.id,
     productId: raw.product,
@@ -402,12 +412,8 @@ export function mapApiDraft(raw: RawDraft): ContentDraft {
     recommendation: raw.recommendation || '',
     shortCaption: raw.short_caption || '',
     features: Array.isArray(raw.features_summary) ? raw.features_summary : [],
-    advantages: Array.isArray(raw.advantages_limitations?.advantages)
-      ? raw.advantages_limitations!.advantages!
-      : [],
-    limitations: Array.isArray(raw.advantages_limitations?.limitations)
-      ? raw.advantages_limitations!.limitations!
-      : [],
+    advantages: Array.isArray(al.advantages) ? al.advantages : [],
+    limitations: Array.isArray(al.limitations) ? al.limitations : [],
     callToAction: raw.call_to_action || '',
     hashtags: Array.isArray(raw.hashtags) ? raw.hashtags : [],
     reelNarration: raw.reel_narration || '',
@@ -417,7 +423,13 @@ export function mapApiDraft(raw: RawDraft): ContentDraft {
     validationErrors: Array.isArray(raw.script_validation_errors) ? raw.script_validation_errors : [],
     modelUsed: raw.model_used || '',
     status: raw.approval_status || 'draft',
+    approvedByEmail: raw.approved_by_email ?? null,
+    mediaAssetId: raw.media_asset_id ?? null,
+    mediaAssetDetail: raw.media_asset_detail ?? null,
+    reviewMetadata: raw.review_metadata,
+    scheduledPostsCount: typeof raw.scheduled_posts_count === 'number' ? raw.scheduled_posts_count : 0,
     createdAt: raw.created_at,
+    updatedAt: raw.updated_at,
   };
 }
 
@@ -598,15 +610,145 @@ export async function deleteProductMedia(
 
 export async function fetchWorkspaceDrafts(
   baseUrl: string,
-  workspaceId: string
+  workspaceId: string,
+  approvalStatus?: string
 ): Promise<ContentDraft[]> {
-  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
-  const payload = await apiRequest<RawDraft[] | { results?: RawDraft[] }>(
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (approvalStatus && approvalStatus !== 'all') {
+    params.set('approval_status', approvalStatus);
+  }
+  const payload = await apiRequest<RawDraft[] | PaginatedResponse<RawDraft>>(
     baseUrl,
-    `/content/drafts/?${qs}`,
+    `/content/drafts/?${params.toString()}`,
     { method: 'GET' }
   );
   return unwrapList(payload).map(mapApiDraft);
+}
+
+export interface ContentDraftWritePayload {
+  workspace: string;
+  product: string;
+  language: 'en' | 'ta';
+  recommendation?: string;
+  short_caption: string;
+  features_summary?: string[];
+  comparison_notes?: string;
+  advantages_limitations?: Record<string, unknown>;
+  call_to_action?: string;
+  hashtags?: string[];
+  reel_narration?: string;
+  story_content?: string;
+  affiliate_disclosure?: string;
+  approval_status?: 'draft' | 'awaiting_review';
+  media_asset?: string | null;
+  platform?: string;
+  content_type?: string;
+  tone?: string;
+}
+
+export async function createWorkspaceDraft(
+  baseUrl: string,
+  payload: ContentDraftWritePayload
+): Promise<ContentDraft> {
+  const raw = await apiRequest<RawDraft>(baseUrl, '/content/drafts/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return mapApiDraft(raw);
+}
+
+export async function updateWorkspaceDraft(
+  baseUrl: string,
+  draftId: string,
+  payload: Partial<ContentDraftWritePayload>
+): Promise<ContentDraft> {
+  const raw = await apiRequest<RawDraft>(
+    baseUrl,
+    `/content/drafts/${encodeURIComponent(draftId)}/`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return mapApiDraft(raw);
+}
+
+export async function submitDraftForReview(
+  baseUrl: string,
+  draftId: string,
+  mediaAssetId?: string | null
+): Promise<ContentDraft> {
+  const body = mediaAssetId ? { media_asset: mediaAssetId } : {};
+  const raw = await apiRequest<RawDraft>(
+    baseUrl,
+    `/content/drafts/${encodeURIComponent(draftId)}/submit-review/`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }
+  );
+  return mapApiDraft(raw);
+}
+
+export async function approveWorkspaceDraft(
+  baseUrl: string,
+  draftId: string,
+  note = ''
+): Promise<ContentDraft> {
+  const raw = await apiRequest<RawDraft>(
+    baseUrl,
+    `/content/drafts/${encodeURIComponent(draftId)}/approve/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }
+  );
+  return mapApiDraft(raw);
+}
+
+export async function rejectWorkspaceDraft(
+  baseUrl: string,
+  draftId: string,
+  note: string
+): Promise<ContentDraft> {
+  const raw = await apiRequest<RawDraft>(
+    baseUrl,
+    `/content/drafts/${encodeURIComponent(draftId)}/reject/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }
+  );
+  return mapApiDraft(raw);
+}
+
+export async function requestDraftChanges(
+  baseUrl: string,
+  draftId: string,
+  note: string
+): Promise<ContentDraft> {
+  const raw = await apiRequest<RawDraft>(
+    baseUrl,
+    `/content/drafts/${encodeURIComponent(draftId)}/request-changes/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }
+  );
+  return mapApiDraft(raw);
+}
+
+export async function fetchScheduledPosts(
+  baseUrl: string,
+  workspaceId: string
+): Promise<ScheduledPostRecord[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<ScheduledPostRecord[] | PaginatedResponse<ScheduledPostRecord>>(
+    baseUrl,
+    `/automation/scheduled-posts/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload);
 }
 
 export async function fetchMediaAssets(
@@ -974,6 +1116,35 @@ export function recordAffiliateClick(
   });
 }
 
+export function getDefaultIstDateAndTime(hoursAhead = 2): { date: string; time: string } {
+  const target = new Date(Date.now() + hoursAhead * 3600 * 1000);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(target);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  return {
+    date: `${get('year')}-${get('month')}-${get('day')}`,
+    time: `${hh}:${get('minute')}`,
+  };
+}
+
+export function buildIstIsoString(dateStr: string, timeStr: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || !/^\d{2}:\d{2}$/.test(timeStr)) {
+    return null;
+  }
+  const iso = `${dateStr}T${timeStr}:00+05:30`;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return iso;
+}
+
 export function scheduleApprovedContent(
   baseUrl: string,
   payload: {
@@ -988,6 +1159,7 @@ export function scheduleApprovedContent(
 ): Promise<{
   duplicate: boolean;
   scheduled_post: ScheduledPostRecord;
+  automation_job?: AutomationJobRecord;
   is_dry_run: boolean;
 }> {
   return apiRequest(baseUrl, '/content/studio/schedule-post/', {

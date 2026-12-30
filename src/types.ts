@@ -87,6 +87,29 @@ export interface AffiliateNetworkAccount {
   note: string;
 }
 
+export interface DraftMediaAssetDetail {
+  id: string;
+  asset_type: 'image' | 'video' | 'audio' | 'srt' | 'ass';
+  storage_url: string;
+  cloudinary_public_id?: string;
+  width?: number | null;
+  height?: number | null;
+  duration_seconds?: number | null;
+  used_text_only_fallback: boolean;
+  verified_by_ffprobe: boolean;
+}
+
+export interface DraftReviewMetadata {
+  review_state: string;
+  review_note: string;
+  reviewed_at: string | null;
+  reviewed_by_email: string | null;
+  submitted_for_review_at: string | null;
+  platform: string;
+  content_type: string;
+  tone: string;
+}
+
 export interface ContentDraft {
   id: string;
   productId: string;
@@ -106,7 +129,13 @@ export interface ContentDraft {
   validationErrors: string[];
   modelUsed: string;
   status: 'draft' | 'awaiting_review' | 'approved' | 'rejected';
+  approvedByEmail?: string | null;
+  mediaAssetId?: string | null;
+  mediaAssetDetail?: DraftMediaAssetDetail | null;
+  reviewMetadata?: DraftReviewMetadata;
+  scheduledPostsCount?: number;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface PublishingSlot {
@@ -397,13 +426,20 @@ export interface ScheduledPostRecord {
   product: string;
   product_title?: string;
   draft?: string | null;
+  draft_caption?: string;
+  draft_status?: string;
+  draft_language?: string;
   media_asset?: string | null;
+  media_asset_detail?: DraftMediaAssetDetail | null;
   channel: string;
   content_kind: 'image' | 'reel';
   scheduled_for: string;
+  prepare_after?: string | null;
   status: string;
   skip_reason?: string;
   is_dry_run: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface MusicStyleOption {

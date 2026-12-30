@@ -4,8 +4,6 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-import { cloudflare } from "@cloudflare/vite-plugin";
-
 export default defineConfig(() => {
   return {
     plugins: [
@@ -29,7 +27,6 @@ export default defineConfig(() => {
           }
         },
       },
-      cloudflare()
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
@@ -43,6 +40,16 @@ export default defineConfig(() => {
       },
     },
     server: {
+      host: '0.0.0.0',
+      port: 3000,
+      allowedHosts: [
+        'localhost',
+        '127.0.0.1',
+        '.run.app',
+        ...(process.env.VITE_ALLOWED_HOSTS
+          ? process.env.VITE_ALLOWED_HOSTS.split(',').map((h) => h.trim()).filter(Boolean)
+          : []),
+      ],
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

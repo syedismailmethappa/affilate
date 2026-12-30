@@ -1,6 +1,10 @@
+from datetime import timedelta
 import uuid
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db import transaction
+from django.db.models import Count, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import permissions, status, viewsets
@@ -8,7 +12,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.models import Workspace
+from apps.accounts.models import AuditLog, Workspace
 from apps.automation.models import AutomationJob, ScheduledPost
 from apps.automation.queue import (
     check_daily_quota,
@@ -37,6 +41,9 @@ from .serializers import (
 )
 from .services.gemini_service import generate_marketing_content
 from .services.tamil_validator import ensure_voice_matches_language, validate_tamil_script
+
+IST = ZoneInfo("Asia/Kolkata")
+ALLOWED_PUBLISH_CHANNELS = {"instagram", "facebook_page"}
 
 
 def _resolve_studio_workspace(request, workspace_id: str | None, min_role: str = "editor"):
@@ -77,7 +84,14 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
             ContentDraft.objects.filter(
                 workspace__memberships__user=self.request.user, workspace__memberships__is_active=True
             )
-            .select_related("product")
+            .select_related("product", "approved_by", "workspace")
+            .annotate(
+                scheduled_posts_count_annotated=Count(
+                    "scheduledpost",
+                    filter=~Q(scheduledpost__status=ScheduledPost.Status.SKIPPED),
+                    distinct=True,
+                )
+            )
             .distinct()
         )
         workspace_id = self.request.query_params.get("workspace")
@@ -90,6 +104,193 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         if approval_status:
             qs = qs.filter(approval_status=approval_status)
         return qs.order_by("-created_at")
+
+    def _require_role(self, request, workspace_id: str, min_role: str, action_label: str):
+        role = get_workspace_role(request.user, workspace_id)
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK.get(min_role, 2):
+            return Response(
+                {"detail": f"Requires {min_role} permission in this workspace to {action_label}."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
+    def _build_draft_metadata(
+        self,
+        existing_meta,
+        *,
+        media_asset_id=...,
+        platform: str = "",
+        content_type: str = "",
+        tone: str = "",
+        review_state: str | None = None,
+        review_note: str | None = None,
+        reviewed_by_email: str | None = None,
+        reviewed_at: str | None = None,
+        submitted_for_review_at: str | None = None,
+    ) -> dict:
+        meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+        if media_asset_id is not ...:
+            if media_asset_id:
+                meta["media_asset_id"] = str(media_asset_id)
+            else:
+                meta.pop("media_asset_id", None)
+        if platform:
+            meta["platform"] = str(platform)[:48]
+        if content_type:
+            meta["content_type"] = str(content_type)[:48]
+        if tone:
+            meta["tone"] = str(tone)[:48]
+        if review_state is not None:
+            meta["review_state"] = review_state
+        if review_note is not None:
+            meta["review_note"] = str(review_note).strip()[:600]
+        if reviewed_by_email is not None:
+            meta["reviewed_by_email"] = reviewed_by_email
+        if reviewed_at is not None:
+            meta["reviewed_at"] = reviewed_at
+        if submitted_for_review_at is not None:
+            meta["submitted_for_review_at"] = submitted_for_review_at
+        return meta
+
+    def _validate_language_and_disclosure(self, workspace, language: str, caption: str, narration: str, disclosure: str):
+        final_disclosure = (disclosure or "").strip() or (
+            workspace.affiliate_disclosure_ta if language == "ta" else workspace.affiliate_disclosure_en
+        )
+        final_caption = (caption or "").strip()
+        if final_disclosure and final_caption and final_disclosure not in final_caption:
+            final_caption = f"{final_caption}\n\n{final_disclosure}"
+
+        script_valid = True
+        script_errors: list[str] = []
+        if language == "ta":
+            text_to_check = (narration or "").strip() or final_caption
+            if text_to_check:
+                result = validate_tamil_script(text_to_check)
+                script_valid = result.valid
+                script_errors = result.errors
+        return final_caption, final_disclosure, script_valid, script_errors
+
+    def perform_create(self, serializer):
+        from rest_framework.exceptions import PermissionDenied, ValidationError
+
+        ws = serializer.validated_data["workspace"]
+        role = get_workspace_role(self.request.user, str(ws.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Requires editor permission in this workspace to create drafts.")
+
+        media_asset_id = serializer.validated_data.pop("media_asset", ...)
+        platform = serializer.validated_data.pop("platform", "")
+        content_type = serializer.validated_data.pop("content_type", "")
+        tone = serializer.validated_data.pop("tone", "")
+        language = serializer.validated_data.get("language", ContentDraft.Language.EN)
+        desired_status = serializer.validated_data.get("approval_status", ContentDraft.ApprovalStatus.DRAFT)
+        caption = serializer.validated_data.get("short_caption", "")
+        narration = serializer.validated_data.get("reel_narration", "")
+        disclosure = serializer.validated_data.get("affiliate_disclosure", "")
+
+        final_caption, final_disclosure, script_valid, script_errors = self._validate_language_and_disclosure(
+            ws, language, caption, narration, disclosure
+        )
+        if desired_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW and language == "ta" and not script_valid:
+            raise ValidationError({"short_caption": script_errors or ["Tamil script validation failed."]})
+
+        now_iso = timezone.now().isoformat()
+        meta = self._build_draft_metadata(
+            serializer.validated_data.get("advantages_limitations"),
+            media_asset_id=media_asset_id,
+            platform=platform,
+            content_type=content_type,
+            tone=tone,
+            review_state=desired_status,
+            submitted_for_review_at=now_iso if desired_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW else None,
+        )
+
+        draft = serializer.save(
+            short_caption=final_caption,
+            affiliate_disclosure=final_disclosure,
+            advantages_limitations=meta,
+            script_validation_passed=script_valid,
+            script_validation_errors=script_errors,
+            model_used=f"{tone or 'studio'} · {platform or 'instagram'} · manual-editor",
+            approval_status=desired_status,
+            approved_by=None,
+        )
+        AuditLog.objects.create(
+            workspace=ws,
+            actor=self.request.user,
+            action="content.draft.submitted" if desired_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW else "content.draft.created",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Saved {draft.language.upper()} content draft ({draft.approval_status}) for '{draft.product.title[:60]}'.",
+        )
+
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import PermissionDenied, ValidationError
+
+        instance = serializer.instance
+        role = get_workspace_role(self.request.user, str(instance.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Requires editor permission in this workspace to update drafts.")
+
+        media_asset_id = serializer.validated_data.pop("media_asset", ...)
+        platform = serializer.validated_data.pop("platform", "")
+        content_type = serializer.validated_data.pop("content_type", "")
+        tone = serializer.validated_data.pop("tone", "")
+        language = serializer.validated_data.get("language", instance.language)
+        desired_status = serializer.validated_data.get("approval_status", instance.approval_status)
+        if desired_status not in (
+            ContentDraft.ApprovalStatus.DRAFT,
+            ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        ):
+            desired_status = ContentDraft.ApprovalStatus.DRAFT
+
+        caption = serializer.validated_data.get("short_caption", instance.short_caption)
+        narration = serializer.validated_data.get("reel_narration", instance.reel_narration)
+        disclosure = serializer.validated_data.get("affiliate_disclosure", instance.affiliate_disclosure)
+
+        final_caption, final_disclosure, script_valid, script_errors = self._validate_language_and_disclosure(
+            instance.workspace, language, caption, narration, disclosure
+        )
+        if desired_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW and language == "ta" and not script_valid:
+            raise ValidationError({"short_caption": script_errors or ["Tamil script validation failed."]})
+
+        now_iso = timezone.now().isoformat()
+        meta = self._build_draft_metadata(
+            serializer.validated_data.get("advantages_limitations", instance.advantages_limitations),
+            media_asset_id=media_asset_id,
+            platform=platform,
+            content_type=content_type,
+            tone=tone,
+            review_state=desired_status,
+            submitted_for_review_at=now_iso if desired_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW else None,
+        )
+
+        # Any content edit invalidates prior approval so changes must be reviewed again.
+        draft = serializer.save(
+            short_caption=final_caption,
+            affiliate_disclosure=final_disclosure,
+            advantages_limitations=meta,
+            script_validation_passed=script_valid,
+            script_validation_errors=script_errors,
+            approval_status=desired_status,
+            approved_by=None,
+        )
+        AuditLog.objects.create(
+            workspace=draft.workspace,
+            actor=self.request.user,
+            action="content.draft.updated",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Updated {draft.language.upper()} content draft ({draft.approval_status}).",
+        )
+
+    def perform_destroy(self, instance):
+        from rest_framework.exceptions import PermissionDenied
+
+        role = get_workspace_role(self.request.user, str(instance.workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied("Requires editor permission in this workspace to delete drafts.")
+        instance.delete()
 
     @action(detail=False, methods=["post"], url_path="generate")
     def generate(self, request):
@@ -106,6 +307,9 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         )
         if not product:
             return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+        perm_err = self._require_role(request, str(product.workspace_id), "editor", "generate drafts")
+        if perm_err:
+            return perm_err
         try:
             generated = generate_marketing_content(product, language=language)
         except Exception as exc:
@@ -132,17 +336,180 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         )
         return Response(ContentDraftSerializer(draft).data, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=["post"], url_path="submit-review")
+    def submit_review(self, request, pk=None):
+        draft = self.get_object()
+        perm_err = self._require_role(request, str(draft.workspace_id), "editor", "submit drafts for review")
+        if perm_err:
+            return perm_err
+
+        media_asset_id = request.data.get("media_asset", ...)
+        if media_asset_id not in (..., None, ""):
+            asset = MediaAsset.objects.filter(id=media_asset_id, workspace=draft.workspace).first()
+            if not asset:
+                return Response(
+                    {"detail": "Selected media asset was not found in this workspace."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if asset.product_id and asset.product_id != draft.product_id:
+                return Response(
+                    {"detail": "Selected media asset belongs to a different product."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            media_asset_id = str(asset.id)
+        elif media_asset_id in (None, ""):
+            media_asset_id = ...
+
+        final_caption, final_disclosure, script_valid, script_errors = self._validate_language_and_disclosure(
+            draft.workspace,
+            draft.language,
+            draft.short_caption,
+            draft.reel_narration,
+            draft.affiliate_disclosure,
+        )
+        if not final_caption.strip() and not (draft.reel_narration or "").strip():
+            return Response(
+                {"detail": "Add caption copy or narration before submitting for review."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if draft.language == "ta" and not script_valid:
+            return Response(
+                {"detail": "Tamil script validation failed. Resolve script errors before submitting.", "errors": script_errors},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        draft.short_caption = final_caption
+        draft.affiliate_disclosure = final_disclosure
+        draft.script_validation_passed = script_valid
+        draft.script_validation_errors = script_errors
+        draft.approval_status = ContentDraft.ApprovalStatus.AWAITING_REVIEW
+        draft.approved_by = None
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            media_asset_id=media_asset_id,
+            review_state=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+            review_note="",
+            submitted_for_review_at=timezone.now().isoformat(),
+        )
+        draft.save(
+            update_fields=[
+                "short_caption",
+                "affiliate_disclosure",
+                "script_validation_passed",
+                "script_validation_errors",
+                "approval_status",
+                "approved_by",
+                "advantages_limitations",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            workspace=draft.workspace,
+            actor=request.user,
+            action="content.draft.submitted",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Submitted {draft.language.upper()} draft for human review.",
+        )
+        return Response(ContentDraftSerializer(draft).data)
+
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
         draft = self.get_object()
+        perm_err = self._require_role(request, str(draft.workspace_id), "admin", "approve drafts")
+        if perm_err:
+            return perm_err
         if draft.language == "ta" and not draft.script_validation_passed:
             return Response(
                 {"detail": "Tamil script validation failed. Resolve script errors before approving."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        note = str(request.data.get("note") or "").strip()[:600]
         draft.approval_status = ContentDraft.ApprovalStatus.APPROVED
         draft.approved_by = request.user
-        draft.save(update_fields=["approval_status", "approved_by"])
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state=ContentDraft.ApprovalStatus.APPROVED,
+            review_note=note,
+            reviewed_by_email=getattr(request.user, "email", str(request.user)),
+            reviewed_at=timezone.now().isoformat(),
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        AuditLog.objects.create(
+            workspace=draft.workspace,
+            actor=request.user,
+            action="content.draft.approved",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Approved {draft.language.upper()} draft for scheduling.",
+            metadata={"note": note} if note else {},
+        )
+        return Response(ContentDraftSerializer(draft).data)
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request, pk=None):
+        draft = self.get_object()
+        perm_err = self._require_role(request, str(draft.workspace_id), "admin", "reject drafts")
+        if perm_err:
+            return perm_err
+        note = str(request.data.get("note") or "").strip()[:600]
+        if not note:
+            return Response(
+                {"detail": "Provide a rejection reason so the editor knows what to fix."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        draft.approval_status = ContentDraft.ApprovalStatus.REJECTED
+        draft.approved_by = None
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state=ContentDraft.ApprovalStatus.REJECTED,
+            review_note=note,
+            reviewed_by_email=getattr(request.user, "email", str(request.user)),
+            reviewed_at=timezone.now().isoformat(),
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        AuditLog.objects.create(
+            workspace=draft.workspace,
+            actor=request.user,
+            action="content.draft.rejected",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Rejected {draft.language.upper()} draft.",
+            metadata={"note": note},
+        )
+        return Response(ContentDraftSerializer(draft).data)
+
+    @action(detail=True, methods=["post"], url_path="request-changes")
+    def request_changes(self, request, pk=None):
+        draft = self.get_object()
+        perm_err = self._require_role(request, str(draft.workspace_id), "admin", "request changes on drafts")
+        if perm_err:
+            return perm_err
+        note = str(request.data.get("note") or "").strip()[:600]
+        if not note:
+            return Response(
+                {"detail": "Provide requested changes feedback before returning this draft."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        draft.approval_status = ContentDraft.ApprovalStatus.DRAFT
+        draft.approved_by = None
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state="changes_requested",
+            review_note=note,
+            reviewed_by_email=getattr(request.user, "email", str(request.user)),
+            reviewed_at=timezone.now().isoformat(),
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        AuditLog.objects.create(
+            workspace=draft.workspace,
+            actor=request.user,
+            action="content.draft.changes_requested",
+            resource_type="ContentDraft",
+            resource_id=str(draft.id),
+            summary=f"Requested changes on {draft.language.upper()} draft.",
+            metadata={"note": note},
+        )
         return Response(ContentDraftSerializer(draft).data)
 
 
@@ -752,7 +1119,7 @@ class MusicTrackDeleteView(APIView):
 
 
 class StudioSchedulePostView(APIView):
-    """Schedule approved content safely in DRY_RUN mode enforcing daily quotas and workspace isolation."""
+    """Schedule approved content safely in DRY_RUN mode enforcing daily quotas, workspace isolation, and job queueing."""
 
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
     required_role = "editor"
@@ -772,6 +1139,11 @@ class StudioSchedulePostView(APIView):
             draft = ContentDraft.objects.filter(id=draft_id, workspace=ws).first()
             if not draft:
                 return Response({"detail": "Draft not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+            if draft.product_id != product.id:
+                return Response(
+                    {"detail": "Selected draft does not match the selected product."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
                 return Response(
                     {"detail": "Only approved drafts can be scheduled."},
@@ -783,20 +1155,50 @@ class StudioSchedulePostView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        channel = str(request.data.get("channel", "instagram")).strip().lower()
+        if channel not in ALLOWED_PUBLISH_CHANNELS:
+            return Response(
+                {"detail": f"Unsupported publishing channel '{channel}'. Use 'instagram' or 'facebook_page'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        content_kind = str(request.data.get("content_kind", "image")).strip().lower()
+        if content_kind not in ("image", "reel"):
+            return Response(
+                {"detail": "content_kind must be 'image' or 'reel'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         media_asset = None
         media_asset_id = request.data.get("media_asset")
         if media_asset_id:
             media_asset = MediaAsset.objects.filter(id=media_asset_id, workspace=ws).first()
             if not media_asset:
                 return Response({"detail": "Media asset not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+            if media_asset.product_id and media_asset.product_id != product.id:
+                return Response(
+                    {"detail": "Media asset belongs to a different product."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if content_kind == "reel" and media_asset.asset_type != MediaAsset.AssetType.VIDEO:
+                return Response(
+                    {"detail": "Vertical Reel scheduling requires a completed video (MP4) media asset."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if content_kind == "image" and media_asset.asset_type != MediaAsset.AssetType.IMAGE:
+                return Response(
+                    {"detail": "Promotional image scheduling requires a completed image (PNG) media asset."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
-        content_kind = "reel" if request.data.get("content_kind") == "reel" else "image"
         raw_dt = str(request.data.get("scheduled_for", "")).strip()
-        scheduled_for = parse_datetime(raw_dt) if raw_dt else timezone.now()
+        if not raw_dt:
+            return Response({"detail": "scheduled_for date and time (IST) are required."}, status=status.HTTP_400_BAD_REQUEST)
+        scheduled_for = parse_datetime(raw_dt)
         if not scheduled_for:
             return Response({"detail": "Invalid scheduled_for timestamp."}, status=status.HTTP_400_BAD_REQUEST)
         if timezone.is_naive(scheduled_for):
-            scheduled_for = timezone.make_aware(scheduled_for, timezone.get_current_timezone())
+            scheduled_for = timezone.make_aware(scheduled_for, IST)
 
         allowed, count, limit = check_daily_quota(ws, content_kind, target_dt=scheduled_for)
         if not allowed:
@@ -810,25 +1212,71 @@ class StudioSchedulePostView(APIView):
             or not settings.ALLOW_LIVE_PUBLISHING
             or not settings.ENABLE_SCHEDULED_LIVE_PUBLISHING
         )
-        idem_key = f"sched:{ws.id}:{product.id}:{content_kind}:{scheduled_for.strftime('%Y%m%d%H%M')}"
-        post, created = ScheduledPost.objects.get_or_create(
-            idempotency_key=idem_key,
-            defaults={
-                "workspace": ws,
-                "product": product,
-                "draft": draft,
-                "media_asset": media_asset,
-                "channel": str(request.data.get("channel", "instagram"))[:32],
-                "content_kind": content_kind,
-                "scheduled_for": scheduled_for,
-                "status": ScheduledPost.Status.READY if media_asset else ScheduledPost.Status.PLANNED,
-                "is_dry_run": is_dry_run,
-            },
-        )
+        prepare_after = scheduled_for - timedelta(minutes=ws.prep_lead_minutes or 35)
+        idem_key = f"sched:{ws.id}:{product.id}:{content_kind}:{channel}:{scheduled_for.astimezone(IST).strftime('%Y%m%d%H%M')}"
+
+        with transaction.atomic():
+            post, created = ScheduledPost.objects.get_or_create(
+                idempotency_key=idem_key,
+                defaults={
+                    "workspace": ws,
+                    "product": product,
+                    "draft": draft,
+                    "media_asset": media_asset,
+                    "channel": channel,
+                    "content_kind": content_kind,
+                    "scheduled_for": scheduled_for,
+                    "prepare_after": prepare_after,
+                    "status": ScheduledPost.Status.READY if media_asset else ScheduledPost.Status.PLANNED,
+                    "is_dry_run": is_dry_run,
+                },
+            )
+            job_type = (
+                AutomationJob.JobType.PUBLISH_POST
+                if media_asset
+                else AutomationJob.JobType.PREPARE_PUBLISHING
+            )
+            job_scheduled_for = scheduled_for if media_asset else prepare_after
+            job, _ = enqueue_job(
+                ws,
+                job_type,
+                idempotency_key=f"{job_type}:{post.id}",
+                scheduled_for=job_scheduled_for,
+                payload={
+                    "scheduled_post_id": str(post.id),
+                    "product_id": str(product.id),
+                    "product_title": product.title[:120],
+                    "draft_id": str(draft.id) if draft else None,
+                    "media_asset_id": str(media_asset.id) if media_asset else None,
+                    "output_url": media_asset.storage_url if media_asset else None,
+                    "channel": channel,
+                    "content_kind": content_kind,
+                    "is_dry_run": post.is_dry_run,
+                    "scheduled_for_ist": scheduled_for.astimezone(IST).isoformat(),
+                    "stage": "scheduled" if media_asset else "planned",
+                    "progress_pct": 100 if media_asset else 25,
+                },
+            )
+            if created:
+                AuditLog.objects.create(
+                    workspace=ws,
+                    actor=request.user,
+                    action="content.post.scheduled",
+                    resource_type="ScheduledPost",
+                    resource_id=str(post.id),
+                    summary=(
+                        f"Scheduled {content_kind} for {channel} at "
+                        f"{scheduled_for.astimezone(IST).strftime('%Y-%m-%d %H:%M IST')} "
+                        f"(dry_run={post.is_dry_run})."
+                    ),
+                    metadata={"automation_job_id": str(job.id), "job_type": job_type},
+                )
+
         return Response(
             {
                 "duplicate": not created,
                 "scheduled_post": ScheduledPostSerializer(post).data,
+                "automation_job": AutomationJobSerializer(job).data,
                 "is_dry_run": post.is_dry_run,
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,

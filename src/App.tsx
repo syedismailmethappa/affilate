@@ -155,6 +155,7 @@ function AffiliatePilotShell() {
   const [oauthNotice, setOauthNotice] = useState<{ status: string; message: string } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [openAddProductNonce, setOpenAddProductNonce] = useState(0);
+  const [queueInitialTab, setQueueInitialTab] = useState<'review' | 'scheduled' | 'jobs'>('review');
 
   const [workspace, setWorkspace] = useState<WorkspaceConfig>(INITIAL_WORKSPACE);
   const [products, setProducts] = useState<Product[]>(PREVIEW_PRODUCTS);
@@ -676,13 +677,17 @@ function AffiliatePilotShell() {
               drafts={drafts}
               liveWorkspaceId={liveWorkspaceId}
               onNavigate={navigate}
+              onOpenReviewQueue={() => {
+                setQueueInitialTab('review');
+                navigate('queue');
+              }}
+              onNotify={notify}
               onSaveDraft={(d) => {
                 setDrafts((prev) => [d, ...prev]);
-                notify('Content draft saved and queued for approval.');
               }}
               onApproveDraft={(id) => {
                 setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, status: 'approved' } : d)));
-                notify('Draft approved for scheduling.');
+                notify('Draft approved locally (Preview Mode).');
               }}
             />
           )}
@@ -694,6 +699,10 @@ function AffiliatePilotShell() {
               drafts={drafts}
               liveWorkspaceId={liveWorkspaceId}
               onNavigate={navigate}
+              onOpenReviewQueue={() => {
+                setQueueInitialTab('review');
+                navigate('queue');
+              }}
               onNotify={notify}
             />
           )}
@@ -733,9 +742,14 @@ function AffiliatePilotShell() {
           {route === 'queue' && (
             <PublishingQueueView
               jobs={jobs}
+              drafts={drafts}
               liveWorkspaceId={liveWorkspaceId}
               apiBaseUrl={workspace.apiBaseUrl}
               dryRun={workspace.dryRun}
+              maxImagesPerDay={workspace.maxImagesPerDay}
+              maxReelsPerDay={workspace.maxReelsPerDay}
+              initialTab={queueInitialTab}
+              onNotify={notify}
               onRetryJob={(id) => {
                 setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, status: 'queued' } : j)));
                 notify('Job re-queued safely.');
@@ -792,6 +806,7 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
                 notify(`Connected to Django workspace: ${workspaces[0]?.name || email}`);
@@ -806,6 +821,7 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
               }}
@@ -818,6 +834,7 @@ function AffiliatePilotShell() {
                 queryClient.removeQueries({ queryKey: ['workspace-drafts'] });
                 queryClient.removeQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.removeQueries({ queryKey: ['workspace-video-projects'] });
+                queryClient.removeQueries({ queryKey: ['workspace-scheduled-posts'] });
                 queryClient.removeQueries({ queryKey: ['workspace-render-jobs'] });
                 queryClient.removeQueries({ queryKey: ['integrations-status'] });
                 notify('Signed out of Django API session.');

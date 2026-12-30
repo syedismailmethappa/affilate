@@ -1,25 +1,33 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
   Calendar as CalendarIcon,
+  CalendarClock,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   Cpu,
   ExternalLink,
+  FileText,
   Film,
   Image as ImageIcon,
+  ListChecks,
   Loader2,
   Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
   Shield,
+  ShieldCheck,
   Sparkles,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -27,15 +35,24 @@ import {
   AutomationJob,
   AutomationJobRecord,
   ContentDraft,
+  MediaAssetRecord,
   Product,
   PublishingSlot,
+  ScheduledPostRecord,
   WorkspaceConfig,
 } from '../types';
 import {
+  approveWorkspaceDraft,
   cancelAutomationJob,
   fetchAutomationJobs,
+  fetchMediaAssets,
+  fetchScheduledPosts,
+  fetchWorkspaceDrafts,
   reconcileAutomationJob,
+  rejectWorkspaceDraft,
+  requestDraftChanges,
   retryAutomationJob,
+  submitDraftForReview,
 } from '../lib/api';
 import {
   Drawer,
@@ -47,6 +64,7 @@ import {
   SkeletonTableRows,
   StatCard,
 } from './ui';
+import { SchedulePostModal } from './SchedulePostModal';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -59,6 +77,51 @@ function formatIst(iso: string | null | undefined): string {
     dateStyle: 'medium',
     timeStyle: 'short',
   });
+}
+
+function getIstWeekday(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'short',
+  }).format(d);
+}
+
+function getIstTimeLabel(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+}
+
+function getIstDayNumber(iso: string): number {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return -1;
+  const part = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    day: 'numeric',
+  }).format(d);
+  return Number(part);
+}
+
+function getIstDateKey(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(d);
+  const y = parts.find((p) => p.type === 'year')?.value || '';
+  const m = parts.find((p) => p.type === 'month')?.value || '';
+  const day = parts.find((p) => p.type === 'day')?.value || '';
+  return `${y}-${m}-${day}`;
 }
 
 function getJobMediaUrl(payload: Record<string, unknown> | undefined): {
@@ -174,28 +237,72 @@ interface CalendarProps {
 
 export function ContentCalendarView({
   slots,
+  liveWorkspaceId,
+  apiBaseUrl,
   maxImagesPerDay = 6,
   maxReelsPerDay = 2,
   onToggleSlot,
   onRescheduleSlot,
 }: CalendarProps) {
+  const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
   const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
   const [platformFilter, setPlatformFilter] = useState<'all' | 'image' | 'reel'>('all');
   const [draggedSlotId, setDraggedSlotId] = useState<string | null>(null);
 
+  const liveScheduledQuery = useQuery({
+    queryKey: ['workspace-scheduled-posts', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchScheduledPosts(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveScheduledPosts = useMemo<ScheduledPostRecord[]>(() => {
+    if (!isLive) return [];
+    return (liveScheduledQuery.data ?? []).filter(
+      (p) => platformFilter === 'all' || p.content_kind === platformFilter
+    );
+  }, [isLive, liveScheduledQuery.data, platformFilter]);
+
+  const todayIstKey = useMemo(() => getIstDateKey(new Date().toISOString()), []);
+  const scheduledTodayImages = (liveScheduledQuery.data ?? []).filter(
+    (p) => p.content_kind === 'image' && p.status !== 'skipped' && getIstDateKey(p.scheduled_for) === todayIstKey
+  ).length;
+  const scheduledTodayReels = (liveScheduledQuery.data ?? []).filter(
+    (p) => p.content_kind === 'reel' && p.status !== 'skipped' && getIstDateKey(p.scheduled_for) === todayIstKey
+  ).length;
+
   const filteredSlots = slots.filter(
     (s) => platformFilter === 'all' || s.contentKind === platformFilter
   );
-  const activeImages = slots.filter((s) => s.active && s.contentKind === 'image').length;
-  const activeReels = slots.filter((s) => s.active && s.contentKind === 'reel').length;
+  const activeImages = isLive
+    ? scheduledTodayImages
+    : slots.filter((s) => s.active && s.contentKind === 'image').length;
+  const activeReels = isLive
+    ? scheduledTodayReels
+    : slots.filter((s) => s.active && s.contentKind === 'reel').length;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Content Calendar"
-        subtitle="Asia/Kolkata schedule enforcing 6 image posts and 2 music-only Reels daily. Drag slots between days to reschedule."
+        subtitle={
+          isLive
+            ? `Live Asia/Kolkata (IST) schedule enforcing ${maxImagesPerDay} image posts and ${maxReelsPerDay} Reels daily.`
+            : 'Asia/Kolkata schedule enforcing 6 image posts and 2 music-only Reels daily. Drag slots between days to reschedule.'
+        }
         action={
           <div className="flex items-center gap-2 flex-wrap">
+            {isLive && (
+              <button
+                onClick={() => liveScheduledQuery.refetch()}
+                disabled={liveScheduledQuery.isFetching}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${liveScheduledQuery.isFetching ? 'animate-spin' : ''}`}
+                />
+                Refresh
+              </button>
+            )}
             <div className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-200/70 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800">
               {(['daily', 'weekly', 'monthly'] as const).map((m) => (
                 <button
@@ -261,9 +368,23 @@ export function ContentCalendarView({
         </div>
       </div>
 
+      {isLive && liveScheduledQuery.isError && (
+        <ErrorBanner
+          message={
+            liveScheduledQuery.error instanceof Error
+              ? liveScheduledQuery.error.message
+              : 'Unable to load scheduled posts from Django.'
+          }
+          onRetry={() => liveScheduledQuery.refetch()}
+        />
+      )}
+
       {viewMode === 'weekly' && (
         <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
           {DAYS.map((day) => {
+            const dayPosts = liveScheduledPosts.filter(
+              (p) => getIstWeekday(p.scheduled_for) === day
+            );
             const daySlots = filteredSlots.filter(
               (s) => !s.dayOfWeek || s.dayOfWeek === day || s.dayOfWeek === 'Daily'
             );
@@ -285,10 +406,36 @@ export function ContentCalendarView({
                     {day}
                   </span>
                   <span className="text-[10px] font-mono text-slate-400 tabular-nums">
-                    {daySlots.length}
+                    {isLive ? `${dayPosts.length} live` : daySlots.length}
                   </span>
                 </div>
                 <div className="space-y-1.5">
+                  {dayPosts.map((post) => (
+                    <div
+                      key={post.id}
+                      className={`p-2 rounded-lg border text-[11px] ${
+                        post.content_kind === 'reel'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                          : 'border-emerald-500/35 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono font-semibold tabular-nums">
+                          {getIstTimeLabel(post.scheduled_for)}
+                        </span>
+                        <span className="uppercase text-[9px] font-semibold">
+                          {post.content_kind}
+                        </span>
+                      </div>
+                      <p className="truncate font-medium mt-0.5">
+                        {post.product_title || post.draft_caption || 'Scheduled post'}
+                      </p>
+                      <p className="text-[10px] opacity-80 capitalize truncate mt-0.5">
+                        {post.channel.replace('_', ' ')} · {post.status}
+                        {post.is_dry_run ? ' · DRY_RUN' : ''}
+                      </p>
+                    </div>
+                  ))}
                   {daySlots.map((slot) => (
                     <div
                       key={`${day}-${slot.id}`}
@@ -323,51 +470,105 @@ export function ContentCalendarView({
       )}
 
       {viewMode === 'daily' && (
-        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
-                <tr>
-                  <th className="text-left font-medium px-5 py-3">Time (IST)</th>
-                  <th className="text-left font-medium px-4 py-3">Slot label</th>
-                  <th className="text-left font-medium px-4 py-3">Type</th>
-                  <th className="text-left font-medium px-4 py-3">Language</th>
-                  <th className="text-left font-medium px-4 py-3">Prep lead</th>
-                  <th className="text-right font-medium px-5 py-3">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-                {filteredSlots.map((slot) => (
-                  <tr key={slot.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                    <td className="px-5 py-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-400 text-xs">
-                      {slot.timeIst}
-                    </td>
-                    <td className="px-4 py-3 font-medium text-xs">{slot.label}</td>
-                    <td className="px-4 py-3 text-xs capitalize text-slate-500 dark:text-slate-400">
-                      {slot.contentKind === 'reel' ? 'Music-only Reel' : 'Image Post'}
-                    </td>
-                    <td className="px-4 py-3 text-xs uppercase text-slate-500 dark:text-slate-400">
-                      {slot.language}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-500">
-                      {slot.prepLeadMinutes}m
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <button
-                        onClick={() => onToggleSlot(slot.id)}
-                        className={`px-2.5 py-1 text-xs font-medium rounded-md ${
-                          slot.active
-                            ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
-                        }`}
-                      >
-                        {slot.active ? 'Enabled' : 'Paused'}
-                      </button>
-                    </td>
+        <div className="space-y-5">
+          {isLive && (
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+              <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
+                <h3 className="text-sm font-semibold">Live Scheduled Posts (IST)</h3>
+                <span className="text-xs font-mono text-slate-500 tabular-nums">
+                  {liveScheduledPosts.length} post{liveScheduledPosts.length === 1 ? '' : 's'}
+                </span>
+              </div>
+              {liveScheduledPosts.length === 0 ? (
+                <p className="px-5 py-6 text-xs text-slate-500 dark:text-slate-400">
+                  No scheduled posts persisted in Django yet. Approve a draft in Content Review and click Schedule (IST).
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
+                      <tr>
+                        <th className="text-left font-medium px-5 py-2.5">Scheduled (IST)</th>
+                        <th className="text-left font-medium px-4 py-2.5">Product</th>
+                        <th className="text-left font-medium px-4 py-2.5">Channel</th>
+                        <th className="text-left font-medium px-4 py-2.5">Type</th>
+                        <th className="text-left font-medium px-5 py-2.5">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                      {liveScheduledPosts.map((post) => (
+                        <tr key={post.id}>
+                          <td className="px-5 py-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                            {formatIst(post.scheduled_for)}
+                          </td>
+                          <td className="px-4 py-3 font-medium truncate max-w-[240px]">
+                            {post.product_title || '—'}
+                          </td>
+                          <td className="px-4 py-3 capitalize text-slate-500 dark:text-slate-400">
+                            {post.channel.replace('_', ' ')}
+                          </td>
+                          <td className="px-4 py-3 uppercase text-slate-500 dark:text-slate-400">
+                            {post.content_kind}
+                          </td>
+                          <td className="px-5 py-3 capitalize font-medium">
+                            {post.status}
+                            {post.is_dry_run ? ' · DRY_RUN' : ''}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
+                  <tr>
+                    <th className="text-left font-medium px-5 py-3">Time (IST)</th>
+                    <th className="text-left font-medium px-4 py-3">Slot label</th>
+                    <th className="text-left font-medium px-4 py-3">Type</th>
+                    <th className="text-left font-medium px-4 py-3">Language</th>
+                    <th className="text-left font-medium px-4 py-3">Prep lead</th>
+                    <th className="text-right font-medium px-5 py-3">Status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                  {filteredSlots.map((slot) => (
+                    <tr key={slot.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                      <td className="px-5 py-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-400 text-xs">
+                        {slot.timeIst}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-xs">{slot.label}</td>
+                      <td className="px-4 py-3 text-xs capitalize text-slate-500 dark:text-slate-400">
+                        {slot.contentKind === 'reel' ? 'Music-only Reel' : 'Image Post'}
+                      </td>
+                      <td className="px-4 py-3 text-xs uppercase text-slate-500 dark:text-slate-400">
+                        {slot.language}
+                      </td>
+                      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-500">
+                        {slot.prepLeadMinutes}m
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <button
+                          onClick={() => onToggleSlot(slot.id)}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md ${
+                            slot.active
+                              ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                          }`}
+                        >
+                          {slot.active ? 'Enabled' : 'Paused'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -380,18 +581,31 @@ export function ContentCalendarView({
             ))}
           </div>
           <div className="grid grid-cols-7 gap-2">
-            {Array.from({ length: 28 }).map((_, idx) => (
-              <div
-                key={idx}
-                className="border border-slate-100 dark:border-slate-800/70 rounded-lg p-2 min-h-[72px] flex flex-col justify-between text-xs"
-              >
-                <span className="font-mono text-[11px] text-slate-500 tabular-nums">{idx + 1}</span>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400 space-y-0.5">
-                  <p className="text-blue-600 dark:text-blue-400 tabular-nums">{activeImages} img</p>
-                  <p className="text-violet-600 dark:text-violet-400 tabular-nums">{activeReels} reel</p>
+            {Array.from({ length: 28 }).map((_, idx) => {
+              const dayNum = idx + 1;
+              const dayImgs = isLive
+                ? liveScheduledPosts.filter(
+                    (p) => p.content_kind === 'image' && getIstDayNumber(p.scheduled_for) === dayNum
+                  ).length
+                : activeImages;
+              const dayReels = isLive
+                ? liveScheduledPosts.filter(
+                    (p) => p.content_kind === 'reel' && getIstDayNumber(p.scheduled_for) === dayNum
+                  ).length
+                : activeReels;
+              return (
+                <div
+                  key={idx}
+                  className="border border-slate-100 dark:border-slate-800/70 rounded-lg p-2 min-h-[72px] flex flex-col justify-between text-xs"
+                >
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">{dayNum}</span>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 space-y-0.5">
+                    <p className="text-blue-600 dark:text-blue-400 tabular-nums">{dayImgs} img</p>
+                    <p className="text-violet-600 dark:text-violet-400 tabular-nums">{dayReels} reel</p>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -594,11 +808,18 @@ export function AutomationCenterView({
   );
 }
 
+export type QueueTab = 'review' | 'scheduled' | 'jobs';
+
 interface QueueProps {
   jobs: AutomationJob[];
+  drafts?: ContentDraft[];
   liveWorkspaceId?: string | null;
   apiBaseUrl?: string;
   dryRun?: boolean;
+  maxImagesPerDay?: number;
+  maxReelsPerDay?: number;
+  initialTab?: QueueTab;
+  onNotify?: (msg: string) => void;
   onRetryJob: (id: string) => void;
   onCancelJob: (id: string) => void;
   onReconcileJob: (id: string) => void;
@@ -606,9 +827,14 @@ interface QueueProps {
 
 export function PublishingQueueView({
   jobs,
+  drafts = [],
   liveWorkspaceId,
   apiBaseUrl,
   dryRun = true,
+  maxImagesPerDay = 6,
+  maxReelsPerDay = 2,
+  initialTab = 'review',
+  onNotify,
   onRetryJob,
   onCancelJob,
   onReconcileJob,
@@ -616,6 +842,19 @@ export function PublishingQueueView({
   const queryClient = useQueryClient();
   const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
 
+  const [activeTab, setActiveTab] = useState<QueueTab>(initialTab);
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  // Content Review tab state
+  const [reviewFilter, setReviewFilter] = useState<'awaiting_review' | 'draft' | 'approved' | 'rejected' | 'all'>('awaiting_review');
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const [noteAction, setNoteAction] = useState<{ draftId: string; mode: 'reject' | 'changes' } | null>(null);
+  const [noteText, setNoteText] = useState('');
+  const [scheduleDraftTarget, setScheduleDraftTarget] = useState<ContentDraft | null>(null);
+
+  // Automation Jobs tab state
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
@@ -627,7 +866,7 @@ export function PublishingQueueView({
     null
   );
 
-  // Real authenticated GET /api/v1/automation/jobs/?workspace=<id> with pagination + auto-refresh when running
+  // Real authenticated queries when connected to Django
   const liveJobsQuery = useQuery({
     queryKey: ['workspace-render-jobs', apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchAutomationJobs(apiBaseUrl!, liveWorkspaceId!),
@@ -639,8 +878,96 @@ export function PublishingQueueView({
     },
   });
 
+  const liveDraftsQuery = useQuery({
+    queryKey: ['workspace-drafts', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceDrafts(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveScheduledQuery = useQuery({
+    queryKey: ['workspace-scheduled-posts', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchScheduledPosts(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveAssetsQuery = useQuery({
+    queryKey: ['workspace-media-assets', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchMediaAssets(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const invalidateAll = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
+      queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
+      queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+    ]);
+  };
+
   const invalidateJobs = () => {
     queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
+  };
+
+  // Strict live-vs-preview separation for drafts
+  const reviewDrafts: ContentDraft[] = isLive ? (liveDraftsQuery.data ?? []) : drafts;
+  const scheduledPosts: ScheduledPostRecord[] = isLive ? (liveScheduledQuery.data ?? []) : [];
+  const workspaceAssets: MediaAssetRecord[] = isLive ? (liveAssetsQuery.data ?? []) : [];
+
+  const pendingReviewCount = reviewDrafts.filter((d) => d.status === 'awaiting_review').length;
+  const filteredReviewDrafts = useMemo(() => {
+    if (reviewFilter === 'all') return reviewDrafts;
+    return reviewDrafts.filter((d) => d.status === reviewFilter);
+  }, [reviewDrafts, reviewFilter]);
+
+  const handleReviewAction = async (
+    draftId: string,
+    action: 'submit' | 'approve' | 'reject' | 'changes',
+    note?: string
+  ) => {
+    if (!isLive || !apiBaseUrl) {
+      setActionFeedback({
+        tone: 'err',
+        text: 'Sign in to a Django workspace in Integrations to persist review decisions.',
+      });
+      return;
+    }
+    if ((action === 'reject' || action === 'changes') && !note?.trim()) {
+      setActionFeedback({
+        tone: 'err',
+        text: action === 'reject' ? 'Enter a rejection reason.' : 'Enter the requested changes note.',
+      });
+      return;
+    }
+    setReviewBusyId(draftId);
+    setActionFeedback(null);
+    try {
+      let msg = '';
+      if (action === 'submit') {
+        await submitDraftForReview(apiBaseUrl, draftId);
+        msg = 'Draft submitted for review.';
+      } else if (action === 'approve') {
+        await approveWorkspaceDraft(apiBaseUrl, draftId, note?.trim() || undefined);
+        msg = 'Draft approved. You can now schedule it in IST.';
+      } else if (action === 'reject') {
+        await rejectWorkspaceDraft(apiBaseUrl, draftId, note!.trim());
+        msg = 'Draft rejected and review note saved.';
+      } else {
+        await requestDraftChanges(apiBaseUrl, draftId, note!.trim());
+        msg = 'Changes requested — draft moved back to Draft status.';
+      }
+      setNoteAction(null);
+      setNoteText('');
+      await invalidateAll();
+      setActionFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setActionFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to update draft review status.',
+      });
+    } finally {
+      setReviewBusyId(null);
+    }
   };
 
   const retryMutation = useMutation({
@@ -762,11 +1089,11 @@ export function PublishingQueueView({
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Publishing Queue"
+        title="Review & Publishing Queue"
         subtitle={
           isLive
-            ? 'Live database job queue from your Django workspace. Auto-refreshes every 5 seconds while jobs are running or queued.'
-            : 'Preview job queue shown for workflow evaluation. Sign in to Django in Integrations to view live Neon rendering jobs.'
+            ? 'Review workspace drafts, approve or request changes, schedule approved content in IST, and monitor Django automation jobs.'
+            : 'Preview workflow shown. Sign in to Django in Integrations to manage real drafts, scheduled posts, and Neon jobs.'
         }
         action={
           <div className="flex items-center gap-2">
@@ -777,12 +1104,16 @@ export function PublishingQueueView({
             )}
             {isLive && (
               <button
-                onClick={() => liveJobsQuery.refetch()}
-                disabled={liveJobsQuery.isFetching}
+                onClick={() => invalidateAll()}
+                disabled={liveJobsQuery.isFetching || liveDraftsQuery.isFetching || liveScheduledQuery.isFetching}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${liveJobsQuery.isFetching ? 'animate-spin' : ''}`}
+                  className={`w-3.5 h-3.5 ${
+                    liveJobsQuery.isFetching || liveDraftsQuery.isFetching || liveScheduledQuery.isFetching
+                      ? 'animate-spin'
+                      : ''
+                  }`}
                 />
                 Refresh Queue
               </button>
@@ -790,6 +1121,43 @@ export function PublishingQueueView({
           </div>
         }
       />
+
+      {/* Section tabs */}
+      <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 w-fit flex-wrap">
+        {(
+          [
+            { id: 'review', label: 'Content Review', count: pendingReviewCount, icon: ClipboardCheck },
+            { id: 'scheduled', label: 'Scheduled Posts', count: scheduledPosts.length, icon: CalendarClock },
+            { id: 'jobs', label: 'Automation Jobs', count: normalizedJobs.length, icon: ListChecks },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors ${
+                active
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{tab.label}</span>
+              <span
+                className={`font-mono text-[10px] px-1.5 py-0.5 rounded-md tabular-nums ${
+                  active
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-300/60 dark:bg-slate-700/70 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
 
       {actionFeedback && (
         <div
@@ -806,16 +1174,407 @@ export function PublishingQueueView({
         </div>
       )}
 
-      {isLive && liveJobsQuery.isError && (
-        <ErrorBanner
-          message={
-            liveJobsQuery.error instanceof Error
-              ? liveJobsQuery.error.message
-              : 'Unable to load live jobs from /api/v1/automation/jobs/.'
-          }
-          onRetry={() => liveJobsQuery.refetch()}
-        />
+      {/* TAB 1: CONTENT REVIEW */}
+      {activeTab === 'review' && (
+        <div className="space-y-4">
+          {isLive && liveDraftsQuery.isError && (
+            <ErrorBanner
+              message={
+                liveDraftsQuery.error instanceof Error
+                  ? liveDraftsQuery.error.message
+                  : 'Unable to load content drafts from Django.'
+              }
+              onRetry={() => liveDraftsQuery.refetch()}
+            />
+          )}
+
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {(
+                [
+                  ['awaiting_review', 'Awaiting Review'],
+                  ['draft', 'Drafts'],
+                  ['approved', 'Approved'],
+                  ['rejected', 'Rejected'],
+                  ['all', 'All'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setReviewFilter(key)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg border ${
+                    reviewFilter === key
+                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  {label}
+                  <span className="ml-1.5 font-mono text-[10px] opacity-80 tabular-nums">
+                    {key === 'all'
+                      ? reviewDrafts.length
+                      : reviewDrafts.filter((d) => d.status === key).length}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Owner/Admin role required to approve, request changes, or reject drafts.
+            </p>
+          </div>
+
+          {isLive && liveDraftsQuery.isLoading ? (
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-xs text-slate-500">
+              Loading workspace drafts...
+            </div>
+          ) : filteredReviewDrafts.length === 0 ? (
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-xl p-6">
+              <EmptyState
+                icon={<FileText className="w-5 h-5" />}
+                title={
+                  reviewFilter === 'awaiting_review'
+                    ? 'No drafts awaiting review'
+                    : 'No drafts in this status'
+                }
+                description="Save a draft for review from AI Content Studio or click Send to Review Queue from Image & Reel Studio."
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {filteredReviewDrafts.map((draft) => {
+                const asset = draft.mediaAssetDetail;
+                const isBusy = reviewBusyId === draft.id;
+                const showNoteBox = noteAction?.draftId === draft.id;
+                return (
+                  <div
+                    key={draft.id}
+                    className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 flex flex-col gap-4"
+                  >
+                    <div className="flex items-start gap-4">
+                      {asset?.storage_url ? (
+                        asset.asset_type === 'video' ? (
+                          <video
+                            src={asset.storage_url}
+                            controls
+                            className="w-24 h-36 rounded-lg object-cover bg-black border border-slate-200 dark:border-slate-800 shrink-0"
+                          />
+                        ) : (
+                          <SafeImage
+                            src={asset.storage_url}
+                            alt={draft.productTitle}
+                            className="w-24 h-24 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                          />
+                        )
+                      ) : (
+                        <div className="w-24 h-24 rounded-lg bg-slate-100 dark:bg-slate-800/70 border border-dashed border-slate-300 dark:border-slate-700 flex flex-col items-center justify-center text-[10px] text-slate-400 shrink-0 gap-1">
+                          <ImageIcon className="w-5 h-5" />
+                          <span>No media</span>
+                        </div>
+                      )}
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {draft.productTitle}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                              {draft.language.toUpperCase()} · {formatIst(draft.updatedAt || draft.createdAt)}
+                              {asset ? ` · ${asset.asset_type.toUpperCase()} ${asset.width || '?'}×${asset.height || '?'}` : ''}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[11px] font-semibold capitalize shrink-0 ${
+                              draft.status === 'approved'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : draft.status === 'awaiting_review'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : draft.status === 'rejected'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {draft.status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+
+                        <p className="text-xs font-tamil text-slate-700 dark:text-slate-300 whitespace-pre-wrap line-clamp-4">
+                          {draft.shortCaption || draft.reelNarration || 'No caption text.'}
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] pt-1">
+                          {draft.language === 'ta' && (
+                            <span
+                              className={
+                                draft.validationPassed
+                                  ? 'text-emerald-600 dark:text-emerald-400 font-medium inline-flex items-center gap-1'
+                                  : 'text-rose-600 dark:text-rose-400 font-medium inline-flex items-center gap-1'
+                              }
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              {draft.validationPassed ? 'Tamil verified' : 'Tamil issues'}
+                            </span>
+                          )}
+                          <span className="text-slate-500 dark:text-slate-400">
+                            {draft.disclosure ? 'Disclosure included' : 'Disclosure missing'}
+                          </span>
+                          {draft.approvedByEmail && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              Approved by {draft.approvedByEmail}
+                            </span>
+                          )}
+                          {draft.scheduledPostsCount ? (
+                            <span className="text-blue-600 dark:text-blue-400 font-mono">
+                              {draft.scheduledPostsCount} scheduled
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {draft.reviewMetadata?.review_note && (
+                          <div className="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
+                            <span className="font-semibold">
+                              {draft.reviewMetadata.review_state === 'changes_requested'
+                                ? 'Changes requested: '
+                                : 'Review note: '}
+                            </span>
+                            {draft.reviewMetadata.review_note}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {showNoteBox && (
+                      <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2 text-xs">
+                        <label className="block font-medium text-slate-700 dark:text-slate-300">
+                          {noteAction.mode === 'reject'
+                            ? 'Rejection reason (required)'
+                            : 'Requested changes (required)'}
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={noteText}
+                          onChange={(e) => setNoteText(e.target.value)}
+                          placeholder={
+                            noteAction.mode === 'reject'
+                              ? 'Explain why this draft cannot be approved...'
+                              : 'Describe edits needed before approval...'
+                          }
+                          className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 text-xs"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNoteAction(null);
+                              setNoteText('');
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || !noteText.trim()}
+                            onClick={() => handleReviewAction(draft.id, noteAction.mode, noteText)}
+                            className={`px-3 py-1.5 font-semibold rounded-lg text-white disabled:opacity-50 ${
+                              noteAction.mode === 'reject'
+                                ? 'bg-rose-600 hover:bg-rose-500'
+                                : 'bg-amber-600 hover:bg-amber-500'
+                            }`}
+                          >
+                            {isBusy
+                              ? 'Saving...'
+                              : noteAction.mode === 'reject'
+                                ? 'Confirm Reject'
+                                : 'Send Change Request'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/70">
+                      {draft.status === 'draft' && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReviewAction(draft.id, 'submit')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-500/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Submit for Review
+                        </button>
+                      )}
+                      {draft.status !== 'approved' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleReviewAction(draft.id, 'approve')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setNoteAction({ draftId: draft.id, mode: 'changes' });
+                              setNoteText('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
+                          >
+                            Request Changes
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setNoteAction({ draftId: draft.id, mode: 'reject' });
+                              setNoteText('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={draft.status !== 'approved' || !isLive}
+                        title={
+                          draft.status !== 'approved'
+                            ? 'Approve this draft before scheduling'
+                            : 'Schedule in IST (Asia/Kolkata)'
+                        }
+                        onClick={() => setScheduleDraftTarget(draft)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        Schedule (IST)
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
+
+      {/* TAB 2: SCHEDULED POSTS */}
+      {activeTab === 'scheduled' && (
+        <div className="space-y-4">
+          {isLive && liveScheduledQuery.isError && (
+            <ErrorBanner
+              message={
+                liveScheduledQuery.error instanceof Error
+                  ? liveScheduledQuery.error.message
+                  : 'Unable to load scheduled posts.'
+              }
+              onRetry={() => liveScheduledQuery.refetch()}
+            />
+          )}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+            {!isLive ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<CalendarClock className="w-5 h-5" />}
+                  title="Sign in to view scheduled posts"
+                  description="Connect your Django workspace in Integrations to inspect persisted IST scheduled posts."
+                />
+              </div>
+            ) : liveScheduledQuery.isLoading ? (
+              <div className="p-6 text-xs text-slate-500">Loading scheduled posts...</div>
+            ) : scheduledPosts.length === 0 ? (
+              <div className="p-6">
+                <EmptyState
+                  icon={<CalendarClock className="w-5 h-5" />}
+                  title="No posts scheduled yet"
+                  description="Approve a draft in the Content Review tab and click Schedule (IST) to create a scheduled post and automation job."
+                />
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-slate-800/80">
+                    <tr>
+                      <th className="text-left font-medium px-5 py-3">Media & Product</th>
+                      <th className="text-left font-medium px-3 py-3">Channel</th>
+                      <th className="text-left font-medium px-3 py-3">Type</th>
+                      <th className="text-left font-medium px-3 py-3">Scheduled (IST)</th>
+                      <th className="text-left font-medium px-3 py-3">Status</th>
+                      <th className="text-right font-medium px-5 py-3">Safeguard</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                    {scheduledPosts.map((post) => (
+                      <tr key={post.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                        <td className="px-5 py-3.5">
+                          <div className="flex items-center gap-3 min-w-[220px]">
+                            {post.media_asset_detail?.storage_url ? (
+                              post.media_asset_detail.asset_type === 'video' ? (
+                                <span className="w-10 h-10 rounded-lg bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
+                                  <Film className="w-4 h-4" />
+                                </span>
+                              ) : (
+                                <SafeImage
+                                  src={post.media_asset_detail.storage_url}
+                                  alt={post.product_title || 'Scheduled media'}
+                                  className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                                />
+                              )
+                            ) : (
+                              <span className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center shrink-0">
+                                <ImageIcon className="w-4 h-4" />
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[260px]">
+                                {post.product_title || 'Scheduled post'}
+                              </p>
+                              <p className="text-[11px] font-tamil text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
+                                {post.draft_caption || 'No caption'}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-3 py-3.5 capitalize">{post.channel.replace('_', ' ')}</td>
+                        <td className="px-3 py-3.5 uppercase font-mono">{post.content_kind}</td>
+                        <td className="px-3 py-3.5 font-mono tabular-nums whitespace-nowrap text-emerald-600 dark:text-emerald-400">
+                          {formatIst(post.scheduled_for)}
+                        </td>
+                        <td className="px-3 py-3.5 capitalize font-semibold">{post.status}</td>
+                        <td className="px-5 py-3.5 text-right font-mono text-[11px]">
+                          {post.is_dry_run ? (
+                            <span className="text-amber-600 dark:text-amber-400">DRY_RUN</span>
+                          ) : (
+                            <span className="text-emerald-600 dark:text-emerald-400">LIVE</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: AUTOMATION JOBS */}
+      {activeTab === 'jobs' && (
+        <div className="space-y-6">
+          {isLive && liveJobsQuery.isError && (
+            <ErrorBanner
+              message={
+                liveJobsQuery.error instanceof Error
+                  ? liveJobsQuery.error.message
+                  : 'Unable to load live jobs from /api/v1/automation/jobs/.'
+              }
+              onRetry={() => liveJobsQuery.refetch()}
+            />
+          )}
 
       {/* Real Queue Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -1049,6 +1808,8 @@ export function PublishingQueueView({
           </div>
         )}
       </div>
+      </div>
+      )}
 
       {/* Job Detail Drawer */}
       <Drawer
@@ -1244,6 +2005,30 @@ export function PublishingQueueView({
           </div>
         )}
       </Drawer>
+
+      {/* IST Scheduling Modal for Approved Drafts */}
+      <SchedulePostModal
+        open={Boolean(scheduleDraftTarget)}
+        onClose={() => setScheduleDraftTarget(null)}
+        apiBaseUrl={apiBaseUrl || ''}
+        workspaceId={liveWorkspaceId}
+        productId={scheduleDraftTarget?.productId || ''}
+        productTitle={scheduleDraftTarget?.productTitle || ''}
+        draft={scheduleDraftTarget}
+        mediaAssets={workspaceAssets}
+        defaultAssetId={scheduleDraftTarget?.mediaAssetId || null}
+        defaultContentKind={
+          scheduleDraftTarget?.mediaAssetDetail?.asset_type === 'video' ? 'reel' : 'image'
+        }
+        dryRun={dryRun}
+        maxImagesPerDay={maxImagesPerDay}
+        maxReelsPerDay={maxReelsPerDay}
+        onScheduled={(msg) => {
+          setActionFeedback({ tone: 'ok', text: msg });
+          onNotify?.(msg);
+          setActiveTab('scheduled');
+        }}
+      />
     </div>
   );
 }

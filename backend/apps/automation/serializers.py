@@ -35,6 +35,10 @@ class AutomationJobSerializer(serializers.ModelSerializer):
 
 class ScheduledPostSerializer(serializers.ModelSerializer):
     product_title = serializers.CharField(source="product.title", read_only=True)
+    draft_caption = serializers.CharField(source="draft.short_caption", read_only=True, default="")
+    draft_status = serializers.CharField(source="draft.approval_status", read_only=True, default="")
+    draft_language = serializers.CharField(source="draft.language", read_only=True, default="")
+    media_asset_detail = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = ScheduledPost
@@ -44,7 +48,11 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "product",
             "product_title",
             "draft",
+            "draft_caption",
+            "draft_status",
+            "draft_language",
             "media_asset",
+            "media_asset_detail",
             "slot",
             "channel",
             "content_kind",
@@ -54,7 +62,33 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "status",
             "skip_reason",
             "is_dry_run",
+            "created_at",
+            "updated_at",
         ]
+        read_only_fields = [
+            "id",
+            "draft_caption",
+            "draft_status",
+            "draft_language",
+            "media_asset_detail",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_media_asset_detail(self, obj):
+        asset = obj.media_asset
+        if not asset:
+            return None
+        return {
+            "id": str(asset.id),
+            "asset_type": asset.asset_type,
+            "storage_url": asset.storage_url,
+            "width": asset.width,
+            "height": asset.height,
+            "duration_seconds": asset.duration_seconds,
+            "used_text_only_fallback": asset.used_text_only_fallback,
+            "verified_by_ffprobe": asset.verified_by_ffprobe,
+        }
 
 
 class PublishedPostSerializer(serializers.ModelSerializer):
