@@ -1,27 +1,130 @@
-import { useState } from 'react';
-import { Bell, CheckCircle2, Download, Printer, Server, Upload } from 'lucide-react';
-import { CommissionRecord, NotificationItem, WorkspaceConfig } from '../types';
+import { useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  Bell,
+  CheckCircle2,
+  Download,
+  Lock,
+  Printer,
+  Server,
+  Shield,
+  Sliders,
+  Upload,
+  Users,
+} from 'lucide-react';
+import {
+  AutomationJob,
+  AutomationJobRecord,
+  CommissionRecord,
+  NotificationItem,
+  Product,
+  WorkspaceConfig,
+} from '../types';
 import { downloadCsvFile, formatCurrency } from '../lib/validators';
-import { probeDjangoBackend, HealthProbeResult } from '../lib/api';
-import { PageHeader, StatCard } from './ui';
+import {
+  fetchAutomationJobs,
+  fetchWorkspaceProducts,
+  probeDjangoBackend,
+  HealthProbeResult,
+} from '../lib/api';
+import { EmptyState, PageHeader, StatCard } from './ui';
 
 interface AnalyticsProps {
   workspace: WorkspaceConfig;
+  products?: Product[];
+  jobs?: (AutomationJob | AutomationJobRecord)[];
   commissions: CommissionRecord[];
   localClicks: number;
+  liveWorkspaceId?: string | null;
   onImportCommissions: (rows: CommissionRecord[]) => void;
 }
 
-export function AnalyticsView({ workspace, commissions, localClicks, onImportCommissions }: AnalyticsProps) {
+export function AnalyticsView({
+  workspace,
+  products = [],
+  jobs = [],
+  commissions,
+  localClicks,
+  liveWorkspaceId,
+  onImportCommissions,
+}: AnalyticsProps) {
   const [importNote, setImportNote] = useState<string | null>(null);
-  const isProd = workspace.dataMode === 'production';
+  const [reportWindow, setReportWindow] = useState<'daily' | 'monthly'>('daily');
+  const isLive = Boolean(liveWorkspaceId && workspace.apiBaseUrl);
+  const isProd = workspace.dataMode === 'production' || isLive;
 
-  const pending = commissions.filter((c) => c.status === 'pending').reduce((a, b) => a + b.commissionAmount, 0);
-  const approved = commissions.filter((c) => c.status === 'approved').reduce((a, b) => a + b.commissionAmount, 0);
+  const liveProductsQuery = useQuery({
+    queryKey: ['workspace-products', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceProducts(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveJobsQuery = useQuery({
+    queryKey: ['workspace-render-jobs', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchAutomationJobs(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const activeProducts = isLive ? (liveProductsQuery.data ?? []) : products;
+  const activeJobs = isLive ? (liveJobsQuery.data ?? []) : jobs;
+
+  const pending = commissions
+    .filter((c) => c.status === 'pending')
+    .reduce((a, b) => a + b.commissionAmount, 0);
+  const approved = commissions
+    .filter((c) => c.status === 'approved')
+    .reduce((a, b) => a + b.commissionAmount, 0);
+
+  const jobMetrics = useMemo(() => {
+    const getStatus = (j: AutomationJob | AutomationJobRecord) => j.status;
+    const getType = (j: AutomationJob | AutomationJobRecord) =>
+      'job_type' in j ? j.job_type : j.jobType;
+
+    const renderJobs = activeJobs.filter((j) => getType(j).includes('render'));
+    const publishJobs = activeJobs.filter((j) => getType(j).includes('publish'));
+    const calcRate = (list: typeof activeJobs) => {
+      if (!list.length) return null;
+      const done = list.filter((j) => getStatus(j) === 'completed').length;
+      return Math.round((done / list.length) * 100);
+    };
+
+    const byStatus = ['completed', 'queued', 'running', 'failed', 'cancelled', 'awaiting_review'].map(
+      (st) => ({
+        status: st.replace(/_/g, ' '),
+        count: activeJobs.filter((j) => getStatus(j) === st).length,
+      })
+    );
+
+    return {
+      renderRate: calcRate(renderJobs),
+      renderTotal: renderJobs.length,
+      publishRate: calcRate(publishJobs),
+      publishTotal: publishJobs.length,
+      byStatus: byStatus.filter((x) => x.count > 0),
+    };
+  }, [activeJobs]);
+
+  const categoryBreakdown = useMemo(() => {
+    const map = new Map<string, number>();
+    activeProducts.forEach((p) => {
+      const k = (p.category || 'other').replace(/_/g, ' ');
+      map.set(k, (map.get(k) ?? 0) + 1);
+    });
+    return Array.from(map.entries()).map(([category, count]) => ({ category, count }));
+  }, [activeProducts]);
 
   const handleExportSafeCsv = () => {
     downloadCsvFile(
-      'affiliatepilot-commissions.csv',
+      `affiliatepilot-${reportWindow}-report.csv`,
       ['Transaction ID', 'Network', 'Product', 'Order Value', 'Commission', 'Currency', 'Status', 'Date'],
       commissions.map((c) => [
         c.transactionId,
@@ -79,9 +182,25 @@ export function AnalyticsView({ workspace, commissions, localClicks, onImportCom
     <div className="space-y-6">
       <PageHeader
         title="Analytics & Reports"
-        subtitle="Distinguishes locally measured outbound clicks from merchant-reported conversions and commissions."
+        subtitle="Real workspace metrics separating outbound clicks from merchant-reported conversions. Unavailable integrations stay honestly empty."
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center p-1 bg-slate-100 dark:bg-[#060D1A] rounded-lg">
+              {(['daily', 'monthly'] as const).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setReportWindow(w)}
+                  className={`px-3 py-1 text-xs font-medium capitalize rounded-md ${
+                    reportWindow === w
+                      ? 'bg-white dark:bg-[#0C1527] text-slate-900 dark:text-slate-100 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {w}
+                </button>
+              ))}
+            </div>
             <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">
               <Upload className="w-3.5 h-3.5" />
               Import CSV
@@ -89,11 +208,11 @@ export function AnalyticsView({ workspace, commissions, localClicks, onImportCom
             </label>
             <button onClick={handleExportSafeCsv} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">
               <Download className="w-3.5 h-3.5" />
-              Safe CSV
+              Export CSV
             </button>
             <button onClick={() => window.print()} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 whitespace-nowrap">
               <Printer className="w-3.5 h-3.5" />
-              PDF Report
+              Print Report
             </button>
           </div>
         }
@@ -102,39 +221,123 @@ export function AnalyticsView({ workspace, commissions, localClicks, onImportCom
       {importNote && <p className="text-xs text-emerald-600 dark:text-emerald-400">{importNote}</p>}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard label="Local outbound clicks" value={localClicks} subtext="Never counted as purchases" />
-        <StatCard label="Merchant reported clicks" value={isProd ? 'Unavailable' : 42} subtext="From reporting API/CSV" />
-        <StatCard label="Pending commissions" value={isProd ? 'Unavailable' : formatCurrency(pending)} tone="amber" />
-        <StatCard label="Approved commissions" value={isProd ? 'Unavailable' : formatCurrency(approved)} tone="emerald" />
+        <StatCard label="Local outbound clicks" value={localClicks} sub="Tracked storefront clicks" />
+        <StatCard
+          label="Rendering success rate"
+          value={jobMetrics.renderRate === null ? 'No jobs' : `${jobMetrics.renderRate}%`}
+          sub={`${jobMetrics.renderTotal} render job(s)`}
+          tone="blue"
+        />
+        <StatCard
+          label="Publishing success rate"
+          value={jobMetrics.publishRate === null ? 'No jobs' : `${jobMetrics.publishRate}%`}
+          sub={`${jobMetrics.publishTotal} publish job(s)`}
+          tone="violet"
+        />
+        <StatCard
+          label="Approved commissions"
+          value={isProd && commissions.length === 0 ? 'Unavailable' : formatCurrency(approved)}
+          sub={isProd && commissions.length === 0 ? 'Import merchant CSV' : `${formatCurrency(pending)} pending`}
+          tone="emerald"
+        />
       </div>
 
-      <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
-              <tr>
-                <th className="text-left font-medium px-6 py-3">Transaction ID</th>
-                <th className="text-left font-medium px-4 py-3">Network</th>
-                <th className="text-left font-medium px-4 py-3">Status</th>
-                <th className="text-right font-medium px-4 py-3">Order value</th>
-                <th className="text-right font-medium px-6 py-3">Commission</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
-              {commissions.map((rec) => (
-                <tr key={rec.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                  <td className="px-6 py-3.5 font-mono text-xs">{rec.transactionId}</td>
-                  <td className="px-4 py-3.5 text-xs text-slate-500">{rec.networkName}</td>
-                  <td className="px-4 py-3.5 text-xs capitalize">{rec.status}</td>
-                  <td className="px-4 py-3.5 text-right font-mono tabular-nums">{formatCurrency(rec.orderValue, rec.currency)}</td>
-                  <td className="px-6 py-3.5 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                    {formatCurrency(rec.commissionAmount, rec.currency)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold">Automation Job Outcomes</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Real job counts grouped by execution status.</p>
+          </div>
+          {jobMetrics.byStatus.length === 0 ? (
+            <EmptyState
+              title="No execution data yet"
+              description="Run an image render, Reel showcase, or verification job to populate live success rates."
+            />
+          ) : (
+            <div className="h-60">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={jobMetrics.byStatus}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
+                  <XAxis dataKey="status" tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                  <Tooltip />
+                  <Bar dataKey="count" fill="#2563EB" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
+
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold">Catalog Distribution by Category</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Actual products stored in this workspace.</p>
+          </div>
+          {categoryBreakdown.length === 0 ? (
+            <EmptyState
+              title="No catalog products yet"
+              description="Add verified products in Product Catalog or import a CSV to analyze category balance."
+            />
+          ) : (
+            <div className="h-60">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={categoryBreakdown}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
+                  <XAxis dataKey="category" tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#94A3B8' }} />
+                  <Tooltip />
+                  <Bar dataKey="count" fill="#10B981" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Commission Ledger Table */}
+      <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold">Merchant-Reported Commissions</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Instagram insights and affiliate payouts require live reporting API or CSV upload.</p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-400">{commissions.length} record(s)</span>
+        </div>
+        {commissions.length === 0 ? (
+          <div className="p-8">
+            <EmptyState
+              title="No commission records imported"
+              description="Upload a merchant reporting CSV with columns transaction_id, commission_amount, and status to track verified payouts."
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
+                <tr>
+                  <th className="text-left font-medium px-6 py-3">Transaction ID</th>
+                  <th className="text-left font-medium px-4 py-3">Network</th>
+                  <th className="text-left font-medium px-4 py-3">Status</th>
+                  <th className="text-right font-medium px-4 py-3">Order value</th>
+                  <th className="text-right font-medium px-6 py-3">Commission</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                {commissions.map((rec) => (
+                  <tr key={rec.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                    <td className="px-6 py-3.5 font-mono text-xs">{rec.transactionId}</td>
+                    <td className="px-4 py-3.5 text-xs text-slate-500">{rec.networkName}</td>
+                    <td className="px-4 py-3.5 text-xs capitalize">{rec.status}</td>
+                    <td className="px-4 py-3.5 text-right font-mono tabular-nums">{formatCurrency(rec.orderValue, rec.currency)}</td>
+                    <td className="px-6 py-3.5 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      {formatCurrency(rec.commissionAmount, rec.currency)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -145,9 +348,11 @@ export { IntegrationsView } from './IntegrationsView';
 export function NotificationsView({
   notifications,
   onMarkAllRead,
+  onMarkRead,
 }: {
   notifications: NotificationItem[];
   onMarkAllRead: () => void;
+  onMarkRead?: (id: string) => void;
 }) {
   return (
     <div className="space-y-6">
@@ -161,34 +366,63 @@ export function NotificationsView({
         }
       />
       <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl divide-y divide-slate-200 dark:divide-slate-800/60">
-        {notifications.map((n) => (
-          <div key={n.id} className={`p-5 flex items-start justify-between gap-4 ${!n.read ? 'bg-blue-500/[0.04]' : ''}`}>
-            <div className="flex gap-3">
-              <Bell className={`w-4 h-4 mt-0.5 shrink-0 ${n.severity === 'error' ? 'text-rose-500' : n.severity === 'warning' ? 'text-amber-500' : 'text-emerald-500'}`} />
-              <div>
-                <p className="text-sm font-semibold">{n.title}</p>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">{n.message}</p>
-              </div>
-            </div>
-            <span className="text-xs text-slate-400 whitespace-nowrap">{n.createdAt}</span>
+        {notifications.length === 0 ? (
+          <div className="p-8">
+            <EmptyState title="All caught up" description="No workspace alerts or notifications have been logged." />
           </div>
-        ))}
+        ) : (
+          notifications.map((n) => (
+            <div
+              key={n.id}
+              onClick={() => {
+                if (!n.read && onMarkRead) onMarkRead(n.id);
+              }}
+              role={!n.read && onMarkRead ? 'button' : undefined}
+              tabIndex={!n.read && onMarkRead ? 0 : undefined}
+              onKeyDown={(e) => {
+                if (!n.read && onMarkRead && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  onMarkRead(n.id);
+                }
+              }}
+              className={`p-5 flex items-start justify-between gap-4 transition-colors ${
+                !n.read ? 'bg-blue-500/[0.04] hover:bg-blue-500/[0.08] cursor-pointer' : ''
+              }`}
+            >
+              <div className="flex gap-3">
+                <Bell className={`w-4 h-4 mt-0.5 shrink-0 ${n.severity === 'error' ? 'text-rose-500' : n.severity === 'warning' ? 'text-amber-500' : 'text-emerald-500'}`} />
+                <div>
+                  <p className="text-sm font-semibold">{n.title}</p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">{n.message}</p>
+                </div>
+              </div>
+              <span className="text-xs text-slate-400 whitespace-nowrap">{n.createdAt}</span>
+            </div>
+          ))
+        )}
       </div>
     </div>
   );
 }
+
+type SettingsTab = 'profile' | 'security' | 'limits' | 'automation';
 
 export function SettingsView({
   workspace,
   onUpdateWorkspace,
   darkMode,
   onToggleDarkMode,
+  signedInEmail,
+  onNotify,
 }: {
   workspace: WorkspaceConfig;
   onUpdateWorkspace: (patch: Partial<WorkspaceConfig>) => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  signedInEmail?: string | null;
+  onNotify?: (msg: string) => void;
 }) {
+  const [tab, setTab] = useState<SettingsTab>('profile');
   const [probeResult, setProbeResult] = useState<HealthProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
 
@@ -197,43 +431,189 @@ export function SettingsView({
     const result = await probeDjangoBackend(workspace.apiBaseUrl);
     setProbeResult(result);
     setProbing(false);
+    onNotify?.(result.reachable ? 'Django API connection verified.' : 'Django API unreachable.');
   };
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Settings"
-        subtitle="Workspace branding, data-mode separation, theme preference, and Django API connectivity."
+        title="Settings & Account"
+        subtitle="Workspace profile, brand kit, security safeguards, team RBAC, publishing quotas, and Django backend connectivity."
       />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
-          <h2 className="text-base font-semibold">Workspace & Storefront Branding</h2>
-          <div>
-            <label className="block text-xs text-slate-500 mb-1">Storefront name</label>
-            <input
-              value={workspace.brandKit.storeName}
-              onChange={(e) => onUpdateWorkspace({ brandKit: { ...workspace.brandKit, storeName: e.target.value } })}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-            />
+      <div className="flex flex-wrap gap-1 p-1 bg-slate-100 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl w-fit">
+        {([
+          ['profile', 'Workspace & Brand', Sliders],
+          ['security', 'Security & Team', Users],
+          ['limits', 'Limits & AI', Shield],
+          ['automation', 'Backend & Mode', Server],
+        ] as const).map(([key, label, Icon]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+              tab === key
+                ? 'bg-white dark:bg-[#16223A] text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'profile' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-semibold">Workspace & Storefront Brand Kit</h2>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Storefront name</label>
+              <input
+                value={workspace.brandKit.storeName}
+                onChange={(e) => onUpdateWorkspace({ brandKit: { ...workspace.brandKit, storeName: e.target.value } })}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Tagline</label>
+              <input
+                value={workspace.brandKit.tagline}
+                onChange={(e) => onUpdateWorkspace({ brandKit: { ...workspace.brandKit, tagline: e.target.value } })}
+                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Primary brand accent</label>
+                <input
+                  type="color"
+                  value={workspace.brandKit.primaryColor || '#10B981'}
+                  onChange={(e) => onUpdateWorkspace({ brandKit: { ...workspace.brandKit, primaryColor: e.target.value } })}
+                  className="h-9 w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Default appearance</label>
+                <button
+                  type="button"
+                  onClick={onToggleDarkMode}
+                  className="w-full h-9 px-3 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {darkMode ? 'Dark Mode Active' : 'Light Mode Active'}
+                </button>
+              </div>
+            </div>
           </div>
-          <div>
-            <label className="block text-xs text-slate-500 mb-1">Tagline</label>
-            <input
-              value={workspace.brandKit.tagline}
-              onChange={(e) => onUpdateWorkspace({ brandKit: { ...workspace.brandKit, tagline: e.target.value } })}
-              className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-            />
-          </div>
-          <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800/80">
-            <span className="text-sm">Appearance theme</span>
-            <button onClick={onToggleDarkMode} className="px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700">
-              Switch to {darkMode ? 'Light' : 'Dark'} Mode
-            </button>
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-semibold">Mandatory Affiliate Disclosures</h2>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">English disclosure</label>
+              <textarea
+                rows={3}
+                value={workspace.disclosureEn}
+                onChange={(e) => onUpdateWorkspace({ disclosureEn: e.target.value })}
+                className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Tamil disclosure (தமிழ்)</label>
+              <textarea
+                rows={3}
+                value={workspace.disclosureTa}
+                onChange={(e) => onUpdateWorkspace({ disclosureTa: e.target.value })}
+                className="w-full px-3 py-2 text-xs font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
           </div>
         </div>
+      )}
 
-        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+      {tab === 'security' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-500" />
+              <h2 className="text-base font-semibold">Account Session & Encryption</h2>
+            </div>
+            <div className="space-y-2 text-xs text-slate-600 dark:text-slate-400">
+              <p>Signed-in session: <span className="font-mono text-slate-900 dark:text-slate-100">{signedInEmail || 'Preview mode (not signed in)'}</span></p>
+              <p>Authentication: Short-lived JWT with workspace-scoped queries.</p>
+              <p>Secrets protection: OAuth tokens and affiliate API keys remain Fernet-encrypted on Django.</p>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
+            <h2 className="text-base font-semibold">Workspace RBAC Permissions</h2>
+            <table className="w-full text-xs">
+              <thead className="text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="text-left py-2">Role</th>
+                  <th className="text-left py-2">Allowed actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
+                <tr><td className="py-2 font-semibold">Owner / Admin</td><td className="py-2 text-slate-500">Integrations, Telegram config, team, approvals, publishing controls</td></tr>
+                <tr><td className="py-2 font-semibold">Editor</td><td className="py-2 text-slate-500">Products, drafts, renders, queue retry/cancel/reconcile</td></tr>
+                <tr><td className="py-2 font-semibold">Viewer</td><td className="py-2 text-slate-500">Read-only access to catalog, queue, and reports</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'limits' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-semibold">Daily Publishing Quotas & AI Defaults</h2>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Max images / day</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={6}
+                  value={workspace.maxImagesPerDay}
+                  onChange={(e) => onUpdateWorkspace({ maxImagesPerDay: Math.max(0, Math.min(6, Number(e.target.value))) })}
+                  className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Max Reels / day</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={2}
+                  value={workspace.maxReelsPerDay}
+                  onChange={(e) => onUpdateWorkspace({ maxReelsPerDay: Math.max(0, Math.min(2, Number(e.target.value))) })}
+                  className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                />
+              </div>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Music-only Reels remain the default with zero TTS API calls unless narration mode is explicitly enabled per Reel.
+            </p>
+          </div>
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
+            <h2 className="text-base font-semibold">Active Server Safeguards (Read-only)</h2>
+            <ul className="space-y-2 text-xs font-mono">
+              <li className="flex justify-between"><span>DRY_RUN</span><span className="text-emerald-600 dark:text-emerald-400">true</span></li>
+              <li className="flex justify-between"><span>ALLOW_LIVE_PUBLISHING</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
+              <li className="flex justify-between"><span>ENABLE_SCHEDULED_LIVE_PUBLISHING</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
+              <li className="flex justify-between"><span>AUTOMATION_ENABLED</span><span className="text-amber-600 dark:text-amber-400">false</span></li>
+            </ul>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+              Publishing safeguards are enforced server-side on Django and cannot be bypassed from the browser.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'automation' && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4 max-w-2xl">
           <div className="flex items-center gap-2">
             <Server className="w-4 h-4 text-blue-500" />
             <h2 className="text-base font-semibold">Django Backend Connection</h2>
@@ -246,7 +626,7 @@ export function SettingsView({
               className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
             />
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button onClick={testBackend} disabled={probing} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-60">
               {probing ? 'Checking...' : 'Test Connection'}
             </button>
@@ -271,7 +651,7 @@ export function SettingsView({
             </div>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

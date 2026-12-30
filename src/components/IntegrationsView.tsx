@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  Cpu,
   ExternalLink,
   Image as ImageIcon,
   Instagram,
@@ -13,6 +15,7 @@ import {
   Share2,
   ShieldCheck,
   Unplug,
+  Workflow,
   XCircle,
 } from 'lucide-react';
 import {
@@ -1168,6 +1171,60 @@ export function IntegrationsView({
                 Uses server-side <code className="font-mono">TELEGRAM_BOT_TOKEN</code> by default. Bot tokens are never sent to or shown in the browser.
               </p>
             </form>
+          </section>
+
+          {/* Infrastructure & AI Workers Readiness Cards */}
+          <section className="lg:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-5">
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Cpu className="w-4 h-4 text-violet-500 shrink-0" />
+                  <h3 className="text-sm font-semibold">Gemini AI</h3>
+                </div>
+                <StatusLabel tone="slate">Server-managed</StatusLabel>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Draft generation and Tamil validation execute strictly server-side using Django{' '}
+                <code className="font-mono text-[11px]">GEMINI_API_KEY</code>. Keys are never exposed to the browser.
+              </p>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400">
+                Anti-fabrication rules enforced before approval
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Workflow className="w-4 h-4 text-blue-500 shrink-0" />
+                  <h3 className="text-sm font-semibold">GitHub Actions</h3>
+                </div>
+                <StatusLabel tone="emerald">Worker pipeline</StatusLabel>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Executes Pillow/RAQM image renders and FFmpeg 1080×1920 H.264/AAC music-only Reel showcase jobs,
+                then uploads verified assets to Cloudinary.
+              </p>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400">
+                Workflows: image-render.yml · video-render.yml
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Clock className="w-4 h-4 text-emerald-500 shrink-0" />
+                  <h3 className="text-sm font-semibold">Cloudflare Scheduler</h3>
+                </div>
+                <StatusLabel tone="amber">Safeguarded</StatusLabel>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Triggers periodic worker ticks and daily IST summary schedules. Automated live publishing stays
+                locked while <code className="font-mono text-[11px]">DRY_RUN=true</code>.
+              </p>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400">
+                Timezone: Asia/Kolkata (IST) · 22:00 summary
+              </div>
+            </div>
           </section>
         </div>
       )}

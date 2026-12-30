@@ -1,13 +1,28 @@
 import json
+from django.http import HttpResponseRedirect
 from django.utils import timezone
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.models import BrandKit, Workspace
-from apps.core.permissions import IsWorkspaceMember
+from apps.accounts.models import AuditLog, BrandKit, Workspace
+from apps.core.permissions import IsWorkspaceMember, ROLE_RANK, get_workspace_role
+from apps.core.security import validate_safe_external_url
 from .connectors.registry import get_connector
+from .discovery import (
+    compute_next_discovery_ist,
+    ensure_trackable_affiliate_link,
+    exclude_expired_and_unavailable,
+    find_workspace_duplicate_groups,
+    get_discovery_sources_status,
+    get_import_history,
+    get_workspace_scoring_config,
+    record_outbound_click,
+    save_workspace_scoring_config,
+    score_product_eligibility,
+    select_daily_content_plan,
+)
 from .models import AffiliateAccount, AffiliateLink, AffiliateNetwork, Product, ProductPriceHistory
 from .serializers import (
     AffiliateAccountSerializer,
@@ -16,6 +31,25 @@ from .serializers import (
     ProductSerializer,
 )
 from .services import import_products_from_csv
+
+
+def _resolve_member_workspace(request, workspace_id: str | None, *, min_role: str = "viewer"):
+    if not workspace_id:
+        return None, Response({"detail": "Active workspace ID is required."}, status=status.HTTP_400_BAD_REQUEST)
+    workspace = Workspace.objects.filter(
+        id=workspace_id,
+        memberships__user=request.user,
+        memberships__is_active=True,
+    ).first()
+    if not workspace:
+        return None, Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+    role = get_workspace_role(request.user, str(workspace.id))
+    if not role or ROLE_RANK.get(role, 0) < ROLE_RANK[min_role]:
+        return None, Response(
+            {"detail": f"{min_role.title()} role or higher is required for this action."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return workspace, None
 
 
 class AffiliateNetworkViewSet(viewsets.ReadOnlyModelViewSet):
@@ -94,8 +128,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         return qs.order_by("-created_at")
 
     def _require_editor(self, request, workspace_id: str, message: str | None = None):
-        from apps.core.permissions import ROLE_RANK, get_workspace_role
-
         role = get_workspace_role(request.user, workspace_id)
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
             return Response(
@@ -106,7 +138,6 @@ class ProductViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         from rest_framework.exceptions import PermissionDenied, ValidationError
-        from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         workspace = serializer.validated_data.get("workspace")
         if not workspace:
@@ -115,11 +146,15 @@ class ProductViewSet(viewsets.ModelViewSet):
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
             raise PermissionDenied("Editor, admin, or owner role is required to create products.")
         # Allowed regardless of DRY_RUN or workspace.global_pause (publishing safeguards do not block catalog CRUD).
-        serializer.save()
+        product = serializer.save()
+        # Automatically maintain a trackable storefront affiliate link with tracking param preservation
+        try:
+            ensure_trackable_affiliate_link(workspace, product)
+        except Exception:
+            pass
 
     def perform_update(self, serializer):
         from rest_framework.exceptions import PermissionDenied
-        from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         instance = serializer.instance
         target_workspace = serializer.validated_data.get("workspace") or instance.workspace
@@ -128,11 +163,14 @@ class ProductViewSet(viewsets.ModelViewSet):
         role = get_workspace_role(self.request.user, str(instance.workspace_id))
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
             raise PermissionDenied("Editor, admin, or owner role is required to update products.")
-        serializer.save()
+        product = serializer.save()
+        try:
+            ensure_trackable_affiliate_link(product.workspace, product)
+        except Exception:
+            pass
 
     def perform_destroy(self, instance):
         from rest_framework.exceptions import PermissionDenied
-        from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         role = get_workspace_role(self.request.user, str(instance.workspace_id))
         if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
@@ -175,7 +213,6 @@ class ProductViewSet(viewsets.ModelViewSet):
         import tempfile
         from pathlib import Path
         from PIL import Image
-        from apps.accounts.models import AuditLog
         from apps.content.models import MediaAsset
         from apps.core.security import sanitize_error_message
         from apps.media_pipeline.cloudinary_storage import upload_media_asset
@@ -365,6 +402,11 @@ class ProductViewSet(viewsets.ModelViewSet):
         workspace_id = request.data.get("workspace")
         csv_file = request.FILES.get("file")
         network_slug = request.data.get("network_slug", "custom")
+        skip_duplicates = str(request.data.get("skip_duplicates", "true")).strip().lower() not in (
+            "0",
+            "false",
+            "no",
+        )
         if not workspace_id or not csv_file:
             return Response(
                 {"detail": "Both workspace and CSV file are required."},
@@ -384,7 +426,13 @@ class ProductViewSet(viewsets.ModelViewSet):
             slug=network_slug, defaults={"name": network_slug.title()}
         )
         try:
-            summary = import_products_from_csv(workspace, csv_file, network)
+            summary = import_products_from_csv(
+                workspace,
+                csv_file,
+                network,
+                actor=request.user,
+                skip_duplicates=skip_duplicates,
+            )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(summary, status=status.HTTP_201_CREATED)
@@ -395,10 +443,251 @@ class AffiliateLinkViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
 
     def get_queryset(self):
-        return AffiliateLink.objects.filter(
+        qs = AffiliateLink.objects.filter(
             workspace__memberships__user=self.request.user,
             workspace__memberships__is_active=True,
         ).select_related("product", "network").distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        return qs.order_by("-created_at")
+
+    @action(detail=False, methods=["post"], url_path="generate")
+    def generate(self, request):
+        workspace_id = request.data.get("workspace")
+        product_id = request.data.get("product")
+        partner_tag = request.data.get("partner_tag")
+        override_url = request.data.get("destination_url")
+        workspace, err = _resolve_member_workspace(request, workspace_id, min_role="editor")
+        if err:
+            return err
+        product = Product.objects.filter(id=product_id, workspace=workspace).select_related("network").first()
+        if not product:
+            return Response({"detail": "Product not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            link, meta = ensure_trackable_affiliate_link(
+                workspace,
+                product,
+                source_url_override=override_url,
+                partner_tag_override=partner_tag,
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="affiliate_link.generated",
+            resource_type="AffiliateLink",
+            resource_id=str(link.id),
+            summary=f"Generated trackable link '{link.short_code}' for '{product.title[:60]}'.",
+            metadata={"applied_tag": meta["applied_tag"], "tracking_param": meta["tracking_param"]},
+        )
+        return Response(
+            {
+                "link": AffiliateLinkSerializer(link).data,
+                "validation": meta,
+                "trackable_path": f"/api/v1/commerce/r/{link.short_code}/",
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class DiscoveryOverviewView(APIView):
+    """Workspace-scoped discovery dashboard: sources, scores, recommendations, duplicates, import history."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        workspace_id = request.query_params.get("workspace")
+        category = (request.query_params.get("category") or "").strip()
+        workspace, err = _resolve_member_workspace(request, workspace_id, min_role="viewer")
+        if err:
+            return err
+
+        scoring_config = get_workspace_scoring_config(workspace)
+        qs = (
+            Product.objects.filter(workspace=workspace)
+            .select_related("network", "account")
+            .prefetch_related("media_items", "price_history")
+            .order_by("-created_at")
+        )
+        all_products = list(qs)
+        active_links = {
+            str(lnk.product_id): lnk
+            for lnk in AffiliateLink.objects.filter(workspace=workspace, is_active=True)
+        }
+        filtered_products = [p for p in all_products if not category or p.category == category]
+
+        scored_items = []
+        for p in filtered_products:
+            pid = str(p.id)
+            link = active_links.get(pid)
+            eval_res = score_product_eligibility(
+                p,
+                scoring_config,
+                has_active_link=bool(link),
+            )
+            scored_items.append(
+                {
+                    "id": pid,
+                    "title": p.title,
+                    "merchant": p.merchant,
+                    "category": p.category,
+                    "status": p.status,
+                    "availability": p.availability,
+                    "network_name": p.network.name if p.network_id else "Manual Entry",
+                    "public_price_display": p.public_price_display,
+                    "affiliate_url": p.affiliate_url,
+                    "short_code": link.short_code if link else None,
+                    "click_count_local": link.click_count_local if link else 0,
+                    "image_url": next(
+                        (m.image_url for m in p.media_items.all() if m.can_use_in_render),
+                        None,
+                    ),
+                    "eligibility": eval_res,
+                }
+            )
+
+        scored_items.sort(key=lambda r: r["eligibility"]["score"], reverse=True)
+        recommended = [item for item in scored_items if item["eligibility"]["eligible"]][:8]
+        duplicates = find_workspace_duplicate_groups(all_products)
+        daily_plan = select_daily_content_plan(workspace, config=scoring_config)
+
+        return Response(
+            {
+                "workspace_id": str(workspace.id),
+                "sources": get_discovery_sources_status(workspace),
+                "scoring_config": scoring_config,
+                "scored_products": scored_items,
+                "recommended_products": recommended,
+                "duplicate_groups": duplicates,
+                "duplicate_count": sum(g["count"] - 1 for g in duplicates),
+                "import_history": get_import_history(workspace),
+                "daily_plan": daily_plan,
+                "next_discovery_at_ist": compute_next_discovery_ist(),
+                "safeguards": {
+                    "amazon_scraping_blocked": True,
+                    "no_fabricated_data": True,
+                    "no_auto_live_publish": True,
+                },
+            }
+        )
+
+
+class DiscoveryScoringConfigView(APIView):
+    """Read or update workspace-specific configurable product selection scoring weights."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        workspace, err = _resolve_member_workspace(request, request.query_params.get("workspace"), min_role="viewer")
+        if err:
+            return err
+        return Response(get_workspace_scoring_config(workspace))
+
+    def post(self, request):
+        workspace, err = _resolve_member_workspace(request, request.data.get("workspace"), min_role="editor")
+        if err:
+            return err
+        updated = save_workspace_scoring_config(workspace, request.data)
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="product.scoring.updated",
+            resource_type="Workspace",
+            resource_id=str(workspace.id),
+            summary="Updated configurable product discovery scoring weights.",
+            metadata={"min_eligibility_score": updated["min_eligibility_score"]},
+        )
+        return Response(updated)
+
+
+class DiscoveryRunView(APIView):
+    """Run safe discovery maintenance: exclude expired/out-of-stock offers, detect duplicates, compute daily plan."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        workspace, err = _resolve_member_workspace(request, request.data.get("workspace"), min_role="editor")
+        if err:
+            return err
+
+        exclusions = exclude_expired_and_unavailable(workspace, dry_run=False)
+        all_products = list(Product.objects.filter(workspace=workspace))
+        duplicates = find_workspace_duplicate_groups(all_products)
+        plan = select_daily_content_plan(workspace)
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="product.discovery.run",
+            resource_type="Workspace",
+            resource_id=str(workspace.id),
+            summary=(
+                f"Discovery check completed: {exclusions['expired_excluded']} expired, "
+                f"{exclusions['unavailable_excluded']} unavailable excluded, "
+                f"{len(plan['selected_images'])} image + {len(plan['selected_reels'])} music-only Reel candidates selected."
+            ),
+            metadata={
+                **exclusions,
+                "duplicate_groups": len(duplicates),
+                "selected_images": len(plan["selected_images"]),
+                "selected_reels": len(plan["selected_reels"]),
+            },
+        )
+        return Response(
+            {
+                "exclusions": exclusions,
+                "duplicate_groups": duplicates,
+                "daily_plan": plan,
+                "next_discovery_at_ist": compute_next_discovery_ist(),
+            }
+        )
+
+
+class DailySelectionPlanView(APIView):
+    """Return the automated daily 6-image + 2-music-only-Reel product selection plan."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        workspace, err = _resolve_member_workspace(request, request.query_params.get("workspace"), min_role="viewer")
+        if err:
+            return err
+        return Response(select_daily_content_plan(workspace))
+
+
+class TrackableAffiliateRedirectView(APIView):
+    """Public redirect recording a real ClickEvent before forwarding to a validated affiliate URL."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request, short_code: str):
+        channel = (request.query_params.get("ch") or "storefront")[:32]
+        referrer = request.META.get("HTTP_REFERER", "")[:240]
+        result = record_outbound_click(short_code, source_channel=channel, referrer=referrer)
+        if not result:
+            return Response({"detail": "Affiliate link not found or inactive."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            safe_dest = validate_safe_external_url(result["destination_url"], resolve_dns=False)
+        except ValueError:
+            return Response({"detail": "Destination URL failed safety validation."}, status=status.HTTP_400_BAD_REQUEST)
+        return HttpResponseRedirect(safe_dest)
+
+
+class RecordAffiliateClickView(APIView):
+    """CORS-friendly POST endpoint recording real outbound storefront clicks without leaving SPA."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request, short_code: str):
+        channel = str(request.data.get("source_channel") or "storefront")[:32]
+        referrer = str(request.data.get("referrer") or request.META.get("HTTP_REFERER", ""))[:240]
+        result = record_outbound_click(short_code, source_channel=channel, referrer=referrer)
+        if not result:
+            return Response({"detail": "Affiliate link not found or inactive."}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"ok": True, **result})
 
 
 class PublicStorefrontView(APIView):
@@ -418,9 +707,14 @@ class PublicStorefrontView(APIView):
             .select_related("network", "account")
             .prefetch_related("media_items", "price_history")[:60]
         )
+        links_map = {
+            str(lnk.product_id): lnk
+            for lnk in AffiliateLink.objects.filter(workspace=workspace, is_active=True)
+        }
         serialized_products = []
         for p in products:
             price_restricted = p.is_amazon_product and not p.is_price_authorized
+            link = links_map.get(str(p.id))
             serialized_products.append(
                 {
                     "id": str(p.id),
@@ -443,6 +737,8 @@ class PublicStorefrontView(APIView):
                     "currency": p.currency,
                     "availability": p.availability,
                     "affiliate_url": p.affiliate_url,
+                    "short_code": link.short_code if link else None,
+                    "trackable_url": f"/api/v1/commerce/r/{link.short_code}/" if link else None,
                     "verified_at": p.verified_at.isoformat() if p.verified_at else None,
                     "offer_expires_at": p.offer_expires_at.isoformat() if p.offer_expires_at else None,
                     "image_url": next(

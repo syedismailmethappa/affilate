@@ -1,4 +1,4 @@
-"""Product CSV import, price verification, and automated candidate selection."""
+"""Product CSV import, duplicate skipping, tracking preservation, and automated candidate selection."""
 from __future__ import annotations
 
 import csv
@@ -7,17 +7,29 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from apps.accounts.models import AuditLog
 from apps.core.security import validate_safe_external_url
+from .discovery import (
+    find_duplicate_match,
+    resolve_workspace_partner_tag,
+    validate_and_apply_tracking,
+)
 from .models import AffiliateLink, AffiliateNetwork, Product, ProductMedia, ProductPriceHistory
 
 
 REQUIRED_CSV_COLUMNS = {"title", "merchant", "current_price", "source_url", "affiliate_url"}
 
 
-def import_products_from_csv(workspace, file_obj, default_network: AffiliateNetwork) -> dict[str, Any]:
+def import_products_from_csv(
+    workspace,
+    file_obj,
+    default_network: AffiliateNetwork,
+    *,
+    actor=None,
+    skip_duplicates: bool = True,
+) -> dict[str, Any]:
     """Parse and safely import products from an uploaded UTF-8 CSV file."""
     raw = file_obj.read()
     text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else str(raw)
@@ -28,13 +40,39 @@ def import_products_from_csv(workspace, file_obj, default_network: AffiliateNetw
         raise ValueError(f"Missing required CSV columns: {', '.join(sorted(missing))}")
 
     created = 0
+    duplicates_skipped: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    filename = getattr(file_obj, "name", "upload.csv") or "upload.csv"
 
     for row_idx, row in enumerate(reader, start=2):
         norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
         try:
             source_url = validate_safe_external_url(norm["source_url"], resolve_dns=False)
-            affiliate_url = validate_safe_external_url(norm["affiliate_url"], resolve_dns=False)
+            net_slug = norm.get("network_slug", "")
+            network = (
+                AffiliateNetwork.objects.filter(slug=net_slug).first() if net_slug else default_network
+            ) or default_network
+
+            partner_tag = resolve_workspace_partner_tag(workspace, network)
+            link_check = validate_and_apply_tracking(
+                norm["affiliate_url"],
+                partner_tag=partner_tag,
+                network_slug=network.slug,
+            )
+            affiliate_url = link_check["url"]
+
+            if skip_duplicates:
+                dup = find_duplicate_match(
+                    workspace,
+                    title=norm["title"],
+                    merchant=norm["merchant"],
+                    source_url=source_url,
+                    external_sku=norm.get("external_sku", ""),
+                )
+                if dup:
+                    duplicates_skipped.append({"row": row_idx, "title": norm["title"], **dup})
+                    continue
+
             price = Decimal(norm["current_price"].replace(",", ""))
             if price <= 0:
                 raise ValueError("Price must be positive.")
@@ -49,11 +87,6 @@ def import_products_from_csv(workspace, file_obj, default_network: AffiliateNetw
                         orig_verified = norm.get("original_price_verified", "").lower() in ("true", "1", "yes")
                 except InvalidOperation:
                     pass
-
-            net_slug = norm.get("network_slug", "")
-            network = (
-                AffiliateNetwork.objects.filter(slug=net_slug).first() if net_slug else default_network
-            ) or default_network
 
             expires_at = parse_datetime(norm["offer_expires_at"]) if norm.get("offer_expires_at") else None
 
@@ -101,7 +134,7 @@ def import_products_from_csv(workspace, file_obj, default_network: AffiliateNetw
                 workspace=workspace,
                 product=product,
                 network=network,
-                short_code=f"p-{uuid.uuid4().hex[:10]}",
+                short_code=f"ap-{uuid.uuid4().hex[:10]}",
                 destination_url=affiliate_url,
                 preserves_tracking_params=True,
             )
@@ -109,7 +142,31 @@ def import_products_from_csv(workspace, file_obj, default_network: AffiliateNetw
         except Exception as exc:
             errors.append({"row": row_idx, "error": str(exc)})
 
-    return {"created": created, "errors": errors}
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action="product.csv_imported",
+        resource_type="Product",
+        resource_id="",
+        summary=(
+            f"CSV import '{filename}': {created} created, "
+            f"{len(duplicates_skipped)} duplicate(s) skipped, {len(errors)} error(s)."
+        ),
+        metadata={
+            "filename": str(filename)[:180],
+            "created": created,
+            "duplicates_skipped": len(duplicates_skipped),
+            "error_count": len(errors),
+            "network_slug": default_network.slug,
+        },
+    )
+
+    return {
+        "created": created,
+        "duplicates_skipped": len(duplicates_skipped),
+        "duplicates": duplicates_skipped[:25],
+        "errors": errors,
+    }
 
 
 def select_eligible_candidate(workspace, exclude_product_ids: set | None = None) -> tuple[Product | None, list[dict]]:

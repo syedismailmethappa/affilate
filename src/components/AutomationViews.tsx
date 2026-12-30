@@ -1,75 +1,467 @@
-import { Pause, Play, RotateCcw, Shield, XCircle } from 'lucide-react';
-import { AutomationJob, PublishingSlot, WorkspaceConfig } from '../types';
-import { PageHeader } from './ui';
+import { useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Calendar as CalendarIcon,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cpu,
+  ExternalLink,
+  Film,
+  Image as ImageIcon,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Shield,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import {
+  AppRoute,
+  AutomationJob,
+  AutomationJobRecord,
+  ContentDraft,
+  Product,
+  PublishingSlot,
+  WorkspaceConfig,
+} from '../types';
+import {
+  cancelAutomationJob,
+  fetchAutomationJobs,
+  reconcileAutomationJob,
+  retryAutomationJob,
+} from '../lib/api';
+import {
+  Drawer,
+  EmptyState,
+  ErrorBanner,
+  PageHeader,
+  ProgressBar,
+  SafeImage,
+  SkeletonTableRows,
+  StatCard,
+} from './ui';
+
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+function formatIst(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
+function getJobMediaUrl(payload: Record<string, unknown> | undefined): {
+  url: string | null;
+  isVideo: boolean;
+} {
+  if (!payload) return { url: null, isVideo: false };
+  const nestedResult =
+    payload.result && typeof payload.result === 'object'
+      ? (payload.result as Record<string, unknown>)
+      : undefined;
+  const candidate =
+    (typeof payload.output_url === 'string' && payload.output_url) ||
+    (typeof payload.secure_url === 'string' && payload.secure_url) ||
+    (typeof nestedResult?.output_url === 'string' && nestedResult.output_url) ||
+    (typeof nestedResult?.secure_url === 'string' && nestedResult.secure_url) ||
+    (typeof payload.media_url === 'string' && payload.media_url) ||
+    null;
+  if (!candidate) return { url: null, isVideo: false };
+  const isVideo = /\.(mp4|mov|webm)(\?|$)/i.test(candidate) || candidate.includes('/video/upload/');
+  return { url: candidate, isVideo };
+}
+
+interface NormalizedQueueJob {
+  id: string;
+  jobType: string;
+  status: string;
+  scheduledFor: string;
+  createdAt: string;
+  updatedAt: string;
+  attemptCount: number;
+  maxRetries: number;
+  idempotencyKey: string;
+  workerId: string;
+  errorClass: string;
+  failureReason: string;
+  requiresReconciliation: boolean;
+  stage: string;
+  progressPct: number;
+  mediaUrl: string | null;
+  isVideo: boolean;
+  rawPayload: Record<string, unknown>;
+  isLive: boolean;
+}
+
+function normalizeLiveJob(job: AutomationJobRecord): NormalizedQueueJob {
+  const payload = (job.payload && typeof job.payload === 'object' ? job.payload : {}) as Record<
+    string,
+    unknown
+  >;
+  const { url, isVideo } = getJobMediaUrl(payload);
+  const progressRaw = Number(payload.progress_pct ?? (job.status === 'completed' ? 100 : 0));
+  const progressPct = Number.isFinite(progressRaw) ? Math.max(0, Math.min(100, progressRaw)) : 0;
+  return {
+    id: job.id,
+    jobType: job.job_type,
+    status: job.status,
+    scheduledFor: job.scheduled_for,
+    createdAt: job.created_at,
+    updatedAt: job.updated_at,
+    attemptCount: job.attempt_count,
+    maxRetries: job.max_retries,
+    idempotencyKey: job.idempotency_key,
+    workerId: job.worker_id || '',
+    errorClass: job.error_class || '',
+    failureReason: job.failure_reason || '',
+    requiresReconciliation: Boolean(job.requires_reconciliation),
+    stage: typeof payload.stage === 'string' ? payload.stage : job.status,
+    progressPct,
+    mediaUrl: url,
+    isVideo,
+    rawPayload: payload,
+    isLive: true,
+  };
+}
+
+function normalizePreviewJob(job: AutomationJob): NormalizedQueueJob {
+  const progressPct =
+    job.status === 'completed' ? 100 : job.status === 'running' ? 58 : job.status === 'queued' ? 10 : 0;
+  return {
+    id: job.id,
+    jobType: job.jobType,
+    status: job.status,
+    scheduledFor: job.scheduledFor,
+    createdAt: job.scheduledAt || job.scheduledFor,
+    updatedAt: job.scheduledAt || job.scheduledFor,
+    attemptCount: job.attemptCount,
+    maxRetries: job.maxRetries,
+    idempotencyKey: job.idempotencyKey,
+    workerId: '',
+    errorClass: '',
+    failureReason: job.failureReason || '',
+    requiresReconciliation: Boolean(job.requiresReconciliation),
+    stage: job.status,
+    progressPct,
+    mediaUrl: null,
+    isVideo: false,
+    rawPayload: {},
+    isLive: false,
+  };
+}
 
 interface CalendarProps {
   slots: PublishingSlot[];
+  products?: Product[];
+  liveWorkspaceId?: string | null;
+  apiBaseUrl?: string;
+  maxImagesPerDay?: number;
+  maxReelsPerDay?: number;
   onToggleSlot: (id: string) => void;
+  onRescheduleSlot?: (id: string, dayOfWeek: string, timeIst: string) => void;
 }
 
-export function ContentCalendarView({ slots, onToggleSlot }: CalendarProps) {
+export function ContentCalendarView({
+  slots,
+  maxImagesPerDay = 6,
+  maxReelsPerDay = 2,
+  onToggleSlot,
+  onRescheduleSlot,
+}: CalendarProps) {
+  const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
+  const [platformFilter, setPlatformFilter] = useState<'all' | 'image' | 'reel'>('all');
+  const [draggedSlotId, setDraggedSlotId] = useState<string | null>(null);
+
+  const filteredSlots = slots.filter(
+    (s) => platformFilter === 'all' || s.contentKind === platformFilter
+  );
+  const activeImages = slots.filter((s) => s.active && s.contentKind === 'image').length;
+  const activeReels = slots.filter((s) => s.active && s.contentKind === 'reel').length;
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Content Calendar"
-        subtitle="Editable Asia/Kolkata schedule. Each post prepares 35 minutes early to recheck stock, price, and rights."
-      />
-      <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
-              <tr>
-                <th className="text-left font-medium px-6 py-3">Time (IST)</th>
-                <th className="text-left font-medium px-4 py-3">Slot label</th>
-                <th className="text-left font-medium px-4 py-3">Type</th>
-                <th className="text-left font-medium px-4 py-3">Language</th>
-                <th className="text-left font-medium px-4 py-3">Prep lead</th>
-                <th className="text-right font-medium px-6 py-3">Active</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
-              {slots.map((slot) => (
-                <tr key={slot.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                  <td className="px-6 py-3.5 font-mono tabular-nums text-emerald-600 dark:text-emerald-400">{slot.timeIst}</td>
-                  <td className="px-4 py-3.5 font-medium">{slot.label}</td>
-                  <td className="px-4 py-3.5 text-xs capitalize text-slate-500 dark:text-slate-400">{slot.contentKind}</td>
-                  <td className="px-4 py-3.5 text-xs uppercase text-slate-500 dark:text-slate-400">{slot.language}</td>
-                  <td className="px-4 py-3.5 text-xs font-mono tabular-nums text-slate-500">{slot.prepLeadMinutes}m</td>
-                  <td className="px-6 py-3.5 text-right">
-                    <button
-                      onClick={() => onToggleSlot(slot.id)}
-                      className={`px-3 py-1 text-xs font-medium rounded-md ${
-                        slot.active ? 'bg-emerald-600/15 text-emerald-600 dark:text-emerald-400' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
-                      }`}
-                    >
-                      {slot.active ? 'Enabled' : 'Paused'}
-                    </button>
-                  </td>
-                </tr>
+        subtitle="Asia/Kolkata schedule enforcing 6 image posts and 2 music-only Reels daily. Drag slots between days to reschedule."
+        action={
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-200/70 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800">
+              {(['daily', 'weekly', 'monthly'] as const).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setViewMode(m)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md capitalize ${
+                    viewMode === m
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {m}
+                </button>
               ))}
-            </tbody>
-          </table>
+            </div>
+            <div className="flex items-center gap-1">
+              {(['all', 'image', 'reel'] as const).map((pf) => (
+                <button
+                  key={pf}
+                  onClick={() => setPlatformFilter(pf)}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border capitalize ${
+                    platformFilter === pf
+                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {pf === 'all' ? 'All types' : `${pf}s`}
+                </button>
+              ))}
+            </div>
+          </div>
+        }
+      />
+
+      {/* Daily limit indicators */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-500 dark:text-slate-400">Image post quota</span>
+            <span className="font-mono tabular-nums font-semibold">
+              {activeImages} / {maxImagesPerDay}
+            </span>
+          </div>
+          <ProgressBar value={activeImages} max={maxImagesPerDay} tone="blue" />
+        </div>
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-500 dark:text-slate-400">Music-only Reel quota</span>
+            <span className="font-mono tabular-nums font-semibold">
+              {activeReels} / {maxReelsPerDay}
+            </span>
+          </div>
+          <ProgressBar value={activeReels} max={maxReelsPerDay} tone="violet" />
+        </div>
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-4 flex items-center justify-between text-xs">
+          <div className="space-y-0.5">
+            <p className="text-slate-500 dark:text-slate-400">Timezone</p>
+            <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              Asia/Kolkata (IST)
+            </p>
+          </div>
+          <CalendarIcon className="w-4 h-4 text-emerald-500" />
         </div>
       </div>
+
+      {viewMode === 'weekly' && (
+        <div className="grid grid-cols-1 md:grid-cols-7 gap-3">
+          {DAYS.map((day) => {
+            const daySlots = filteredSlots.filter(
+              (s) => !s.dayOfWeek || s.dayOfWeek === day || s.dayOfWeek === 'Daily'
+            );
+            return (
+              <div
+                key={day}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={() => {
+                  if (draggedSlotId && onRescheduleSlot) {
+                    const slot = slots.find((s) => s.id === draggedSlotId);
+                    if (slot) onRescheduleSlot(slot.id, day, slot.timeIst);
+                  }
+                  setDraggedSlotId(null);
+                }}
+                className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-3 space-y-2 min-h-[220px]"
+              >
+                <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800/70">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {day}
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                    {daySlots.length}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {daySlots.map((slot) => (
+                    <div
+                      key={`${day}-${slot.id}`}
+                      draggable={Boolean(onRescheduleSlot)}
+                      onDragStart={() => setDraggedSlotId(slot.id)}
+                      className={`p-2 rounded-lg border text-[11px] cursor-grab active:cursor-grabbing transition-colors ${
+                        slot.active
+                          ? slot.contentKind === 'reel'
+                            ? 'border-violet-500/30 bg-violet-500/8 text-violet-700 dark:text-violet-300'
+                            : 'border-blue-500/30 bg-blue-500/8 text-blue-700 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono font-semibold tabular-nums">{slot.timeIst}</span>
+                        <span className="uppercase text-[9px]">{slot.language}</span>
+                      </div>
+                      <p className="truncate font-medium mt-0.5">{slot.label}</p>
+                      <button
+                        onClick={() => onToggleSlot(slot.id)}
+                        className="mt-1 text-[10px] underline opacity-80 hover:opacity-100"
+                      >
+                        {slot.active ? 'Pause' : 'Enable'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {viewMode === 'daily' && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
+                <tr>
+                  <th className="text-left font-medium px-5 py-3">Time (IST)</th>
+                  <th className="text-left font-medium px-4 py-3">Slot label</th>
+                  <th className="text-left font-medium px-4 py-3">Type</th>
+                  <th className="text-left font-medium px-4 py-3">Language</th>
+                  <th className="text-left font-medium px-4 py-3">Prep lead</th>
+                  <th className="text-right font-medium px-5 py-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {filteredSlots.map((slot) => (
+                  <tr key={slot.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                    <td className="px-5 py-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-400 text-xs">
+                      {slot.timeIst}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-xs">{slot.label}</td>
+                    <td className="px-4 py-3 text-xs capitalize text-slate-500 dark:text-slate-400">
+                      {slot.contentKind === 'reel' ? 'Music-only Reel' : 'Image Post'}
+                    </td>
+                    <td className="px-4 py-3 text-xs uppercase text-slate-500 dark:text-slate-400">
+                      {slot.language}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-500">
+                      {slot.prepLeadMinutes}m
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      <button
+                        onClick={() => onToggleSlot(slot.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md ${
+                          slot.active
+                            ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {slot.active ? 'Enabled' : 'Paused'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'monthly' && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5">
+          <div className="grid grid-cols-7 gap-2 text-center text-[11px] font-medium text-slate-400 pb-2">
+            {DAYS.map((d) => (
+              <span key={d}>{d}</span>
+            ))}
+          </div>
+          <div className="grid grid-cols-7 gap-2">
+            {Array.from({ length: 28 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="border border-slate-100 dark:border-slate-800/70 rounded-lg p-2 min-h-[72px] flex flex-col justify-between text-xs"
+              >
+                <span className="font-mono text-[11px] text-slate-500 tabular-nums">{idx + 1}</span>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 space-y-0.5">
+                  <p className="text-blue-600 dark:text-blue-400 tabular-nums">{activeImages} img</p>
+                  <p className="text-violet-600 dark:text-violet-400 tabular-nums">{activeReels} reel</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 interface AutomationCenterProps {
   workspace: WorkspaceConfig;
+  liveWorkspaceId?: string | null;
+  products?: Product[];
+  drafts?: ContentDraft[];
+  jobs?: AutomationJob[];
   onUpdateWorkspace: (patch: Partial<WorkspaceConfig>) => void;
+  onNavigate?: (route: AppRoute) => void;
 }
 
-export function AutomationCenterView({ workspace, onUpdateWorkspace }: AutomationCenterProps) {
+export function AutomationCenterView({
+  workspace,
+  liveWorkspaceId,
+  products = [],
+  drafts = [],
+  jobs = [],
+  onUpdateWorkspace,
+  onNavigate,
+}: AutomationCenterProps) {
+  const isLive = Boolean(liveWorkspaceId && workspace.apiBaseUrl);
+
+  const liveJobsQuery = useQuery({
+    queryKey: ['workspace-render-jobs', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchAutomationJobs(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const liveJobs = liveJobsQuery.data ?? [];
+  const completedRenders = isLive
+    ? liveJobs.filter(
+        (j) =>
+          j.status === 'completed' &&
+          (j.job_type === 'render_image' || j.job_type === 'render_video')
+      ).length
+    : jobs.filter((j) => j.status === 'completed').length;
+  const failedCount = isLive
+    ? liveJobs.filter((j) => j.status === 'failed').length
+    : jobs.filter((j) => j.status === 'failed').length;
+  const queuedCount = isLive
+    ? liveJobs.filter((j) => j.status === 'queued').length
+    : jobs.filter((j) => j.status === 'queued').length;
+
+  const pipelineStages = [
+    { name: 'Discovery', metric: isLive ? 'Live rules' : `${products.length} items`, state: 'ready', route: 'discovery' as AppRoute },
+    { name: 'Verification', metric: 'Price & URL', state: 'ready', route: 'catalog' as AppRoute },
+    { name: 'AI Content', metric: isLive ? 'Server Gemini' : `${drafts.length} drafts`, state: 'ready', route: 'content' as AppRoute },
+    { name: 'Media Render', metric: `${completedRenders} done`, state: failedCount > 0 ? 'attention' : 'ready', route: 'media' as AppRoute },
+    { name: 'Approval', metric: 'Human gate', state: 'gated', route: 'content' as AppRoute },
+    { name: 'Scheduling', metric: `${workspace.maxImagesPerDay} img · ${workspace.maxReelsPerDay} reel`, state: 'ready', route: 'calendar' as AppRoute },
+    { name: 'Publishing', metric: workspace.dryRun ? 'DRY_RUN' : 'Live', state: 'gated', route: 'queue' as AppRoute },
+    { name: 'Analytics', metric: 'Real clicks', state: 'ready', route: 'analytics' as AppRoute },
+    { name: 'Telegram', metric: '22:00 IST', state: 'ready', route: 'integrations' as AppRoute },
+  ];
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Automation Center"
-        subtitle="Global pause, daily quotas, media-rights enforcement, and server publishing safeguards."
+        subtitle="Visual 9-stage pipeline, daily quotas, media-rights enforcement, and server-side publishing safeguards."
         action={
           <button
             onClick={() => onUpdateWorkspace({ globalPause: !workspace.globalPause })}
-            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white ${
+            className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap ${
               workspace.globalPause ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-amber-600 hover:bg-amber-500'
             }`}
           >
@@ -79,8 +471,51 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
         }
       />
 
+      {/* 9-stage pipeline visualizer */}
+      <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-emerald-500" />
+            <h2 className="text-sm font-semibold">9-stage automation pipeline</h2>
+          </div>
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            {queuedCount} queued · {completedRenders} rendered · {failedCount} failed
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-9 gap-2">
+          {pipelineStages.map((stage, idx) => (
+            <button
+              key={stage.name}
+              onClick={() => onNavigate?.(stage.route)}
+              className="relative flex flex-col justify-between p-3 rounded-lg border border-slate-200/80 dark:border-slate-800 hover:border-emerald-500/40 bg-slate-50/70 dark:bg-[#091224] text-left transition-colors"
+            >
+              <div className="flex items-center justify-between gap-1 text-[10px] font-mono text-slate-400">
+                <span>0{idx + 1}</span>
+                {idx < pipelineStages.length - 1 && (
+                  <ArrowRight className="w-3 h-3 hidden lg:block opacity-50" />
+                )}
+              </div>
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 mt-1.5">
+                {stage.name}
+              </p>
+              <p
+                className={`text-[10px] font-mono mt-0.5 truncate ${
+                  stage.state === 'attention'
+                    ? 'text-rose-500'
+                    : stage.state === 'gated'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {stage.metric}
+              </p>
+            </button>
+          ))}
+        </div>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-5">
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-6 space-y-5">
           <h2 className="text-base font-semibold">Daily limits & preparation</h2>
           <div className="grid grid-cols-3 gap-4">
             <div>
@@ -91,7 +526,7 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
                 max={20}
                 value={workspace.maxImagesPerDay}
                 onChange={(e) => onUpdateWorkspace({ maxImagesPerDay: Number(e.target.value) })}
-                className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
               />
             </div>
             <div>
@@ -102,7 +537,7 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
                 max={10}
                 value={workspace.maxReelsPerDay}
                 onChange={(e) => onUpdateWorkspace({ maxReelsPerDay: Number(e.target.value) })}
-                className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
               />
             </div>
             <div>
@@ -113,7 +548,7 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
                 max={120}
                 value={workspace.prepLeadMinutes}
                 onChange={(e) => onUpdateWorkspace({ prepLeadMinutes: Number(e.target.value) })}
-                className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
               />
             </div>
           </div>
@@ -129,12 +564,12 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
           </label>
         </div>
 
-        <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Shield className="w-4 h-4 text-emerald-500" />
             <h2 className="text-base font-semibold">Publishing safeguard gates</h2>
           </div>
-          <div className="divide-y divide-slate-200 dark:divide-slate-800/60 text-sm">
+          <div className="divide-y divide-slate-100 dark:divide-slate-800/60 text-sm">
             {[
               ['DRY_RUN', String(workspace.dryRun)],
               ['ALLOW_LIVE_PUBLISHING', String(workspace.allowLivePublishing)],
@@ -144,7 +579,9 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
             ].map(([env, val]) => (
               <div key={env} className="py-2.5 flex items-center justify-between">
                 <code className="text-xs font-mono text-slate-600 dark:text-slate-300">{env}</code>
-                <span className="text-xs font-mono font-semibold text-amber-600 dark:text-amber-400">{val}</span>
+                <span className="text-xs font-mono font-semibold text-amber-600 dark:text-amber-400">
+                  {val}
+                </span>
               </div>
             ))}
           </div>
@@ -159,72 +596,654 @@ export function AutomationCenterView({ workspace, onUpdateWorkspace }: Automatio
 
 interface QueueProps {
   jobs: AutomationJob[];
+  liveWorkspaceId?: string | null;
+  apiBaseUrl?: string;
+  dryRun?: boolean;
   onRetryJob: (id: string) => void;
   onCancelJob: (id: string) => void;
   onReconcileJob: (id: string) => void;
 }
 
-export function PublishingQueueView({ jobs, onRetryJob, onCancelJob, onReconcileJob }: QueueProps) {
+export function PublishingQueueView({
+  jobs,
+  liveWorkspaceId,
+  apiBaseUrl,
+  dryRun = true,
+  onRetryJob,
+  onCancelJob,
+  onReconcileJob,
+}: QueueProps) {
+  const queryClient = useQueryClient();
+  const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState('');
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [showTechDetails, setShowTechDetails] = useState(false);
+  const [reconcileNote, setReconcileNote] = useState('');
+  const [actionFeedback, setActionFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+
+  // Real authenticated GET /api/v1/automation/jobs/?workspace=<id> with pagination + auto-refresh when running
+  const liveJobsQuery = useQuery({
+    queryKey: ['workspace-render-jobs', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchAutomationJobs(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+    refetchInterval: (query) => {
+      const rows = (query.state.data ?? []) as AutomationJobRecord[];
+      const hasActive = rows.some((j) => j.status === 'queued' || j.status === 'running');
+      return hasActive ? 5000 : false;
+    },
+  });
+
+  const invalidateJobs = () => {
+    queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
+  };
+
+  const retryMutation = useMutation({
+    mutationFn: (id: string) => retryAutomationJob(apiBaseUrl!, id),
+    onSuccess: () => {
+      invalidateJobs();
+      setActionFeedback({ tone: 'ok', text: 'Job re-queued on Django worker queue.' });
+    },
+    onError: (err: Error) => {
+      setActionFeedback({ tone: 'err', text: err.message });
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (id: string) => cancelAutomationJob(apiBaseUrl!, id),
+    onSuccess: () => {
+      invalidateJobs();
+      setActionFeedback({ tone: 'ok', text: 'Job cancelled safely.' });
+    },
+    onError: (err: Error) => {
+      setActionFeedback({ tone: 'err', text: err.message });
+    },
+  });
+
+  const reconcileMutation = useMutation({
+    mutationFn: ({ id, note }: { id: string; note: string }) =>
+      reconcileAutomationJob(apiBaseUrl!, id, note),
+    onSuccess: () => {
+      invalidateJobs();
+      setReconcileNote('');
+      setActionFeedback({
+        tone: 'ok',
+        text: 'Job marked reconciled. No duplicate publish retry triggered.',
+      });
+    },
+    onError: (err: Error) => {
+      setActionFeedback({ tone: 'err', text: err.message });
+    },
+  });
+
+  // Strict live-vs-preview separation: never fall back to preview fixtures when live!
+  const normalizedJobs = useMemo<NormalizedQueueJob[]>(() => {
+    if (isLive) {
+      return (liveJobsQuery.data ?? []).map(normalizeLiveJob);
+    }
+    return jobs.map(normalizePreviewJob);
+  }, [isLive, liveJobsQuery.data, jobs]);
+
+  const counts = useMemo(() => {
+    const queued = normalizedJobs.filter((j) => j.status === 'queued' || j.status === 'pending').length;
+    const running = normalizedJobs.filter((j) => j.status === 'running').length;
+    const completed = normalizedJobs.filter((j) => j.status === 'completed').length;
+    const failed = normalizedJobs.filter(
+      (j) => j.status === 'failed' || j.status === 'dead_letter'
+    ).length;
+    const reconcile = normalizedJobs.filter((j) => j.requiresReconciliation).length;
+    return {
+      total: normalizedJobs.length,
+      queued,
+      running,
+      completed,
+      failed,
+      reconcile,
+    };
+  }, [normalizedJobs]);
+
+  const jobTypes = useMemo(
+    () => Array.from(new Set(normalizedJobs.map((j) => j.jobType))),
+    [normalizedJobs]
+  );
+
+  const filteredJobs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return normalizedJobs.filter((j) => {
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'reconcile') {
+          if (!j.requiresReconciliation) return false;
+        } else if (statusFilter === 'failed') {
+          if (j.status !== 'failed' && j.status !== 'dead_letter') return false;
+        } else if (j.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (typeFilter !== 'all' && j.jobType !== typeFilter) return false;
+      if (dateFilter && !j.scheduledFor.startsWith(dateFilter) && !j.createdAt.startsWith(dateFilter)) {
+        return false;
+      }
+      if (q) {
+        const hay = `${j.jobType} ${j.status} ${j.errorClass} ${j.failureReason} ${j.idempotencyKey}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [normalizedJobs, statusFilter, typeFilter, dateFilter, search]);
+
+  const selectedJob = normalizedJobs.find((j) => j.id === selectedJobId) ?? null;
+
+  const isBusy =
+    retryMutation.isPending || cancelMutation.isPending || reconcileMutation.isPending;
+
+  const statusTextColor = (job: NormalizedQueueJob) => {
+    if (job.requiresReconciliation) return 'text-amber-600 dark:text-amber-400';
+    switch (job.status) {
+      case 'completed':
+        return 'text-emerald-600 dark:text-emerald-400';
+      case 'running':
+        return 'text-blue-600 dark:text-blue-400';
+      case 'queued':
+      case 'pending':
+        return 'text-violet-600 dark:text-violet-400';
+      case 'failed':
+      case 'dead_letter':
+        return 'text-rose-600 dark:text-rose-400';
+      default:
+        return 'text-slate-500 dark:text-slate-400';
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Publishing Queue"
-        subtitle="Persistent database job queue with idempotency keys, lease heartbeats, and reconciliation protection for uncertain publishes."
+        subtitle={
+          isLive
+            ? 'Live database job queue from your Django workspace. Auto-refreshes every 5 seconds while jobs are running or queued.'
+            : 'Preview job queue shown for workflow evaluation. Sign in to Django in Integrations to view live Neon rendering jobs.'
+        }
+        action={
+          <div className="flex items-center gap-2">
+            {dryRun && (
+              <span className="text-xs font-mono text-amber-600 dark:text-amber-400 whitespace-nowrap">
+                DRY_RUN=true
+              </span>
+            )}
+            {isLive && (
+              <button
+                onClick={() => liveJobsQuery.refetch()}
+                disabled={liveJobsQuery.isFetching}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${liveJobsQuery.isFetching ? 'animate-spin' : ''}`}
+                />
+                Refresh Queue
+              </button>
+            )}
+          </div>
+        }
       />
-      <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
-              <tr>
-                <th className="text-left font-medium px-6 py-3">Job type</th>
-                <th className="text-left font-medium px-4 py-3">Status</th>
-                <th className="text-left font-medium px-4 py-3">Scheduled (IST)</th>
-                <th className="text-left font-medium px-4 py-3">Attempts</th>
-                <th className="text-left font-medium px-4 py-3">Idempotency key</th>
-                <th className="text-right font-medium px-6 py-3">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200 dark:divide-slate-800/60">
-              {jobs.map((job) => (
-                <tr key={job.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
-                  <td className="px-6 py-3.5 font-medium">{job.jobType.replace(/_/g, ' ')}</td>
-                  <td className="px-4 py-3.5 text-xs capitalize">
-                    <span className={job.requiresReconciliation ? 'text-amber-600 dark:text-amber-400 font-medium' : 'text-slate-600 dark:text-slate-300'}>
-                      {job.status.replace('_', ' ')}
-                    </span>
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-xs tabular-nums text-slate-500">{job.scheduledFor}</td>
-                  <td className="px-4 py-3.5 font-mono text-xs tabular-nums text-slate-500">
-                    {job.attemptCount}/{job.maxRetries}
-                  </td>
-                  <td className="px-4 py-3.5 font-mono text-[11px] text-slate-500 max-w-[210px] truncate">{job.idempotencyKey}</td>
-                  <td className="px-6 py-3.5 text-right space-x-2 whitespace-nowrap">
-                    {job.requiresReconciliation ? (
-                      <button
-                        onClick={() => onReconcileJob(job.id)}
-                        className="px-2.5 py-1 text-xs font-medium rounded-md bg-amber-600 text-white hover:bg-amber-500"
-                      >
-                        Mark Reconciled
-                      </button>
-                    ) : job.status === 'failed' || job.status === 'queued' ? (
-                      <button onClick={() => onRetryJob(job.id)} className="inline-flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:underline">
-                        <RotateCcw className="w-3 h-3" />
-                        Retry
-                      </button>
-                    ) : null}
-                    {job.status !== 'completed' && job.status !== 'cancelled' && (
-                      <button onClick={() => onCancelJob(job.id)} className="inline-flex items-center gap-1 text-xs text-rose-500 hover:underline">
-                        <XCircle className="w-3 h-3" />
-                        Cancel
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+
+      {actionFeedback && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+            actionFeedback.tone === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{actionFeedback.text}</span>
+          <button onClick={() => setActionFeedback(null)} className="underline shrink-0">
+            Dismiss
+          </button>
         </div>
+      )}
+
+      {isLive && liveJobsQuery.isError && (
+        <ErrorBanner
+          message={
+            liveJobsQuery.error instanceof Error
+              ? liveJobsQuery.error.message
+              : 'Unable to load live jobs from /api/v1/automation/jobs/.'
+          }
+          onRetry={() => liveJobsQuery.refetch()}
+        />
+      )}
+
+      {/* Real Queue Summary Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <StatCard label="Total jobs" value={counts.total} icon={<Sparkles className="w-4 h-4" />} tone="slate" />
+        <StatCard label="Queued" value={counts.queued} icon={<Clock className="w-4 h-4" />} tone="violet" />
+        <StatCard label="Processing" value={counts.running} icon={<Loader2 className={`w-4 h-4 ${counts.running > 0 ? 'animate-spin' : ''}`} />} tone="blue" />
+        <StatCard label="Completed" value={counts.completed} icon={<CheckCircle2 className="w-4 h-4" />} tone="emerald" />
+        <StatCard
+          label="Failed / Review"
+          value={counts.failed + counts.reconcile}
+          sub={counts.reconcile > 0 ? `${counts.reconcile} need reconciliation` : 'No reconciliation holds'}
+          icon={<AlertTriangle className="w-4 h-4" />}
+          tone={counts.failed + counts.reconcile > 0 ? 'rose' : 'slate'}
+        />
       </div>
+
+      {/* Filters */}
+      <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-4 flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search job type, error, or idempotency key..."
+            className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800"
+          />
+        </div>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          aria-label="Filter by status"
+          className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800"
+        >
+          <option value="all">All statuses</option>
+          <option value="queued">Queued</option>
+          <option value="running">Running</option>
+          <option value="completed">Completed</option>
+          <option value="failed">Failed / Dead-letter</option>
+          <option value="cancelled">Cancelled</option>
+          <option value="reconcile">Needs reconciliation</option>
+        </select>
+        <select
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+          aria-label="Filter by job type"
+          className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800"
+        >
+          <option value="all">All job types</option>
+          {jobTypes.map((jt) => (
+            <option key={jt} value={jt}>
+              {jt.replace(/_/g, ' ')}
+            </option>
+          ))}
+        </select>
+        <input
+          type="date"
+          value={dateFilter}
+          onChange={(e) => setDateFilter(e.target.value)}
+          aria-label="Filter by date"
+          className="px-2.5 py-1.5 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800"
+        />
+      </div>
+
+      {/* Queue Table */}
+      <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+        {isLive && !liveJobsQuery.isLoading && !liveJobsQuery.isError && normalizedJobs.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              icon={<Clock className="w-5 h-5" />}
+              title="No jobs queued in this workspace yet"
+              description="Enqueue an image render or music-only Reel from Image & Reel Studio to inspect real progress, diagnostics, and outputs here."
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-slate-800/80">
+                <tr>
+                  <th className="text-left font-medium px-5 py-3">Job & Preview</th>
+                  <th className="text-left font-medium px-3 py-3">Status & Progress</th>
+                  <th className="text-left font-medium px-3 py-3">Scheduled (IST)</th>
+                  <th className="text-left font-medium px-3 py-3">Completed / Updated</th>
+                  <th className="text-left font-medium px-3 py-3">Attempts</th>
+                  <th className="text-right font-medium px-5 py-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {isLive && liveJobsQuery.isLoading ? (
+                  <SkeletonTableRows rows={5} cols={6} />
+                ) : filteredJobs.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-5 py-8 text-center text-slate-500 dark:text-slate-400">
+                      No jobs match the active filters.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredJobs.map((job) => (
+                    <tr
+                      key={job.id}
+                      onClick={() => {
+                        setSelectedJobId(job.id);
+                        setShowTechDetails(false);
+                      }}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/30 cursor-pointer"
+                    >
+                      <td className="px-5 py-3.5">
+                        <div className="flex items-center gap-3 min-w-[200px]">
+                          {job.mediaUrl ? (
+                            job.isVideo ? (
+                              <span className="w-9 h-9 rounded-lg bg-violet-500/15 text-violet-500 flex items-center justify-center shrink-0">
+                                <Film className="w-4 h-4" />
+                              </span>
+                            ) : (
+                              <SafeImage
+                                src={job.mediaUrl}
+                                alt={job.jobType}
+                                className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                              />
+                            )
+                          ) : (
+                            <span className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800/80 text-slate-400 flex items-center justify-center shrink-0">
+                              {job.jobType.includes('video') || job.jobType.includes('reel') ? (
+                                <Film className="w-4 h-4" />
+                              ) : (
+                                <ImageIcon className="w-4 h-4" />
+                              )}
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 capitalize truncate">
+                              {job.jobType.replace(/_/g, ' ')}
+                            </p>
+                            {job.failureReason ? (
+                              <p className="text-[11px] text-rose-500 truncate max-w-[240px]">
+                                {job.errorClass ? `${job.errorClass}: ` : ''}
+                                {job.failureReason}
+                              </p>
+                            ) : (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                Stage: {job.stage.replace(/_/g, ' ')}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-3.5 min-w-[140px]">
+                        <div className="space-y-1">
+                          <span className={`font-semibold capitalize ${statusTextColor(job)}`}>
+                            {job.requiresReconciliation
+                              ? 'Needs reconciliation'
+                              : job.status.replace(/_/g, ' ')}
+                          </span>
+                          <ProgressBar
+                            value={job.progressPct}
+                            max={100}
+                            tone={
+                              job.status === 'completed'
+                                ? 'emerald'
+                                : job.status === 'failed' || job.status === 'dead_letter'
+                                  ? 'rose'
+                                  : job.requiresReconciliation
+                                    ? 'amber'
+                                    : 'blue'
+                            }
+                            heightClass="h-1"
+                          />
+                        </div>
+                      </td>
+                      <td className="px-3 py-3.5 font-mono text-[11px] tabular-nums text-slate-500 whitespace-nowrap">
+                        {formatIst(job.scheduledFor)}
+                      </td>
+                      <td className="px-3 py-3.5 font-mono text-[11px] tabular-nums text-slate-500 whitespace-nowrap">
+                        {formatIst(job.updatedAt)}
+                      </td>
+                      <td className="px-3 py-3.5 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {job.attemptCount}/{job.maxRetries}
+                      </td>
+                      <td
+                        className="px-5 py-3.5 text-right whitespace-nowrap space-x-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          onClick={() => {
+                            setSelectedJobId(job.id);
+                            setShowTechDetails(false);
+                          }}
+                          className="text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 font-medium"
+                        >
+                          Details
+                        </button>
+                        {job.requiresReconciliation ? (
+                          <button
+                            disabled={isBusy}
+                            onClick={() => {
+                              setSelectedJobId(job.id);
+                            }}
+                            className="px-2 py-1 text-[11px] font-semibold rounded-md bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-50"
+                          >
+                            Reconcile
+                          </button>
+                        ) : job.status === 'failed' || job.status === 'dead_letter' || job.status === 'cancelled' ? (
+                          <button
+                            disabled={isBusy}
+                            onClick={() =>
+                              isLive ? retryMutation.mutate(job.id) : onRetryJob(job.id)
+                            }
+                            className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium hover:underline disabled:opacity-50"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Retry
+                          </button>
+                        ) : null}
+                        {job.status !== 'completed' && job.status !== 'cancelled' && (
+                          <button
+                            disabled={isBusy}
+                            onClick={() =>
+                              isLive ? cancelMutation.mutate(job.id) : onCancelJob(job.id)
+                            }
+                            className="inline-flex items-center gap-1 text-rose-500 font-medium hover:underline disabled:opacity-50"
+                          >
+                            <XCircle className="w-3 h-3" />
+                            Cancel
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Job Detail Drawer */}
+      <Drawer
+        open={Boolean(selectedJob)}
+        onClose={() => setSelectedJobId(null)}
+        title={selectedJob ? selectedJob.jobType.replace(/_/g, ' ').toUpperCase() : 'Job Details'}
+        subtitle={
+          selectedJob
+            ? `Status: ${selectedJob.requiresReconciliation ? 'Needs reconciliation' : selectedJob.status.replace(/_/g, ' ')} · Attempts ${selectedJob.attemptCount}/${selectedJob.maxRetries}`
+            : undefined
+        }
+        footer={
+          selectedJob && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {selectedJob.requiresReconciliation ? (
+                <button
+                  disabled={isBusy}
+                  onClick={() =>
+                    isLive
+                      ? reconcileMutation.mutate({ id: selectedJob.id, note: reconcileNote })
+                      : onReconcileJob(selectedJob.id)
+                  }
+                  className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50"
+                >
+                  Confirm Manual Reconciliation
+                </button>
+              ) : (
+                (selectedJob.status === 'failed' ||
+                  selectedJob.status === 'dead_letter' ||
+                  selectedJob.status === 'cancelled' ||
+                  selectedJob.status === 'queued') && (
+                  <button
+                    disabled={isBusy}
+                    onClick={() =>
+                      isLive ? retryMutation.mutate(selectedJob.id) : onRetryJob(selectedJob.id)
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Retry Job
+                  </button>
+                )
+              )}
+              {selectedJob.status !== 'completed' && selectedJob.status !== 'cancelled' && (
+                <button
+                  disabled={isBusy}
+                  onClick={() =>
+                    isLive ? cancelMutation.mutate(selectedJob.id) : onCancelJob(selectedJob.id)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  Cancel
+                </button>
+              )}
+            </div>
+          )
+        }
+      >
+        {selectedJob && (
+          <div className="space-y-5 text-xs">
+            {/* Media Preview */}
+            {selectedJob.mediaUrl && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+                    Rendered Output Preview
+                  </h3>
+                  <a
+                    href={selectedJob.mediaUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline"
+                  >
+                    Open asset
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                {selectedJob.isVideo ? (
+                  <video
+                    src={selectedJob.mediaUrl}
+                    controls
+                    className="w-full max-h-[340px] rounded-xl border border-slate-200 dark:border-slate-800 bg-black"
+                  />
+                ) : (
+                  <SafeImage
+                    src={selectedJob.mediaUrl}
+                    alt="Rendered media output"
+                    className="w-full max-h-[340px] object-contain rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-black/40"
+                  />
+                )}
+              </div>
+            )}
+
+            {/* Execution Timeline */}
+            <div className="space-y-2">
+              <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+                Execution Timeline
+              </h3>
+              <div className="space-y-2 border-l border-slate-200 dark:border-slate-800 pl-3.5">
+                <div>
+                  <p className="font-medium">Queued / Created</p>
+                  <p className="font-mono text-[11px] text-slate-500">
+                    {formatIst(selectedJob.createdAt)}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-medium">Scheduled Window</p>
+                  <p className="font-mono text-[11px] text-slate-500">
+                    {formatIst(selectedJob.scheduledFor)}
+                  </p>
+                </div>
+                <div>
+                  <p className="font-medium">Current Stage · {selectedJob.stage}</p>
+                  <div className="mt-1 max-w-xs">
+                    <ProgressBar value={selectedJob.progressPct} max={100} tone="emerald" />
+                  </div>
+                </div>
+                <div>
+                  <p className="font-medium">Last Updated</p>
+                  <p className="font-mono text-[11px] text-slate-500">
+                    {formatIst(selectedJob.updatedAt)}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Failure diagnostics */}
+            {(selectedJob.errorClass || selectedJob.failureReason) && (
+              <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 space-y-1">
+                <p className="font-semibold text-rose-700 dark:text-rose-300">
+                  Failure Diagnostics {selectedJob.errorClass ? `(${selectedJob.errorClass})` : ''}
+                </p>
+                <p className="text-rose-700/90 dark:text-rose-200 leading-relaxed">
+                  {selectedJob.failureReason || 'Job failed without additional diagnostics.'}
+                </p>
+              </div>
+            )}
+
+            {/* Reconciliation note input */}
+            {selectedJob.requiresReconciliation && (
+              <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
+                <p className="font-semibold text-amber-800 dark:text-amber-300">
+                  Reconciliation Protection Active
+                </p>
+                <p className="text-amber-800/90 dark:text-amber-200 leading-relaxed">
+                  Automatic retries are blocked because the external platform response was uncertain. Confirm manually in Meta before marking reconciled.
+                </p>
+                <input
+                  value={reconcileNote}
+                  onChange={(e) => setReconcileNote(e.target.value)}
+                  placeholder="Optional reconciliation note (e.g., Verified post absent in Instagram)"
+                  className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#060D1A] border border-amber-500/40 text-xs"
+                />
+              </div>
+            )}
+
+            {/* Expandable Technical Details (UUID & idempotency key tucked away) */}
+            <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
+              <button
+                onClick={() => setShowTechDetails((prev) => !prev)}
+                className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 font-medium"
+              >
+                {showTechDetails ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                Technical Details
+              </button>
+              {showTechDetails && (
+                <div className="mt-3 p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 space-y-1.5 font-mono text-[11px] break-all">
+                  <p>
+                    <span className="text-slate-400">Job UUID: </span>
+                    {selectedJob.id}
+                  </p>
+                  <p>
+                    <span className="text-slate-400">Idempotency key: </span>
+                    {selectedJob.idempotencyKey}
+                  </p>
+                  <p>
+                    <span className="text-slate-400">Worker ID: </span>
+                    {selectedJob.workerId || 'None'}
+                  </p>
+                  {Object.keys(selectedJob.rawPayload).length > 0 && (
+                    <pre className="pt-2 border-t border-slate-200 dark:border-slate-800 overflow-x-auto text-[10px] leading-relaxed">
+                      {JSON.stringify(selectedJob.rawPayload, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </Drawer>
     </div>
   );
 }

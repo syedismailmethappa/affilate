@@ -73,9 +73,23 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
             qs = qs.filter(status=status_param)
         return qs.order_by("-created_at")
 
+    def _require_editor(self, request, workspace_id: str, action_label: str):
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        role = get_workspace_role(request.user, workspace_id)
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response(
+                {"detail": f"Editor, admin, or owner role is required to {action_label} jobs."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return None
+
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         job = self.get_object()
+        perm_err = self._require_editor(request, str(job.workspace_id), "cancel")
+        if perm_err:
+            return perm_err
         if job.status == AutomationJob.Status.COMPLETED:
             return Response(
                 {"detail": "Completed jobs cannot be cancelled."},
@@ -90,6 +104,9 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def retry(self, request, pk=None):
         job = self.get_object()
+        perm_err = self._require_editor(request, str(job.workspace_id), "retry")
+        if perm_err:
+            return perm_err
         if job.requires_reconciliation:
             return Response(
                 {"detail": "Job requires manual reconciliation before retrying publication."},
@@ -130,6 +147,52 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
                 "max_retries",
                 "updated_at",
             ]
+        )
+        return Response(AutomationJobSerializer(job).data)
+
+    @action(detail=True, methods=["post"])
+    def reconcile(self, request, pk=None):
+        from apps.accounts.models import AuditLog
+
+        job = self.get_object()
+        perm_err = self._require_editor(request, str(job.workspace_id), "reconcile")
+        if perm_err:
+            return perm_err
+        if not job.requires_reconciliation:
+            return Response(
+                {"detail": "Job is not flagged for manual reconciliation."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        note = str(request.data.get("note", "")).strip()[:400]
+        payload = dict(job.payload or {})
+        payload["reconciled_at"] = timezone.now().isoformat()
+        payload["reconciled_by"] = getattr(request.user, "email", str(request.user))
+        if note:
+            payload["reconciliation_note"] = note
+
+        job.requires_reconciliation = False
+        job.status = AutomationJob.Status.CANCELLED
+        job.lease_expires_at = None
+        job.worker_id = ""
+        job.payload = payload
+        job.save(
+            update_fields=[
+                "requires_reconciliation",
+                "status",
+                "lease_expires_at",
+                "worker_id",
+                "payload",
+                "updated_at",
+            ]
+        )
+        AuditLog.objects.create(
+            workspace=job.workspace,
+            actor=request.user,
+            action="automation.job.reconciled",
+            resource_type="AutomationJob",
+            resource_id=str(job.id),
+            summary=f"Manually reconciled {job.job_type} job without duplicate retry.",
+            metadata={"note": note},
         )
         return Response(AutomationJobSerializer(job).data)
 

@@ -27,6 +27,7 @@ SIZES: dict[str, tuple[int, int]] = {
 
 # (bg_top, bg_bottom, accent, surface_tint, label)
 PRESET_PALETTES: dict[str, tuple[str, str, str, str, str]] = {
+    # Legacy presets (preserved for existing jobs & tests)
     "featured_product": ("#071121", "#0C1A33", "#3B82F6", "#101E36", "FEATURED PRODUCT"),
     "electronics_spotlight": ("#050C1C", "#0B1B38", "#38BDF8", "#0F1E3A", "ELECTRONICS SPOTLIGHT"),
     "budget_pick": ("#06141A", "#0A2326", "#10B981", "#0E2528", "VALUE PICK"),
@@ -34,6 +35,22 @@ PRESET_PALETTES: dict[str, tuple[str, str, str, str, str]] = {
     "new_arrival": ("#06131D", "#0B2230", "#14B8A6", "#0D2430", "NEW LISTING"),
     "product_comparison": ("#08101E", "#111E33", "#60A5FA", "#111D32", "SPEC OVERVIEW"),
     "deal_of_the_day": ("#120D08", "#1F160A", "#F59E0B", "#22190D", "VERIFIED OFFER"),
+    # 15 redesigned studio templates
+    "cinematic_tech": ("#040A18", "#0B1C3A", "#2563EB", "#0D1A33", "CINEMATIC TECH"),
+    "neon_gaming": ("#090616", "#180B33", "#8B5CF6", "#160F2E", "NEON GAMING"),
+    "luxury_black_gold": ("#08080A", "#161410", "#D4AF37", "#14120F", "LUXURY EDITION"),
+    "minimal_showcase": ("#0B1220", "#142033", "#10B981", "#101A2B", "MINIMAL SHOWCASE"),
+    "modern_unboxing": ("#09141E", "#102835", "#22D3EE", "#0F2230", "MODERN UNBOXING"),
+    "clean_white_studio": ("#F8FAFC", "#E2E8F0", "#0F172A", "#FFFFFF", "STUDIO EDITION"),
+    "gradient_reveal": ("#091026", "#1B1138", "#6366F1", "#141633", "GRADIENT REVEAL"),
+    "feature_breakdown": ("#061417", "#0D262B", "#10B981", "#0C2126", "FEATURE BREAKDOWN"),
+    "dark_cyber_tech": ("#030914", "#071A2E", "#06B6D4", "#091828", "CYBER TECH"),
+    "elegant_lifestyle": ("#141114", "#241D22", "#C084FC", "#1D171C", "LIFESTYLE EDIT"),
+    "minimal_typography": ("#0A0F1A", "#111827", "#3B82F6", "#111827", "EDITORIAL PICK"),
+    "verified_comparison": ("#071120", "#0E1D34", "#2563EB", "#0F1D33", "VERIFIED COMPARISON"),
+    "summer_sale": ("#140F06", "#261B0A", "#F59E0B", "#211709", "SEASONAL OFFER"),
+    "festival_promo": ("#1A0B14", "#2E1220", "#F97316", "#28111B", "FESTIVAL OFFER"),
+    "premium_launch": ("#060B18", "#0F1A30", "#10B981", "#0B1629", "PREMIUM LAUNCH"),
 }
 
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")

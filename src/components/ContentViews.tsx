@@ -9,15 +9,19 @@ import {
   Image as ImageIcon,
   ListChecks,
   Music,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
   Upload,
   Volume2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   AnimationStyleOption,
@@ -47,7 +51,15 @@ import {
   uploadMusicTrack,
 } from '../lib/api';
 import { buildSrtPreview, getPublicPriceLabel, isProductPriceRestricted, validateTamilScript } from '../lib/validators';
-import { PageHeader } from './ui';
+import {
+  STUDIO_TEMPLATES,
+  StudioTemplate,
+  TemplateCategory,
+  computeProductReadiness,
+  evaluateContentQuality,
+  getTemplateById,
+} from '../lib/templates';
+import { PageHeader, SafeImage } from './ui';
 
 interface ContentStudioProps {
   workspace: WorkspaceConfig;
@@ -88,7 +100,11 @@ export function ContentStudioView({
 
   const [productId, setProductId] = useState('');
   const [language, setLanguage] = useState<'ta' | 'en'>('ta');
+  const [tone, setTone] = useState<'editorial' | 'technical' | 'concise' | 'warm'>('editorial');
+  const [platform, setPlatform] = useState<'instagram_feed' | 'instagram_reel' | 'facebook_page'>('instagram_feed');
+  const [contentType, setContentType] = useState<'caption' | 'carousel' | 'story' | 'script'>('caption');
   const [caption, setCaption] = useState('');
+  const [hashtagsText, setHashtagsText] = useState('#VerifiedOffer #TechTamil');
   const [narration, setNarration] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -103,31 +119,67 @@ export function ContentStudioView({
   }, [activeProducts, productId]);
 
   const selectedProduct = activeProducts.find((p) => p.id === productId) || activeProducts[0];
+  const disclosure = language === 'ta' ? workspace.disclosureTa : workspace.disclosureEn;
   const taCheck = language === 'ta' ? validateTamilScript(narration || caption) : null;
+  const quality = useMemo(
+    () => evaluateContentQuality(caption, narration, language, disclosure, selectedProduct),
+    [caption, narration, language, disclosure, selectedProduct]
+  );
+  const parsedHashtags = hashtagsText
+    .split(/[\s,]+/)
+    .map((h) => h.trim())
+    .filter(Boolean)
+    .map((h) => (h.startsWith('#') ? h : `#${h}`));
+
+  const readiness = useMemo(
+    () => (selectedProduct ? computeProductReadiness(selectedProduct) : null),
+    [selectedProduct]
+  );
+
+  const canShowProductImage = Boolean(
+    selectedProduct &&
+      selectedProduct.imageUrl &&
+      ['authorized', 'licensed', 'user_owned'].includes(selectedProduct.imageRights)
+  );
 
   const generateDraftFromFacts = () => {
     if (!selectedProduct) return;
     const priceRestricted = isProductPriceRestricted(selectedProduct);
     const priceStr = getPublicPriceLabel(selectedProduct);
+    const toneLeadEn: Record<typeof tone, string> = {
+      editorial: 'Curated overview:',
+      technical: 'Spec summary:',
+      concise: 'Quick look:',
+      warm: 'Worth a look:',
+    };
+    const toneLeadTa: Record<typeof tone, string> = {
+      editorial: 'தேர்ந்தெடுக்கப்பட்ட தகவல்:',
+      technical: 'சிறப்பம்ச சுருக்கம்:',
+      concise: 'சுருக்கமான பார்வை:',
+      warm: 'பயனுள்ள தேர்வு:',
+    };
     if (language === 'ta') {
       const pricePhrase = priceRestricted
         ? 'தற்போதைய விலையை அமேசானில் சரிபார்க்கவும்'
-        : `இப்போது ${priceStr} விலையில் கிடைக்கிறது`;
-      const text = `${selectedProduct.title} — ${pricePhrase}. சரிபார்க்கப்பட்ட விவரங்கள்: ${selectedProduct.merchant} மூலம் கிடைக்கும் தயாரிப்பு.`;
+        : `இப்போது ${priceStr} விலையில் பட்டியலிடப்பட்டுள்ளது`;
+      const text = `${toneLeadTa[tone]} ${selectedProduct.title} — ${pricePhrase}. ${selectedProduct.merchant} தளத்தில் சரிபார்க்கப்பட்ட தயாரிப்பு.`;
       setCaption(`${text}\n\n${workspace.disclosureTa}`);
+      setHashtagsText('#VerifiedOffer #TechTamil #AffiliatePick');
       setNarration(`இன்று ${selectedProduct.title} விவரங்களைப் பார்க்கலாம். ${pricePhrase}. தற்போதைய இருப்பும் விவரங்களும் ${selectedProduct.merchant} தளத்தில் சரிபார்க்கப்பட்டது.`);
     } else {
       const pricePhrase = priceRestricted
         ? 'Check price on Amazon'
         : `currently listed at ${priceStr}`;
-      const text = `${selectedProduct.title} — ${pricePhrase} via ${selectedProduct.merchant}. Key detail: ${selectedProduct.description}`;
+      const descSnippet = selectedProduct.description ? ` ${selectedProduct.description.slice(0, 180)}` : '';
+      const text = `${toneLeadEn[tone]} ${selectedProduct.title} — ${pricePhrase} via ${selectedProduct.merchant}.${descSnippet}`;
       setCaption(`${text}\n\n${workspace.disclosureEn}`);
+      setHashtagsText('#VerifiedOffer #AffiliatePick #ProductSpecs');
       setNarration(`Take a look at ${selectedProduct.title}, ${pricePhrase} via ${selectedProduct.merchant}. Check the storefront link for current availability and full specs.`);
     }
     setNotice(
       priceRestricted
         ? 'Amazon price suppressed pending authorized PA-API pricing data. Live Gemini generation runs server-side.'
-        : 'Draft composed from verified product fields only. Live Gemini generation runs server-side via Django GEMINI_API_KEY.'
+        : 'Draft composed strictly from verified product fields. Live Gemini generation runs server-side via Django.'
     );
   };
 
@@ -137,7 +189,6 @@ export function ContentStudioView({
       setNotice('Resolve Tamil script validation errors before saving.');
       return;
     }
-    const disclosure = language === 'ta' ? workspace.disclosureTa : workspace.disclosureEn;
     const finalCaption = caption.includes(disclosure) ? caption : `${caption.trim()}\n\n${disclosure}`;
     onSaveDraft({
       id: `draft-${Date.now()}`,
@@ -150,24 +201,43 @@ export function ContentStudioView({
       advantages: ['Verified product price and merchant URL'],
       limitations: ['Prices and stock may change at merchant checkout'],
       callToAction: language === 'ta' ? 'ஸ்டோர்ஃப்ரண்ட் இணைப்பைப் பார்க்கவும்.' : 'View full details on the storefront.',
-      hashtags: ['#VerifiedOffer', language === 'ta' ? '#TechTamil' : '#AffiliatePick'],
+      hashtags: parsedHashtags.length ? parsedHashtags : ['#VerifiedOffer'],
       reelNarration: narration,
       storyContent: `${selectedProduct.title} — ${getPublicPriceLabel(selectedProduct)}`,
       disclosure,
       validationPassed: taCheck ? taCheck.valid : true,
       validationErrors: taCheck ? taCheck.errors : [],
-      modelUsed: 'preview-fact-composer (server uses GEMINI_DEFAULT_MODEL)',
+      modelUsed: `${tone} · ${platform} · preview-fact-composer`,
       status: 'awaiting_review',
       createdAt: new Date().toLocaleString('en-IN'),
     });
-    setNotice('Draft saved and queued for approval.');
+    setNotice('Draft saved and queued for human approval.');
   };
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="AI Content Studio"
-        subtitle="Generates original copy strictly from verified product facts with automatic affiliate disclosures and Tamil script validation."
+        subtitle="Three-panel editing workspace grounded strictly in verified product facts with automatic affiliate disclosures and Tamil validation."
+        action={
+          <div className="flex items-center gap-2">
+            <button
+              onClick={generateDraftFromFacts}
+              disabled={!selectedProduct}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50 whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Draft Copy
+            </button>
+            <button
+              onClick={handleSave}
+              disabled={!selectedProduct}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 whitespace-nowrap"
+            >
+              Save for Review
+            </button>
+          </div>
+        }
       />
 
       {isLive && liveProductsQuery.isLoading && (
@@ -207,16 +277,23 @@ export function ContentStudioView({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-7 bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      {/* Three-Panel Workspace */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* LEFT PANEL: Configuration */}
+        <div className="xl:col-span-3 bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-5">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Brief & Targeting</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Select product, language, tone, and channel.</p>
+          </div>
+
+          <div className="space-y-4">
             <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Product</label>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Product</label>
               <select
                 value={productId}
                 onChange={(e) => setProductId(e.target.value)}
                 disabled={activeProducts.length === 0}
-                className="w-full px-3 py-2 text-sm rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-60"
+                className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 disabled:opacity-60"
               >
                 {activeProducts.length === 0 ? (
                   <option value="">No products available</option>
@@ -229,120 +306,318 @@ export function ContentStudioView({
                 )}
               </select>
             </div>
+
             <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Output Language</label>
-              <div className="grid grid-cols-2 gap-2">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Language</label>
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-[#060D1A] rounded-lg">
                 {(['ta', 'en'] as const).map((l) => (
                   <button
                     key={l}
+                    type="button"
                     onClick={() => setLanguage(l)}
-                    className={`py-2 text-xs font-semibold rounded-lg border ${
+                    className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                       language === l
-                        ? 'bg-purple-600 text-white border-purple-600'
-                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        ? 'bg-white dark:bg-[#0C1527] text-violet-600 dark:text-violet-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
-                    {l === 'ta' ? 'Tamil (தமிழ்)' : 'English'}
+                    {l === 'ta' ? 'தமிழ்' : 'English'}
                   </button>
                 ))}
               </div>
             </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Tone</label>
+              <div className="grid grid-cols-2 gap-1.5">
+                {([
+                  ['editorial', 'Editorial'],
+                  ['technical', 'Technical'],
+                  ['concise', 'Concise'],
+                  ['warm', 'Warm'],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setTone(key)}
+                    className={`py-1.5 px-2 text-xs font-medium rounded-lg border transition-colors ${
+                      tone === key
+                        ? 'border-violet-500 bg-violet-500/10 text-violet-700 dark:text-violet-300'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Target Platform</label>
+              <select
+                value={platform}
+                onChange={(e) => setPlatform(e.target.value as typeof platform)}
+                className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              >
+                <option value="instagram_feed">Instagram Feed</option>
+                <option value="instagram_reel">Instagram Reel</option>
+                <option value="facebook_page">Facebook Page</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Content Type</label>
+              <select
+                value={contentType}
+                onChange={(e) => setContentType(e.target.value as typeof contentType)}
+                className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              >
+                <option value="caption">Post Caption</option>
+                <option value="carousel">Carousel Copy</option>
+                <option value="story">Story Card</option>
+                <option value="script">Optional Narration Script</option>
+              </select>
+            </div>
           </div>
 
-          <button
-            onClick={generateDraftFromFacts}
-            disabled={!selectedProduct}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-purple-600 hover:bg-purple-500 text-white disabled:opacity-50"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            Draft Verified Copy
-          </button>
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800/80 space-y-2 text-xs">
+            <p className="font-semibold text-slate-800 dark:text-slate-200">Anti-fabrication rules</p>
+            <ul className="space-y-1.5 text-slate-500 dark:text-slate-400">
+              <li>No fake ratings or testimonials</li>
+              <li>No personal usage claims</li>
+              <li>No unverified MRP or discounts</li>
+              <li>Disclosure appended automatically</li>
+            </ul>
+          </div>
+        </div>
+
+        {/* CENTER PANEL: Editor */}
+        <div className="xl:col-span-5 bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+          {selectedProduct && (
+            <div className="pb-4 border-b border-slate-200 dark:border-slate-800/80 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span>{selectedProduct.merchant} · {selectedProduct.category.replace(/_/g, ' ')}</span>
+                <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-medium">
+                  {getPublicPriceLabel(selectedProduct)}
+                </span>
+              </div>
+              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">{selectedProduct.title}</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
+                {selectedProduct.description || 'No verified specifications recorded yet.'}
+              </p>
+            </div>
+          )}
 
           <div>
-            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Social Caption (with disclosure)</label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="text-xs font-medium text-slate-600 dark:text-slate-300">Caption editor</label>
+              <span className="text-[11px] font-mono tabular-nums text-slate-400">{caption.length} / 2200</span>
+            </div>
             <textarea
-              rows={4}
+              rows={7}
               value={caption}
               onChange={(e) => setCaption(e.target.value)}
-              placeholder={language === 'ta' ? 'தமிழ் விளக்கவுரையை உள்ளிடவும்...' : 'Write or draft verified caption...'}
-              className="w-full px-3 py-2.5 text-sm font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              placeholder={language === 'ta' ? 'தமிழ் விளக்கவுரையை உள்ளிடவும்...' : 'Compose or generate verified product copy...'}
+              className="w-full px-3.5 py-2.5 text-sm leading-relaxed font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-violet-500/50"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">Reel Narration Script</label>
-            <textarea
-              rows={4}
-              value={narration}
-              onChange={(e) => setNarration(e.target.value)}
-              placeholder={language === 'ta' ? 'தமிழ் குரல்வழி உரை (Devanagari/Bengali நிராகரிக்கப்படும்)...' : 'Narration-only Reel script...'}
-              className="w-full px-3 py-2.5 text-sm font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">Hashtags</label>
+            <input
+              value={hashtagsText}
+              onChange={(e) => setHashtagsText(e.target.value)}
+              placeholder="#VerifiedOffer #TechTamil #AffiliatePick"
+              className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
             />
           </div>
 
+          <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Required affiliate disclosure</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!caption.includes(disclosure)) {
+                    setCaption((prev) => `${prev.trim()}${prev.trim() ? '\n\n' : ''}${disclosure}`);
+                  }
+                }}
+                className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+              >
+                Append to caption
+              </button>
+            </div>
+            <p className="text-[11px] font-tamil text-slate-500 dark:text-slate-400 leading-relaxed">{disclosure}</p>
+          </div>
+
+          {contentType === 'script' && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                Optional narration script (music-only Reels remain default)
+              </label>
+              <textarea
+                rows={4}
+                value={narration}
+                onChange={(e) => setNarration(e.target.value)}
+                placeholder={language === 'ta' ? 'தமிழ் குரல்வழி உரை (Devanagari/Bengali நிராகரிக்கப்படும்)...' : 'Optional narration script...'}
+                className="w-full px-3 py-2.5 text-xs font-tamil rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+          )}
+
           {language === 'ta' && taCheck && (narration || caption) && (
-            <div className={`p-3.5 rounded-lg border text-xs space-y-1 ${taCheck.valid ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'}`}>
+            <div className={`p-3 rounded-lg border text-xs space-y-1 ${taCheck.valid ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'}`}>
               <p className="font-medium">
                 Tamil Script Validation: {taCheck.valid ? `Passed (${Math.round(taCheck.tamilRatio * 100)}% Tamil)` : 'Failed'}
               </p>
               {taCheck.errors.map((err) => (
                 <p key={err}>{err}</p>
               ))}
-              {taCheck.valid && (
-                <p className="text-[11px] opacity-90 font-tamil">TTS normalized: {taCheck.normalizedText}</p>
-              )}
             </div>
           )}
 
           {notice && <p className="text-xs text-slate-500 dark:text-slate-400">{notice}</p>}
 
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800/80">
             <button
-              onClick={handleSave}
+              type="button"
+              onClick={generateDraftFromFacts}
               disabled={!selectedProduct}
-              className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
             >
-              Save Draft for Review
+              <RefreshCw className="w-3.5 h-3.5" />
+              Regenerate from facts
             </button>
+            <div className="flex items-center gap-2">
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('media')}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Open Media Studio
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={!selectedProduct}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              >
+                Save Draft
+              </button>
+            </div>
           </div>
         </div>
 
-        <div className="lg:col-span-5 space-y-4">
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-3">
-            <h2 className="text-sm font-semibold">Anti-fabrication guardrails</h2>
-            <ul className="text-xs text-slate-600 dark:text-slate-400 space-y-2">
-              <li>No fake reviews, star ratings, or testimonials</li>
-              <li>No claims of personal product usage</li>
-              <li>No fabricated MRP or unverified discounts</li>
-              <li>Automatic affiliate disclosure appended to every caption</li>
-              <li>No silent English fallback when Tamil voice is selected</li>
+        {/* RIGHT PANEL: Live Preview, Quality Checklist & Draft History */}
+        <div className="xl:col-span-4 space-y-5">
+          {/* Live Instagram Preview */}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-7 h-7 rounded-full bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 flex items-center justify-center text-[11px] font-bold shrink-0">
+                  {(workspace.brandKit.storeName || 'A').slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold truncate">{workspace.brandKit.storeName || 'AffiliatePilot'}</p>
+                  <p className="text-[10px] text-slate-400">
+                    {platform === 'instagram_reel' ? 'Reel preview' : platform === 'facebook_page' ? 'Facebook preview' : 'Instagram feed preview'}
+                  </p>
+                </div>
+              </div>
+              {readiness && (
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {readiness.score}% ready
+                </span>
+              )}
+            </div>
+            <SafeImage
+              src={canShowProductImage ? selectedProduct?.imageUrl : undefined}
+              alt={selectedProduct?.title || 'Product preview'}
+              fallbackLabel={selectedProduct ? 'Text-only verified layout (no authorized image)' : 'Select a product'}
+              className="w-full h-56 object-cover"
+            />
+            <div className="p-4 space-y-2">
+              <p className="text-xs leading-relaxed font-tamil whitespace-pre-wrap text-slate-700 dark:text-slate-300">
+                <span className="font-semibold text-slate-900 dark:text-slate-100 mr-1.5">
+                  {(workspace.brandKit.storeName || 'store').toLowerCase().replace(/\s+/g, '')}
+                </span>
+                {caption.trim() || 'Draft caption preview will appear here.'}
+              </p>
+              {parsedHashtags.length > 0 && (
+                <p className="text-[11px] text-blue-600 dark:text-blue-400 break-words">
+                  {parsedHashtags.join(' ')}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Content Quality Checklist */}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                Pre-publish checklist
+              </h2>
+              <span className={`text-xs font-mono tabular-nums font-semibold ${quality.passedAll ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                {quality.score}%
+              </span>
+            </div>
+            <ul className="space-y-2">
+              {quality.checks.map((item) => (
+                <li key={item.id} className="flex items-start justify-between gap-2 text-xs">
+                  <span className={item.passed ? 'text-slate-700 dark:text-slate-200' : 'text-amber-700 dark:text-amber-300'}>
+                    {item.passed ? '✓ ' : '○ '}
+                    {item.label}
+                  </span>
+                  <span className="text-[11px] text-slate-400 shrink-0 text-right">{item.detail}</span>
+                </li>
+              ))}
             </ul>
           </div>
 
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+          {/* Saved Draft History */}
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
             <h2 className="text-sm font-semibold">Saved drafts ({activeDrafts.length})</h2>
             {isLive && liveDraftsQuery.isLoading ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">Loading workspace drafts...</p>
             ) : activeDrafts.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">No drafts saved in this workspace yet.</p>
             ) : (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800/60">
+              <div className="divide-y divide-slate-200 dark:divide-slate-800/60 max-h-72 overflow-y-auto">
                 {activeDrafts.map((d) => (
-                  <div key={d.id} className="py-3 space-y-2">
+                  <div key={d.id} className="py-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold truncate">{d.productTitle}</span>
-                      <span className="text-[11px] uppercase text-slate-500">{d.language} · {d.status}</span>
+                      <span className="text-[11px] text-slate-500 whitespace-nowrap">{d.language.toUpperCase()} · {d.status}</span>
                     </div>
-                    <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-3">{d.shortCaption}</p>
-                    {d.status !== 'approved' && (
+                    <p className="text-xs font-tamil text-slate-600 dark:text-slate-400 line-clamp-2">{d.shortCaption}</p>
+                    <div className="flex items-center gap-3">
                       <button
-                        onClick={() => onApproveDraft(d.id)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                        type="button"
+                        onClick={() => {
+                          setProductId(d.productId);
+                          setLanguage(d.language);
+                          setCaption(d.shortCaption);
+                          if (d.hashtags.length) setHashtagsText(d.hashtags.join(' '));
+                          if (d.reelNarration) setNarration(d.reelNarration);
+                        }}
+                        className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
                       >
-                        <Check className="w-3.5 h-3.5" />
-                        Approve draft
+                        Load into editor
                       </button>
-                    )}
+                      {d.status !== 'approved' && (
+                        <button
+                          type="button"
+                          onClick={() => onApproveDraft(d.id)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+                        >
+                          <Check className="w-3 h-3" />
+                          Approve
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -531,7 +806,13 @@ export function MediaStudioView({
   const [productId, setProductId] = useState(products[0]?.id || '');
   const [selectedDraftId, setSelectedDraftId] = useState('');
   const [format, setFormat] = useState<'1080x1080' | '1080x1350' | '1080x1920'>('1080x1080');
-  const [presetKey, setPresetKey] = useState('featured_product');
+  const [presetKey, setPresetKey] = useState('cinematic_tech');
+  const [templateCategory, setTemplateCategory] = useState<'All' | TemplateCategory>('All');
+  const [canvasZoom, setCanvasZoom] = useState<number>(1);
+  const [showSafeGuides, setShowSafeGuides] = useState<boolean>(false);
+  const [accentOverride, setAccentOverride] = useState<string>('');
+  const [ctaLabel, setCtaLabel] = useState<string>('View verified offer on storefront');
+  const [activeSceneIdx, setActiveSceneIdx] = useState<number>(0);
   const [language, setLanguage] = useState<'en' | 'ta'>('ta');
   const [voice, setVoice] = useState<'ta-IN-ValluvarNeural' | 'ta-IN-PallaviNeural' | 'en-IN-NeerjaNeural'>('ta-IN-ValluvarNeural');
   const [reelScript, setReelScript] = useState(
@@ -684,7 +965,17 @@ export function MediaStudioView({
   }, [activeProducts, productId]);
 
   const selectedProduct = activeProducts.find((p) => p.id === productId) || activeProducts[0];
-  const preset = PRESETS.find((p) => p.key === presetKey) || PRESETS[0];
+  const activeTemplate: StudioTemplate = getTemplateById(presetKey);
+  const preset = {
+    key: activeTemplate.id,
+    label: activeTemplate.label,
+    bg: activeTemplate.bgTop,
+    accent: activeTemplate.accent,
+  };
+  const filteredTemplates =
+    templateCategory === 'All'
+      ? STUDIO_TEMPLATES
+      : STUDIO_TEMPLATES.filter((t) => t.category === templateCategory);
   const taValidation = language === 'ta' ? validateTamilScript(reelScript) : null;
   const srtPreview = buildSrtPreview(reelScript, 24);
 
@@ -722,7 +1013,7 @@ export function MediaStudioView({
     ? activeDrafts.filter((d) => d.productId === selectedProduct.id)
     : [];
 
-  // Canvas preview with responsive wrapping, safe 72px margins, brand kit, neutral header fallback
+  // Canvas preview with 15 distinct template compositions, typography, safe guides & rights gating
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !selectedProduct) return;
@@ -735,92 +1026,251 @@ export function MediaStudioView({
     const margin = 72;
     const contentW = w - margin * 2;
     const verifiedDeal = isVerifiedDeal(selectedProduct);
-    const effectiveLabel =
-      preset.key === 'deal_of_the_day' && !verifiedDeal ? 'FEATURED PRODUCT' : preset.label.toUpperCase();
-    const accent = workspace.brandKit.primaryColor || preset.accent;
+    const tpl = activeTemplate;
+    const isLight = Boolean(tpl.isLight);
+    const accent = accentOverride || tpl.accent || workspace.brandKit.primaryColor;
+    const textPrimary = tpl.textPrimary;
+    const textMuted = tpl.textMuted;
+    const effectiveEyebrow =
+      tpl.requiresVerifiedDeal && !verifiedDeal
+        ? 'FEATURED PRODUCT'
+        : tpl.requiresComparison
+          ? 'VERIFIED OVERVIEW'
+          : tpl.eyebrow;
 
-    ctx.fillStyle = preset.bg;
+    const fontDisplay =
+      tpl.fontStyle === 'editorial'
+        ? '"Georgia", "Noto Sans Tamil", serif'
+        : tpl.fontStyle === 'mono'
+          ? '"JetBrains Mono", "Noto Sans Tamil", monospace'
+          : '"Plus Jakarta Sans", "Noto Sans Tamil", sans-serif';
+
+    // Background gradient per template palette
+    const bgGrad = ctx.createLinearGradient(0, 0, tpl.layoutType === 'diagonal' ? w : 0, h);
+    bgGrad.addColorStop(0, tpl.bgTop);
+    bgGrad.addColorStop(1, tpl.bgBottom);
+    ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = accent;
-    ctx.fillRect(0, 0, w, 14);
+    // Distinct decorative composition geometry per layoutType
+    if (tpl.layoutType === 'diagonal') {
+      ctx.save();
+      ctx.fillStyle = `${accent}26`;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.55, 0);
+      ctx.lineTo(w, 0);
+      ctx.lineTo(w, h * 0.5);
+      ctx.lineTo(w * 0.35, h * 0.65);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (tpl.layoutType === 'cyber_grid') {
+      ctx.save();
+      ctx.strokeStyle = `${accent}22`;
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx <= w; gx += 72) {
+        ctx.beginPath();
+        ctx.moveTo(gx, 0);
+        ctx.lineTo(gx, h);
+        ctx.stroke();
+      }
+      for (let gy = 0; gy <= h; gy += 72) {
+        ctx.beginPath();
+        ctx.moveTo(0, gy);
+        ctx.lineTo(w, gy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (tpl.layoutType === 'luxury_frame') {
+      ctx.strokeStyle = `${accent}99`;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(36, 36, w - 72, h - 72);
+      ctx.strokeStyle = `${accent}44`;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(48, 48, w - 96, h - 96);
+    } else if (tpl.layoutType === 'promo') {
+      ctx.fillStyle = `${accent}1F`;
+      ctx.fillRect(0, 0, w, 128);
+    } else {
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, w, 12);
+    }
 
-    // Header row (neutral label + brand watermark)
+    // Header row
     ctx.fillStyle = accent;
-    ctx.font = '700 26px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(effectiveLabel, margin, 74);
+    ctx.font = `700 24px ${fontDisplay}`;
+    ctx.fillText(effectiveEyebrow, margin, 82);
 
-    ctx.fillStyle = 'rgba(226,232,240,0.75)';
-    ctx.font = '600 22px "Plus Jakarta Sans", sans-serif';
-    const watermark = (workspace.brandKit.storeName || 'AffiliatePilot AI').slice(0, 28);
+    ctx.fillStyle = isLight ? 'rgba(15,23,42,0.65)' : 'rgba(226,232,240,0.72)';
+    ctx.font = '600 21px "Plus Jakarta Sans", sans-serif';
+    const watermark = (workspace.brandKit.storeName || 'AffiliatePilot').slice(0, 28);
     const wmWidth = ctx.measureText(watermark).width;
-    ctx.fillText(watermark, w - margin - wmWidth, 74);
+    ctx.fillText(watermark, w - margin - wmWidth, 82);
 
-    // Image / honest text-only frame
-    const imgTop = 112;
-    const imgH = Math.floor(h * (format === '1080x1920' ? 0.36 : 0.40));
     const hasRights = ['authorized', 'licensed', 'user_owned'].includes(selectedProduct.imageRights);
-
-    ctx.fillStyle = '#0C1527';
-    ctx.fillRect(margin, imgTop, contentW, imgH);
-    ctx.strokeStyle = 'rgba(148,163,184,0.28)';
-    ctx.lineWidth = 2;
-    ctx.strokeRect(margin, imgTop, contentW, imgH);
-
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '500 26px "DM Sans", sans-serif';
-    const frameLines = wrapCanvasText(
-      ctx,
+    const frameText =
       hasRights && selectedProduct.imageUrl
-        ? 'Authorized product image attached (rendered server-side by Pillow/RAQM)'
-        : 'Text-only verified layout — no authorized product photo attached',
-      contentW - 64,
-      2
-    );
-    frameLines.forEach((line, idx) => {
-      const lw = ctx.measureText(line).width;
-      ctx.fillText(line, margin + (contentW - lw) / 2, imgTop + imgH / 2 + idx * 34 - ((frameLines.length - 1) * 17));
-    });
+        ? 'Authorized product image attached (rendered server-side)'
+        : 'Text-only verified layout — no authorized photo attached';
 
-    // Details section with wrapped title & safe footer reserve
-    let cursorY = imgTop + imgH + 60;
+    const drawMediaBox = (x: number, y: number, bw: number, bh: number) => {
+      ctx.fillStyle = tpl.surfaceTint;
+      ctx.fillRect(x, y, bw, bh);
+      ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.28)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, bw, bh);
+      ctx.fillStyle = textMuted;
+      ctx.font = '500 22px "Inter", "Noto Sans Tamil", sans-serif';
+      const lines = wrapCanvasText(ctx, frameText, bw - 48, 3);
+      lines.forEach((line, idx) => {
+        const lw = ctx.measureText(line).width;
+        ctx.fillText(line, x + (bw - lw) / 2, y + bh / 2 + idx * 30 - ((lines.length - 1) * 15));
+      });
+    };
+
     const footerText = language === 'ta' ? workspace.disclosureTa : workspace.disclosureEn;
-    ctx.font = '400 22px "Noto Sans Tamil", "DM Sans", sans-serif';
+    ctx.font = '400 21px "Noto Sans Tamil", "Inter", sans-serif';
     const disclosureLines = wrapCanvasText(ctx, footerText, contentW, 3);
-    const footerReserve = margin + disclosureLines.length * 30 + 24;
+    const footerReserve = margin + disclosureLines.length * 28 + 26;
 
-    ctx.fillStyle = accent;
-    ctx.font = '600 25px "DM Sans", sans-serif';
-    ctx.fillText(selectedProduct.merchant || 'Authorized Merchant', margin, cursorY);
-    cursorY += 46;
+    let cursorY = 128;
 
-    const titleFontSize = format === '1080x1920' ? 44 : 40;
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = `700 ${titleFontSize}px "Noto Sans Tamil", "Plus Jakarta Sans", sans-serif`;
-    const titleLines = wrapCanvasText(ctx, selectedProduct.title, contentW, 3);
-    titleLines.forEach((line) => {
-      if (cursorY < h - footerReserve - 80) {
-        ctx.fillText(line, margin, cursorY);
-        cursorY += titleFontSize + 12;
+    if (tpl.layoutType === 'split') {
+      const colW = Math.floor(contentW * 0.48);
+      drawMediaBox(margin, 124, colW, Math.floor(h * 0.46));
+      const textX = margin + colW + 32;
+      const textW = contentW - colW - 32;
+      cursorY = 158;
+      ctx.fillStyle = accent;
+      ctx.font = `600 22px ${fontDisplay}`;
+      ctx.fillText(selectedProduct.merchant || 'Merchant', textX, cursorY);
+      cursorY += 44;
+      ctx.fillStyle = textPrimary;
+      ctx.font = `700 34px ${fontDisplay}`;
+      wrapCanvasText(ctx, selectedProduct.title, textW, 4).forEach((ln) => {
+        ctx.fillText(ln, textX, cursorY);
+        cursorY += 44;
+      });
+      cursorY += 16;
+      const priceRestricted = isProductPriceRestricted(selectedProduct);
+      ctx.fillStyle = priceRestricted ? '#F59E0B' : accent;
+      ctx.font = priceRestricted ? '700 28px "Plus Jakarta Sans", sans-serif' : '700 42px "JetBrains Mono", monospace';
+      wrapCanvasText(ctx, getPublicPriceLabel(selectedProduct), textW, 2).forEach((ln) => {
+        ctx.fillText(ln, textX, cursorY);
+        cursorY += 48;
+      });
+    } else if (tpl.layoutType === 'typography') {
+      // Minimal bold typographic editorial layout
+      ctx.fillStyle = accent;
+      ctx.fillRect(margin, 134, 88, 6);
+      cursorY = 200;
+      ctx.fillStyle = textPrimary;
+      ctx.font = `700 ${format === '1080x1920' ? 62 : 52}px ${fontDisplay}`;
+      wrapCanvasText(ctx, selectedProduct.title, contentW, 3).forEach((ln) => {
+        ctx.fillText(ln, margin, cursorY);
+        cursorY += format === '1080x1920' ? 76 : 64;
+      });
+      cursorY += 20;
+      ctx.fillStyle = textMuted;
+      ctx.font = '400 26px "Inter", "Noto Sans Tamil", sans-serif';
+      wrapCanvasText(ctx, selectedProduct.description || 'Verified specifications only.', contentW, 3).forEach((ln) => {
+        ctx.fillText(ln, margin, cursorY);
+        cursorY += 36;
+      });
+      cursorY += 30;
+      drawMediaBox(margin, cursorY, contentW, Math.max(160, h - footerReserve - cursorY - 120));
+      cursorY = h - footerReserve - 54;
+      const priceRestricted = isProductPriceRestricted(selectedProduct);
+      ctx.fillStyle = priceRestricted ? '#F59E0B' : accent;
+      ctx.font = priceRestricted ? '700 34px "Plus Jakarta Sans", sans-serif' : '700 48px "JetBrains Mono", monospace';
+      ctx.fillText(getPublicPriceLabel(selectedProduct), margin, cursorY);
+    } else if (tpl.layoutType === 'spec_grid') {
+      const imgH = Math.floor(h * 0.30);
+      drawMediaBox(margin, 118, contentW, imgH);
+      cursorY = 118 + imgH + 46;
+      ctx.fillStyle = textPrimary;
+      ctx.font = `700 36px ${fontDisplay}`;
+      wrapCanvasText(ctx, selectedProduct.title, contentW, 2).forEach((ln) => {
+        ctx.fillText(ln, margin, cursorY);
+        cursorY += 46;
+      });
+      // Two verified spec cells
+      const specParts = (selectedProduct.description || 'Verified listing · Authorized URL')
+        .split(/[,.;]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 4);
+      const cellW = (contentW - 20) / 2;
+      const cellH = 88;
+      specParts.forEach((sp, i) => {
+        const cx = margin + (i % 2) * (cellW + 20);
+        const cy = cursorY + 14 + Math.floor(i / 2) * (cellH + 16);
+        if (cy + cellH < h - footerReserve - 72) {
+          ctx.fillStyle = tpl.surfaceTint;
+          ctx.fillRect(cx, cy, cellW, cellH);
+          ctx.strokeStyle = `${accent}55`;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(cx, cy, cellW, cellH);
+          ctx.fillStyle = textPrimary;
+          ctx.font = '500 20px "Inter", "Noto Sans Tamil", sans-serif';
+          const ln = wrapCanvasText(ctx, sp, cellW - 24, 2);
+          ln.forEach((l, li) => ctx.fillText(l, cx + 12, cy + 36 + li * 26));
+        }
+      });
+      const priceRestricted = isProductPriceRestricted(selectedProduct);
+      ctx.fillStyle = priceRestricted ? '#F59E0B' : accent;
+      ctx.font = priceRestricted ? '700 30px "Plus Jakarta Sans", sans-serif' : '700 44px "JetBrains Mono", monospace';
+      ctx.fillText(getPublicPriceLabel(selectedProduct), margin, h - footerReserve - 36);
+    } else {
+      // editorial, centered, luxury_frame, diagonal, comparison, promo, studio_light, cyber_grid
+      const imgH = Math.floor(h * (format === '1080x1920' ? 0.36 : 0.40));
+      const boxW = tpl.layoutType === 'centered' ? contentW - 80 : contentW;
+      const boxX = tpl.layoutType === 'centered' ? margin + 40 : margin;
+      drawMediaBox(boxX, 118, boxW, imgH);
+      cursorY = 118 + imgH + 56;
+      ctx.fillStyle = accent;
+      ctx.font = `600 23px ${fontDisplay}`;
+      const merchText = selectedProduct.merchant || 'Authorized Merchant';
+      if (tpl.layoutType === 'centered') {
+        ctx.fillText(merchText, (w - ctx.measureText(merchText).width) / 2, cursorY);
+      } else {
+        ctx.fillText(merchText, margin, cursorY);
       }
-    });
+      cursorY += 46;
 
-    cursorY += 16;
-    const priceRestricted = isProductPriceRestricted(selectedProduct);
-    ctx.fillStyle = priceRestricted ? '#F59E0B' : '#10B981';
-    ctx.font = priceRestricted
-      ? '700 36px "Plus Jakarta Sans", sans-serif'
-      : '700 54px "JetBrains Mono", monospace';
-    const priceLines = wrapCanvasText(ctx, getPublicPriceLabel(selectedProduct), contentW, 2);
-    priceLines.forEach((line) => {
-      if (cursorY < h - footerReserve) {
-        ctx.fillText(line, margin, cursorY);
-        cursorY += priceRestricted ? 44 : 62;
-      }
-    });
+      const titleSize = format === '1080x1920' ? 44 : 38;
+      ctx.fillStyle = textPrimary;
+      ctx.font = `700 ${titleSize}px ${fontDisplay}`;
+      wrapCanvasText(ctx, selectedProduct.title, contentW, 3).forEach((line) => {
+        if (cursorY < h - footerReserve - 92) {
+          const drawX = tpl.layoutType === 'centered' ? (w - ctx.measureText(line).width) / 2 : margin;
+          ctx.fillText(line, drawX, cursorY);
+          cursorY += titleSize + 12;
+        }
+      });
+
+      cursorY += 16;
+      const priceRestricted = isProductPriceRestricted(selectedProduct);
+      ctx.fillStyle = priceRestricted ? '#F59E0B' : isLight ? '#059669' : '#10B981';
+      ctx.font = priceRestricted ? '700 34px "Plus Jakarta Sans", sans-serif' : '700 52px "JetBrains Mono", monospace';
+      wrapCanvasText(ctx, getPublicPriceLabel(selectedProduct), contentW, 2).forEach((line) => {
+        if (cursorY < h - footerReserve - 36) {
+          const drawX = tpl.layoutType === 'centered' ? (w - ctx.measureText(line).width) / 2 : margin;
+          ctx.fillText(line, drawX, cursorY);
+          cursorY += 54;
+        }
+      });
+    }
+
+    // CTA micro-line above footer disclosure
+    if (ctaLabel.trim()) {
+      ctx.fillStyle = accent;
+      ctx.font = '600 22px "Plus Jakarta Sans", "Noto Sans Tamil", sans-serif';
+      ctx.fillText(ctaLabel.slice(0, 48), margin, h - footerReserve - 16);
+    }
 
     // Wrapped footer disclosure anchored safely inside bottom margin
-    ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+    ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.22)';
     ctx.lineWidth = 1;
     const dividerY = h - footerReserve + 4;
     ctx.beginPath();
@@ -828,12 +1278,33 @@ export function MediaStudioView({
     ctx.lineTo(w - margin, dividerY);
     ctx.stroke();
 
-    ctx.fillStyle = '#94A3B8';
-    ctx.font = '400 22px "Noto Sans Tamil", "DM Sans", sans-serif';
+    ctx.fillStyle = textMuted;
+    ctx.font = '400 21px "Noto Sans Tamil", "Inter", sans-serif';
     disclosureLines.forEach((line, idx) => {
-      ctx.fillText(line, margin, dividerY + 34 + idx * 30);
+      ctx.fillText(line, margin, dividerY + 32 + idx * 28);
     });
-  }, [selectedProduct, format, preset, language, workspace.disclosureEn, workspace.disclosureTa, workspace.brandKit]);
+
+    // Optional safe-area guide overlay (preview only)
+    if (showSafeGuides) {
+      ctx.save();
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = 'rgba(244,63,94,0.65)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(margin, margin, w - margin * 2, h - margin * 2);
+      ctx.restore();
+    }
+  }, [
+    selectedProduct,
+    format,
+    activeTemplate,
+    accentOverride,
+    ctaLabel,
+    showSafeGuides,
+    language,
+    workspace.disclosureEn,
+    workspace.disclosureTa,
+    workspace.brandKit,
+  ]);
 
   const refreshStudioQueries = () => {
     queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs', baseUrl, liveWorkspaceId] });
@@ -1395,21 +1866,75 @@ export function MediaStudioView({
                 </select>
               </div>
             )}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Template preset</label>
-                <select
-                  value={presetKey}
-                  onChange={(e) => setPresetKey(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                >
-                  {PRESETS.map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Template gallery ({STUDIO_TEMPLATES.length} presets)
+                </label>
+                <span className="text-[11px] text-slate-400">{activeTemplate.category}</span>
               </div>
+              <div className="flex flex-wrap gap-1">
+                {(['All', 'Tech', 'Luxury', 'Minimal', 'Editorial', 'Promotional'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setTemplateCategory(cat)}
+                    className={`px-2 py-1 text-[11px] font-medium rounded-md transition-colors ${
+                      templateCategory === cat
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-slate-100 dark:bg-[#060D1A] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
+                {filteredTemplates.map((tpl) => {
+                  const selected = tpl.id === activeTemplate.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setPresetKey(tpl.id);
+                        setAccentOverride('');
+                      }}
+                      className={`text-left rounded-lg border overflow-hidden transition-colors ${
+                        selected
+                          ? 'border-blue-500 ring-1 ring-blue-500/40'
+                          : 'border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
+                      }`}
+                    >
+                      <div
+                        className="h-10 p-1.5 flex items-end justify-between"
+                        style={{
+                          background: `linear-gradient(135deg, ${tpl.bgTop}, ${tpl.bgBottom})`,
+                        }}
+                      >
+                        <span
+                          className="w-5 h-1 rounded-sm"
+                          style={{ backgroundColor: tpl.accent }}
+                        />
+                        <span
+                          className="text-[9px] font-mono uppercase opacity-80"
+                          style={{ color: tpl.textPrimary }}
+                        >
+                          {tpl.layoutType.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div className="px-2 py-1.5 bg-white dark:bg-[#091121]">
+                        <p className="text-[11px] font-medium truncate text-slate-800 dark:text-slate-200">
+                          {tpl.label}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-slate-500 mb-1">Language</label>
                 <select
@@ -1425,6 +1950,35 @@ export function MediaStudioView({
                   <option value="en">English</option>
                 </select>
               </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Brand accent</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={accentOverride || activeTemplate.accent}
+                    onChange={(e) => setAccentOverride(e.target.value)}
+                    aria-label="Brand accent color"
+                    className="h-8 w-10 rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAccentOverride('')}
+                    className="text-[11px] text-slate-500 hover:underline"
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Closing CTA text</label>
+              <input
+                value={ctaLabel}
+                onChange={(e) => setCtaLabel(e.target.value)}
+                placeholder="View verified offer on storefront"
+                className="w-full px-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
             </div>
             <div>
               <label className="block text-xs text-slate-500 mb-1">Output format</label>
@@ -1896,13 +2450,111 @@ export function MediaStudioView({
 
         {/* Live canvas preview */}
         <div className="lg:col-span-7 space-y-4">
-          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col items-center justify-center gap-3">
-            <canvas
-              ref={canvasRef}
-              className="max-h-[500px] w-auto max-w-full rounded-lg border border-slate-700/60"
-            />
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800/80">
+              <div className="text-xs">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">{activeTemplate.label}</span>
+                <span className="text-slate-400"> · {activeTemplate.layoutType.replace('_', ' ')} · {format}</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCanvasZoom((z) => Math.max(0.7, Number((z - 0.15).toFixed(2))))}
+                  aria-label="Zoom out"
+                  className="p-1.5 rounded-md border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="text-[11px] font-mono tabular-nums w-10 text-center text-slate-500">
+                  {Math.round(canvasZoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCanvasZoom((z) => Math.min(1.25, Number((z + 0.15).toFixed(2))))}
+                  aria-label="Zoom in"
+                  className="p-1.5 rounded-md border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSafeGuides((v) => !v)}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                    showSafeGuides
+                      ? 'border-rose-500 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Safe guides
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-center overflow-auto py-2 min-h-[360px]">
+              <canvas
+                ref={canvasRef}
+                style={{ transform: `scale(${canvasZoom})`, transformOrigin: 'center center' }}
+                className="max-h-[480px] w-auto max-w-full rounded-lg border border-slate-300 dark:border-slate-700/60 transition-transform duration-150"
+              />
+            </div>
+
+            {/* Bottom Interactive Video Scene Timeline */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleAudition()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-[11px] font-semibold"
+                  >
+                    {isAuditioning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                    {isAuditioning ? 'Pause' : 'Preview beat'}
+                  </button>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {musicOnly ? 'Music-only Reel' : 'Narrated Reel'} · {reelDuration}s · 30 FPS
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-slate-400">
+                  Scene {activeSceneIdx + 1}: {showcaseStages[activeSceneIdx]?.label}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {showcaseStages.map((st, idx) => (
+                  <button
+                    key={st.key}
+                    type="button"
+                    onClick={() => setActiveSceneIdx(idx)}
+                    className={`p-2 rounded-lg border text-left transition-colors ${
+                      activeSceneIdx === idx
+                        ? 'border-blue-500 bg-blue-500/10'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <span className="block text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      {idx + 1}. {st.label}
+                    </span>
+                    <span className="block font-mono text-[10px] text-slate-500 mt-0.5">{st.range}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex items-center gap-px px-0.5">
+                {Array.from({ length: 40 }).map((_, i) => {
+                  const barPct = 35 + ((i * 37) % 60);
+                  return (
+                    <span
+                      key={i}
+                      style={{ height: `${barPct}%` }}
+                      className={`flex-1 rounded-sm ${
+                        isAuditioning ? 'bg-emerald-500' : 'bg-blue-500/60'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+
             <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
-              Live safe-margin layout preview ({format}). Server rendering uses Pillow + HarfBuzz/RAQM with Noto Tamil fonts.
+              Preview canvas ({format}). Server rendering uses Pillow + HarfBuzz/RAQM with Noto Sans Tamil fonts.
             </p>
           </div>
 

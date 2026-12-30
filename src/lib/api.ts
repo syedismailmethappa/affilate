@@ -533,7 +533,13 @@ export async function importWorkspaceProductsCsv(
   workspaceId: string,
   file: File,
   networkSlug = 'custom'
-): Promise<{ created?: number; updated?: number; skipped?: number; errors?: string[] }> {
+): Promise<{
+  created?: number;
+  updated?: number;
+  skipped?: number;
+  duplicates_skipped?: number;
+  errors?: string[];
+}> {
   const formData = new FormData();
   formData.append('workspace', workspaceId);
   formData.append('file', file);
@@ -632,16 +638,29 @@ export async function fetchVideoProjects(
 export async function fetchAutomationJobs(
   baseUrl: string,
   workspaceId: string,
-  jobType?: string
+  jobType?: string,
+  statusFilter?: string
 ): Promise<AutomationJobRecord[]> {
-  const params = new URLSearchParams({ workspace: workspaceId });
-  if (jobType) params.set('job_type', jobType);
-  const payload = await apiRequest<AutomationJobRecord[] | { results?: AutomationJobRecord[] }>(
-    baseUrl,
-    `/automation/jobs/?${params.toString()}`,
-    { method: 'GET' }
-  );
-  return unwrapList(payload);
+  const all: AutomationJobRecord[] = [];
+  let page = 1;
+  const maxPages = 10;
+  while (page <= maxPages) {
+    const params = new URLSearchParams({ workspace: workspaceId, page: String(page) });
+    if (jobType) params.set('job_type', jobType);
+    if (statusFilter) params.set('status', statusFilter);
+    const payload = await apiRequest<
+      AutomationJobRecord[] | PaginatedResponse<AutomationJobRecord>
+    >(baseUrl, `/automation/jobs/?${params.toString()}`, { method: 'GET' });
+    if (Array.isArray(payload)) {
+      all.push(...payload);
+      break;
+    }
+    const rows = Array.isArray(payload?.results) ? payload.results : [];
+    all.push(...rows);
+    if (!payload?.next || rows.length === 0) break;
+    page += 1;
+  }
+  return all;
 }
 
 export function enqueueImageRender(
@@ -742,6 +761,217 @@ export function cancelAutomationJob(baseUrl: string, jobId: string): Promise<Aut
     `/automation/jobs/${encodeURIComponent(jobId)}/cancel/`,
     { method: 'POST' }
   );
+}
+
+export function reconcileAutomationJob(
+  baseUrl: string,
+  jobId: string,
+  note = ''
+): Promise<AutomationJobRecord> {
+  return apiRequest<AutomationJobRecord>(
+    baseUrl,
+    `/automation/jobs/${encodeURIComponent(jobId)}/reconcile/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }
+  );
+}
+
+export interface DiscoveryScoringConfig {
+  weights: {
+    verified_status: number;
+    specs_completeness: number;
+    authorized_media: number;
+    valid_affiliate_url: number;
+    offer_freshness: number;
+    rotation_priority: number;
+  };
+  min_eligibility_score: number;
+  min_description_length: number;
+  max_verification_age_hours: number;
+  dedup_content_window_days: number;
+  require_authorized_media: boolean;
+  exclude_amazon_without_api: boolean;
+}
+
+export interface DiscoveryEligibility {
+  score: number;
+  tier: 'recommended' | 'eligible' | 'blocked';
+  eligible: boolean;
+  has_authorized_media: boolean;
+  has_restricted_media_only: boolean;
+  url_valid: boolean;
+  is_expired: boolean;
+  is_available: boolean;
+  verified_fresh: boolean;
+  specs_complete: boolean;
+  blockers: string[];
+  missing_checklist: string[];
+  breakdown: Record<string, number>;
+}
+
+export interface DiscoveryScoredProduct {
+  id: string;
+  title: string;
+  merchant: string;
+  category: string;
+  status: string;
+  availability: string;
+  network_name: string;
+  public_price_display: string;
+  affiliate_url: string;
+  short_code: string | null;
+  click_count_local: number;
+  image_url: string | null;
+  eligibility: DiscoveryEligibility;
+}
+
+export interface DiscoverySourceStatus {
+  id: string;
+  name: string;
+  status: string;
+  detail: string;
+  item_count: number;
+  supports_auto_sync: boolean;
+}
+
+export interface DiscoveryDuplicateGroup {
+  reason: string;
+  count: number;
+  products: Array<{
+    id: string;
+    title: string;
+    merchant: string;
+    status: string;
+    source_url: string;
+  }>;
+}
+
+export interface DiscoveryImportHistoryItem {
+  id: string;
+  action: string;
+  summary: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface DailySelectionPlan {
+  image_quota: number;
+  reel_quota: number;
+  selected_images: Array<Record<string, unknown> & { id: string; title: string; category: string; eligibility: DiscoveryEligibility }>;
+  selected_reels: Array<Record<string, unknown> & { id: string; title: string; category: string; music_only?: boolean; eligibility: DiscoveryEligibility }>;
+  skipped: Array<{ product_id: string; title: string; reason: string; score: number }>;
+  eligible_count: number;
+  total_catalog_count: number;
+  categories_covered: string[];
+  safeguards: {
+    dry_run: boolean;
+    allow_live_publishing: boolean;
+    amazon_scraping_blocked: boolean;
+    music_only_default: boolean;
+  };
+  next_discovery_at_ist: string;
+}
+
+export interface DiscoveryOverviewResponse {
+  workspace_id: string;
+  sources: DiscoverySourceStatus[];
+  scoring_config: DiscoveryScoringConfig;
+  scored_products: DiscoveryScoredProduct[];
+  recommended_products: DiscoveryScoredProduct[];
+  duplicate_groups: DiscoveryDuplicateGroup[];
+  duplicate_count: number;
+  import_history: DiscoveryImportHistoryItem[];
+  daily_plan: DailySelectionPlan;
+  next_discovery_at_ist: string;
+  safeguards: {
+    amazon_scraping_blocked: boolean;
+    no_fabricated_data: boolean;
+    no_auto_live_publish: boolean;
+  };
+}
+
+export function fetchDiscoveryOverview(
+  baseUrl: string,
+  workspaceId: string,
+  category?: string
+): Promise<DiscoveryOverviewResponse> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (category && category !== 'all') params.set('category', category);
+  return apiRequest<DiscoveryOverviewResponse>(
+    baseUrl,
+    `/commerce/discovery/overview/?${params.toString()}`,
+    { method: 'GET' }
+  );
+}
+
+export function saveDiscoveryScoringConfig(
+  baseUrl: string,
+  workspaceId: string,
+  config: Partial<DiscoveryScoringConfig>
+): Promise<DiscoveryScoringConfig> {
+  return apiRequest<DiscoveryScoringConfig>(baseUrl, '/commerce/discovery/scoring/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, ...config }),
+  });
+}
+
+export function runWorkspaceDiscovery(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{
+  exclusions: { expired_excluded: number; unavailable_excluded: number };
+  duplicate_groups: DiscoveryDuplicateGroup[];
+  daily_plan: DailySelectionPlan;
+  next_discovery_at_ist: string;
+}> {
+  return apiRequest(baseUrl, '/commerce/discovery/run/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function generateAffiliateLink(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    product: string;
+    partner_tag?: string;
+    destination_url?: string;
+  }
+): Promise<{
+  link: {
+    id: string;
+    short_code: string;
+    destination_url: string;
+    preserves_tracking_params: boolean;
+    click_count_local: number;
+  };
+  validation: {
+    valid: boolean;
+    url: string;
+    tracking_param: string;
+    applied_tag: boolean;
+    preserved_params: string[];
+  };
+  trackable_path: string;
+}> {
+  return apiRequest(baseUrl, '/commerce/links/generate/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function recordAffiliateClick(
+  baseUrl: string,
+  shortCode: string,
+  sourceChannel = 'storefront'
+): Promise<{ ok: boolean; click_count_local: number; destination_url: string }> {
+  return apiRequest(baseUrl, `/commerce/links/${encodeURIComponent(shortCode)}/click/`, {
+    method: 'POST',
+    body: JSON.stringify({ source_channel: sourceChannel }),
+  });
 }
 
 export function scheduleApprovedContent(

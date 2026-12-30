@@ -58,6 +58,7 @@ export interface Product {
   sourceUrl: string;
   imageUrl?: string;
   imageRights: MediaRightsStatus;
+  imageRightsStatus?: string;
   verifiedAt?: string;
   offerExpiresAt?: string;
   networkSlug: string;
@@ -116,6 +117,7 @@ export interface PublishingSlot {
   language: 'en' | 'ta';
   active: boolean;
   prepLeadMinutes: number;
+  dayOfWeek?: string;
 }
 
 export interface AutomationJob {
@@ -134,6 +136,7 @@ export interface AutomationJob {
   status: 'queued' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled' | 'awaiting_review';
   idempotencyKey: string;
   scheduledFor: string;
+  scheduledAt?: string;
   attemptCount: number;
   maxRetries: number;
   workerId?: string;

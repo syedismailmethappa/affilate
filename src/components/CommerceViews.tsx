@@ -1,25 +1,42 @@
-import { useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Copy,
   ImagePlus,
+  LayoutGrid,
+  Link2,
+  List,
+  Loader2,
   Pencil,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Star,
   Trash2,
   Upload,
+  Video,
   X,
 } from 'lucide-react';
-import { AffiliateNetworkAccount, MediaRightsStatus, Product, ProductCategory } from '../types';
+import {
+  AffiliateNetworkAccount,
+  AppRoute,
+  MediaRightsStatus,
+  Product,
+  ProductCategory,
+} from '../types';
 import {
   approveWorkspaceProduct,
   createWorkspaceProduct,
   deleteProductMedia,
   deleteWorkspaceProduct,
   fetchWorkspaceProducts,
+  generateAffiliateLink,
   importWorkspaceProductsCsv,
   setPrimaryProductMedia,
   updateWorkspaceProduct,
@@ -32,13 +49,17 @@ import {
   isProductPriceRestricted,
   isSafeHttpUrl,
 } from '../lib/validators';
-import { PageHeader, SafeImage } from './ui';
+import { computeProductReadiness } from '../lib/templates';
+import { Drawer, PageHeader, ReadinessMeter, SafeImage, StatCard } from './ui';
+import { DiscoveryDashboardPanel } from './DiscoveryDashboardPanel';
 
 interface CatalogProps {
   mode: 'discovery' | 'catalog' | 'deals';
   products: Product[];
   liveWorkspaceId?: string | null;
   apiBaseUrl?: string;
+  openAddTrigger?: number;
+  onNavigate?: (route: AppRoute) => void;
   onNotify?: (msg: string) => void;
   onProductUpdated?: (product: Product) => void;
   onAddProduct: (product: Product) => void;
@@ -46,6 +67,7 @@ interface CatalogProps {
   onToggleFavorite: (id: string) => void;
   onApproveProduct: (id: string) => void;
   onVerifyProduct: (id: string) => void;
+  onDeleteProduct?: (id: string) => void;
 }
 
 const CATEGORIES: ProductCategory[] = [
@@ -65,6 +87,8 @@ export function ProductCatalogView({
   products,
   liveWorkspaceId,
   apiBaseUrl,
+  openAddTrigger,
+  onNavigate,
   onNotify,
   onProductUpdated,
   onAddProduct,
@@ -72,6 +96,7 @@ export function ProductCatalogView({
   onToggleFavorite,
   onApproveProduct,
   onVerifyProduct,
+  onDeleteProduct,
 }: CatalogProps) {
   const queryClient = useQueryClient();
   const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
@@ -79,7 +104,19 @@ export function ProductCatalogView({
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
-  const [sortBy, setSortBy] = useState<'recent' | 'price_asc' | 'price_desc'>('recent');
+  const [sortBy, setSortBy] = useState<'recent' | 'price_asc' | 'price_desc' | 'readiness'>('recent');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [detailProductId, setDetailProductId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [partnerTagInput, setPartnerTagInput] = useState('');
+  const [generatedLinkResult, setGeneratedLinkResult] = useState<{
+    shortCode: string;
+    destinationUrl: string;
+    trackablePath: string;
+    clicks: number;
+    appliedTag: boolean;
+    preservedParams: string[];
+  } | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
   const [showCsvModal, setShowCsvModal] = useState(false);
@@ -88,6 +125,12 @@ export function ProductCatalogView({
   const [catalogBanner, setCatalogBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openAddTrigger && openAddTrigger > 0) {
+      setShowAddModal(true);
+    }
+  }, [openAddTrigger]);
 
   // Media management modal state
   const [mediaProductId, setMediaProductId] = useState<string | null>(null);
@@ -140,8 +183,55 @@ export function ProductCatalogView({
     });
     if (sortBy === 'price_asc') list = [...list].sort((a, b) => a.currentPrice - b.currentPrice);
     if (sortBy === 'price_desc') list = [...list].sort((a, b) => b.currentPrice - a.currentPrice);
+    if (sortBy === 'readiness') {
+      list = [...list].sort(
+        (a, b) => computeProductReadiness(b).score - computeProductReadiness(a).score
+      );
+    }
     return list;
   }, [activeProducts, mode, category, statusFilter, query, sortBy]);
+
+  const detailProduct = activeProducts.find((p) => p.id === detailProductId) ?? null;
+
+  const generateLinkMutation = useMutation({
+    mutationFn: (product: Product) =>
+      generateAffiliateLink(apiBaseUrl!, {
+        workspace: liveWorkspaceId!,
+        product: product.id,
+        partner_tag: partnerTagInput.trim() || undefined,
+      }),
+    onSuccess: (res) => {
+      setGeneratedLinkResult({
+        shortCode: res.link.short_code,
+        destinationUrl: res.link.destination_url,
+        trackablePath: res.trackable_path,
+        clicks: res.link.click_count_local,
+        appliedTag: res.validation.applied_tag,
+        preservedParams: res.validation.preserved_params,
+      });
+      onNotify?.(`Generated trackable affiliate link ${res.link.short_code}.`);
+      queryClient.invalidateQueries({ queryKey: ['discovery-overview'] });
+    },
+    onError: (err: Error) => {
+      setCatalogBanner({ kind: 'err', text: err.message });
+    },
+  });
+
+  const handleBulkVerify = async () => {
+    for (const id of selectedIds) {
+      const p = activeProducts.find((x) => x.id === id);
+      if (p) await handleVerifyAction(p);
+    }
+    setSelectedIds([]);
+  };
+
+  const handleBulkApprove = async () => {
+    for (const id of selectedIds) {
+      const p = activeProducts.find((x) => x.id === id);
+      if (p) await handleApproveAction(p);
+    }
+    setSelectedIds([]);
+  };
 
   const invalidateProductsCache = () => {
     queryClient.invalidateQueries({ queryKey: ['workspace-products', apiBaseUrl, liveWorkspaceId] });
@@ -487,9 +577,10 @@ export function ProductCatalogView({
         const summary = await importWorkspaceProductsCsv(apiBaseUrl!, liveWorkspaceId!, file, 'custom');
         invalidateProductsCache();
         await liveProductsQuery.refetch();
+        const dupCount = summary.duplicates_skipped ?? 0;
         setCsvFeedback({
           kind: 'ok',
-          text: `CSV imported to workspace: created ${summary.created ?? 0}, updated ${summary.updated ?? 0}, skipped ${summary.skipped ?? 0}.`,
+          text: `CSV imported to workspace: created ${summary.created ?? 0}, updated ${summary.updated ?? 0}, duplicates skipped ${dupCount}, skipped ${summary.skipped ?? 0}.`,
         });
         onNotify?.('CSV products imported into Django catalog.');
       } catch (err) {
@@ -616,6 +707,21 @@ export function ProductCatalogView({
         </div>
       )}
 
+      {mode === 'discovery' && (
+        <DiscoveryDashboardPanel
+          apiBaseUrl={apiBaseUrl}
+          liveWorkspaceId={liveWorkspaceId}
+          products={activeProducts}
+          selectedCategory={category}
+          onSelectProduct={(id) => {
+            setGeneratedLinkResult(null);
+            setDetailProductId(id);
+          }}
+          onNavigate={onNavigate}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* Filter Toolbar */}
       <div className="flex flex-col md:flex-row gap-3 md:items-center justify-between">
         <div className="relative flex-1 max-w-sm">
@@ -655,15 +761,60 @@ export function ProductCatalogView({
           </select>
           <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as 'recent' | 'price_asc' | 'price_desc')}
+            onChange={(e) => setSortBy(e.target.value as 'recent' | 'price_asc' | 'price_desc' | 'readiness')}
             className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800"
           >
             <option value="recent">Sort: Recent</option>
+            <option value="readiness">Sort: Readiness Score</option>
             <option value="price_asc">Price: Low to High</option>
             <option value="price_desc">Price: High to Low</option>
           </select>
+          <div className="flex items-center p-0.5 rounded-lg bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800">
+            <button
+              onClick={() => setViewMode('grid')}
+              aria-label="Grid view"
+              className={`p-1.5 rounded ${viewMode === 'grid' ? 'bg-slate-100 dark:bg-slate-800 text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setViewMode('list')}
+              aria-label="List view"
+              className={`p-1.5 rounded ${viewMode === 'list' ? 'bg-slate-100 dark:bg-slate-800 text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
+            >
+              <List className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
+
+      {selectedIds.length > 0 && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs">
+          <span className="font-medium text-emerald-800 dark:text-emerald-300 tabular-nums">
+            {selectedIds.length} product(s) selected
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleBulkVerify}
+              className="px-2.5 py-1 rounded-md border border-emerald-500/40 font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+            >
+              Bulk Verify
+            </button>
+            <button
+              onClick={handleBulkApprove}
+              className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+            >
+              Bulk Approve
+            </button>
+            <button
+              onClick={() => setSelectedIds([])}
+              className="px-2 py-1 text-slate-600 dark:text-slate-400 hover:underline"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Loading / Error / Empty states */}
       {isLive && liveProductsQuery.isLoading ? (
@@ -710,6 +861,111 @@ export function ProductCatalogView({
             </button>
           )}
         </div>
+      ) : viewMode === 'list' ? (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-slate-800/80">
+                <tr>
+                  <th className="px-4 py-3 text-left w-8">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible products"
+                      checked={selectedIds.length === filtered.length && filtered.length > 0}
+                      onChange={(e) =>
+                        setSelectedIds(e.target.checked ? filtered.map((p) => p.id) : [])
+                      }
+                      className="accent-emerald-600"
+                    />
+                  </th>
+                  <th className="px-3 py-3 text-left font-medium">Product</th>
+                  <th className="px-3 py-3 text-left font-medium">Status</th>
+                  <th className="px-3 py-3 text-left font-medium">Readiness</th>
+                  <th className="px-3 py-3 text-right font-medium">Price</th>
+                  <th className="px-5 py-3 text-right font-medium">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                {filtered.map((product) => {
+                  const readiness = computeProductReadiness(product);
+                  const checked = selectedIds.includes(product.id);
+                  return (
+                    <tr key={product.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedIds((prev) =>
+                              e.target.checked
+                                ? [...prev, product.id]
+                                : prev.filter((id) => id !== product.id)
+                            )
+                          }
+                          className="accent-emerald-600"
+                        />
+                      </td>
+                      <td className="px-3 py-3">
+                        <button
+                          onClick={() => {
+                            setGeneratedLinkResult(null);
+                            setDetailProductId(product.id);
+                          }}
+                          className="flex items-center gap-3 text-left min-w-[200px]"
+                        >
+                          <SafeImage
+                            src={
+                              ['authorized', 'licensed', 'user_owned'].includes(product.imageRights)
+                                ? product.imageUrl
+                                : undefined
+                            }
+                            alt={product.title}
+                            fallbackLabel="Text"
+                            className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[240px]">
+                              {product.title}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">
+                              {product.merchant} · {product.category.replace('_', ' ')}
+                            </p>
+                          </div>
+                        </button>
+                      </td>
+                      <td className="px-3 py-3 capitalize font-medium text-slate-600 dark:text-slate-300">
+                        {product.status}
+                      </td>
+                      <td className="px-3 py-3">
+                        <ReadinessMeter score={readiness.score} compact />
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                        {getPublicPriceLabel(product)}
+                      </td>
+                      <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
+                        <button
+                          onClick={() => {
+                            setGeneratedLinkResult(null);
+                            setDetailProductId(product.id);
+                          }}
+                          className="text-emerald-600 dark:text-emerald-400 font-medium hover:underline"
+                        >
+                          Inspect
+                        </button>
+                        <button
+                          onClick={() => openEditModal(product)}
+                          className="text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                        >
+                          Edit
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
       ) : (
         /* Product Grid */
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
@@ -717,21 +973,39 @@ export function ProductCatalogView({
             const rightsOk = ['authorized', 'licensed', 'user_owned'].includes(product.imageRights);
             const priceRestricted = isProductPriceRestricted(product);
             const busy = actionBusyId === product.id;
+            const readiness = computeProductReadiness(product);
+            const expiresHours = product.offerExpiresAt
+              ? Math.max(0, Math.round((new Date(product.offerExpiresAt).getTime() - Date.now()) / 36e5))
+              : null;
             return (
               <div
                 key={product.id}
-                className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden flex flex-col"
+                className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl overflow-hidden flex flex-col hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
               >
-                <SafeImage
-                  src={rightsOk ? product.imageUrl : undefined}
-                  alt={product.title}
-                  fallbackLabel={rightsOk ? product.title : 'Text-only mode (rights unverified)'}
-                  className="w-full h-44 object-cover"
-                />
+                <div
+                  onClick={() => {
+                    setGeneratedLinkResult(null);
+                    setDetailProductId(product.id);
+                  }}
+                  className="cursor-pointer"
+                >
+                  <SafeImage
+                    src={rightsOk ? product.imageUrl : undefined}
+                    alt={product.title}
+                    fallbackLabel={rightsOk ? product.title : 'Text-only mode (rights unverified)'}
+                    className="w-full h-44 object-cover"
+                  />
+                </div>
                 <div className="p-5 flex-1 flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-2">
                     <div className="text-xs text-slate-500 dark:text-slate-400">
                       {product.merchant} · {product.networkName}
+                      {expiresHours !== null && expiresHours <= 72 && (
+                        <span className="ml-1.5 inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-mono">
+                          <Clock className="w-3 h-3" />
+                          {expiresHours}h left
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -765,12 +1039,22 @@ export function ProductCatalogView({
                     </div>
                   </div>
 
-                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-snug">
-                    {product.title}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 flex-1">
-                    {product.description || 'No specifications recorded yet.'}
-                  </p>
+                  <button
+                    onClick={() => {
+                      setGeneratedLinkResult(null);
+                      setDetailProductId(product.id);
+                    }}
+                    className="text-left space-y-1.5 flex-1"
+                  >
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 leading-snug hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors">
+                      {product.title}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
+                      {product.description || 'No specifications recorded yet.'}
+                    </p>
+                  </button>
+
+                  <ReadinessMeter score={readiness.score} />
 
                   <div className="flex items-baseline gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800/80">
                     <span
@@ -1267,6 +1551,223 @@ export function ProductCatalogView({
           </div>
         </div>
       )}
+      {/* Product Detail Drawer with Readiness Checklist & Affiliate Link Generator */}
+      <Drawer
+        open={Boolean(detailProduct)}
+        onClose={() => setDetailProductId(null)}
+        title={detailProduct?.title || 'Product Details'}
+        subtitle={
+          detailProduct
+            ? `${detailProduct.merchant} · ${detailProduct.category.replace('_', ' ')} · ${detailProduct.status}`
+            : undefined
+        }
+        footer={
+          detailProduct && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {onNavigate && (
+                  <>
+                    <button
+                      onClick={() => {
+                        setDetailProductId(null);
+                        onNavigate('content');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-purple-500" />
+                      Content Studio
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDetailProductId(null);
+                        onNavigate('media');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <Video className="w-3.5 h-3.5 text-violet-500" />
+                      Reel Studio
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {!isLive && onDeleteProduct && (
+                  <button
+                    onClick={() => {
+                      onDeleteProduct(detailProduct.id);
+                      setDetailProductId(null);
+                    }}
+                    className="px-3 py-1.5 text-xs text-rose-500 hover:underline"
+                  >
+                    Remove
+                  </button>
+                )}
+                <button
+                  onClick={() => handleVerifyAction(detailProduct)}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+                >
+                  Verify
+                </button>
+                <button
+                  onClick={() => handleApproveAction(detailProduct)}
+                  className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
+                >
+                  Approve
+                </button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {detailProduct && (() => {
+          const readiness = computeProductReadiness(detailProduct);
+          return (
+            <div className="space-y-5 text-xs">
+              <SafeImage
+                src={
+                  ['authorized', 'licensed', 'user_owned'].includes(detailProduct.imageRights)
+                    ? detailProduct.imageUrl
+                    : undefined
+                }
+                alt={detailProduct.title}
+                fallbackLabel="No authorized product image — text-only template enabled"
+                className="w-full h-52 object-cover rounded-xl border border-slate-200 dark:border-slate-800"
+              />
+
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <span className="text-[11px] text-slate-500 block">Display price</span>
+                  <span className="text-lg font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                    {getPublicPriceLabel(detailProduct)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setDetailProductId(null);
+                      handleOpenMedia(detailProduct.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    Manage Media
+                  </button>
+                  <button
+                    onClick={() => {
+                      setDetailProductId(null);
+                      openEditModal(detailProduct);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="font-semibold text-slate-900 dark:text-slate-100">
+                  Verified Specifications
+                </h4>
+                <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                  {detailProduct.description || 'No specifications entered yet.'}
+                </p>
+              </div>
+
+              {/* Readiness Checklist */}
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-semibold text-slate-900 dark:text-slate-100">
+                    Product Readiness Checklist
+                  </h4>
+                  <span className="font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {readiness.score}% · {readiness.label}
+                  </span>
+                </div>
+                <ReadinessMeter score={readiness.score} />
+                <div className="space-y-1.5 pt-1">
+                  {readiness.checks.map((chk) => (
+                    <div key={chk.id} className="flex items-start gap-2">
+                      {chk.passed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                      ) : (
+                        <Circle className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <p className={chk.passed ? 'text-slate-800 dark:text-slate-200' : 'text-amber-700 dark:text-amber-300'}>
+                          {chk.label}
+                        </p>
+                        {!chk.passed && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">{chk.hint}</p>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Affiliate Link Management */}
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
+                  <Link2 className="w-4 h-4 text-blue-500" />
+                  <span>Affiliate Link Management</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 text-[11px] font-mono bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1.5 truncate">
+                    {detailProduct.affiliateUrl}
+                  </code>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(detailProduct.affiliateUrl);
+                      onNotify?.('Affiliate URL copied to clipboard.');
+                    }}
+                    className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                    aria-label="Copy affiliate URL"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {isLive && (
+                  <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800/70">
+                    <div className="flex gap-2">
+                      <input
+                        value={partnerTagInput}
+                        onChange={(e) => setPartnerTagInput(e.target.value)}
+                        placeholder="Optional workspace tracking ID override (e.g. mytag-21)"
+                        className="flex-1 px-2.5 py-1.5 text-[11px] font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                      />
+                      <button
+                        onClick={() => generateLinkMutation.mutate(detailProduct)}
+                        disabled={generateLinkMutation.isPending}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {generateLinkMutation.isPending && <Loader2 className="w-3 h-3 animate-spin" />}
+                        Generate Link
+                      </button>
+                    </div>
+                    {generatedLinkResult && (
+                      <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-1 text-[11px]">
+                        <p className="font-semibold text-emerald-700 dark:text-emerald-300">
+                          Trackable link ready · {generatedLinkResult.clicks} recorded click(s)
+                        </p>
+                        <p className="font-mono break-all text-slate-700 dark:text-slate-200">
+                          {generatedLinkResult.trackablePath}
+                        </p>
+                        <p className="text-slate-600 dark:text-slate-400">
+                          {generatedLinkResult.appliedTag
+                            ? 'Workspace tracking tag applied without clobbering existing parameters.'
+                            : 'Existing URL tracking parameters preserved.'}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+      </Drawer>
     </div>
   );
 }
@@ -1281,68 +1782,140 @@ export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: Ne
   const [editingId, setEditingId] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState('');
 
+  const monogramColor = (slug: string) => {
+    if (slug.includes('amazon')) return 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
+    if (slug.includes('flipkart')) return 'bg-blue-500/15 text-blue-600 dark:text-blue-400';
+    if (slug.includes('cuelinks')) return 'bg-violet-500/15 text-violet-600 dark:text-violet-400';
+    if (slug.includes('earnkaro')) return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400';
+    return 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300';
+  };
+
+  const statusTone = (st: AffiliateNetworkAccount['status']) => {
+    if (st === 'connected') return 'text-emerald-600 dark:text-emerald-400';
+    if (st === 'error') return 'text-rose-600 dark:text-rose-400';
+    if (st === 'pending_verification') return 'text-amber-600 dark:text-amber-400';
+    return 'text-slate-500 dark:text-slate-400';
+  };
+
+  const connectedCount = networks.filter((n) => n.status === 'connected').length;
+  const apiReadyCount = networks.filter((n) => n.supportsApi).length;
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Affiliate Networks"
-        subtitle="Credentials are encrypted server-side with Fernet. Networks never report Connected until live access is verified."
+        subtitle="Integration marketplace for authorized affiliate programs. Credentials remain Fernet-encrypted server-side and connections never simulate live status."
       />
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <StatCard label="Configured networks" value={networks.length} sub="Registered program adapters" />
+        <StatCard label="Verified live connections" value={connectedCount} sub="Never simulated" tone="emerald" />
+        <StatCard label="Official API support" value={apiReadyCount} sub="Others use CSV / manual import" tone="blue" />
+      </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {networks.map((net) => (
-          <div key={net.id} className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">{net.name}</h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {net.region} · Limit {net.rateLimitPerMin}/min · {net.supportsApi ? 'Official API available' : 'Manual/CSV only'}
-                </p>
+          <div
+            key={net.id}
+            className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col justify-between gap-5"
+          >
+            <div className="space-y-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className={`w-11 h-11 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${monogramColor(net.slug)}`}>
+                    {net.name.slice(0, 2).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">{net.name}</h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {net.region} · Rate limit {net.rateLimitPerMin}/min
+                    </p>
+                  </div>
+                </div>
+                <span className={`text-xs font-medium capitalize whitespace-nowrap ${statusTone(net.status)}`}>
+                  {net.status.replace(/_/g, ' ')}
+                </span>
               </div>
-              <span className="text-xs font-medium capitalize text-amber-600 dark:text-amber-400 whitespace-nowrap">
-                {net.status.replace(/_/g, ' ')}
-              </span>
+
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{net.note}</p>
+
+              <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <span className="block text-slate-400">Product API</span>
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    {net.supportsApi ? 'Supported' : 'Manual only'}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <span className="block text-slate-400">CSV import</span>
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    {net.supportsCsvImport ? 'Supported' : 'Unavailable'}
+                  </span>
+                </div>
+                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <span className="block text-slate-400">Reporting</span>
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    {net.supportsReportingApi ? 'API / CSV' : 'CSV only'}
+                  </span>
+                </div>
+              </div>
             </div>
 
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{net.note}</p>
-
             {editingId === net.id ? (
-              <div className="flex gap-2">
+              <div className="flex gap-2 pt-3 border-t border-slate-200 dark:border-slate-800/80">
                 <input
                   value={tagInput}
                   onChange={(e) => setTagInput(e.target.value)}
-                  placeholder="Partner tag / publisher ID"
-                  className="flex-1 px-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                  placeholder="Workspace partner tag / tracking ID"
+                  className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
                 />
                 <button
+                  type="button"
                   onClick={() => {
                     onSaveTag(net.id, tagInput);
                     setEditingId(null);
                   }}
-                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white"
+                  className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
                 >
                   Save
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingId(null)}
+                  className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700"
+                >
+                  Cancel
+                </button>
               </div>
             ) : (
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800/80">
-                <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                  {net.partnerTag ? `Tag: ${net.partnerTag}` : 'API secret stored on Django server only'}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800/80">
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-mono">
+                    {net.partnerTag ? `Tag: ${net.partnerTag}` : 'No tracking ID set'}
+                  </span>
+                  {net.lastSyncedAt && (
+                    <span className="block text-[11px] text-slate-400 mt-0.5">
+                      Last checked {new Date(net.lastSyncedAt).toLocaleString('en-IN')}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <button
+                    type="button"
                     onClick={() => {
                       setEditingId(net.id);
                       setTagInput(net.partnerTag || '');
                     }}
-                    className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    Configure
+                    Configure Tag
                   </button>
                   <button
+                    type="button"
                     onClick={() => onTestNetwork(net.id)}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
                   >
-                    Test
+                    Test Health
                   </button>
                 </div>
               </div>

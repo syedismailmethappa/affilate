@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
+  ArrowRight,
   BarChart3,
   Bell,
   Calendar,
   ChevronLeft,
+  ChevronRight,
   Compass,
   Cpu,
   Globe,
@@ -15,6 +17,7 @@ import {
   Moon,
   Network,
   Package,
+  Plus,
   Search,
   Settings,
   Sparkles,
@@ -63,58 +66,80 @@ import {
   NotificationsView,
   SettingsView,
 } from './components/WorkspaceViews';
+import { ToastItem, ToastStack } from './components/ui';
 
 const queryClient = new QueryClient();
 
 interface NavItem {
   route: AppRoute;
   label: string;
+  shortLabel?: string;
   icon: React.ComponentType<{ className?: string }>;
+  shortcut?: string;
 }
 
 const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: 'Overview',
-    items: [{ route: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }],
+    items: [{ route: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, shortcut: 'G D' }],
   },
   {
     title: 'Commerce',
     items: [
-      { route: 'discovery', label: 'Product Discovery', icon: Compass },
-      { route: 'catalog', label: 'Product Catalog', icon: Package },
-      { route: 'networks', label: 'Affiliate Networks', icon: Network },
-      { route: 'deals', label: 'Deals & Offers', icon: Tag },
-      { route: 'storefront', label: 'Public Storefront', icon: Globe },
+      { route: 'discovery', label: 'Product Discovery', shortLabel: 'Discover', icon: Compass },
+      { route: 'catalog', label: 'Product Catalog', shortLabel: 'Catalog', icon: Package, shortcut: 'G C' },
+      { route: 'networks', label: 'Affiliate Networks', shortLabel: 'Networks', icon: Network },
+      { route: 'deals', label: 'Deals & Offers', shortLabel: 'Deals', icon: Tag },
+      { route: 'storefront', label: 'Public Storefront', shortLabel: 'Store', icon: Globe },
     ],
   },
   {
     title: 'Content',
     items: [
-      { route: 'content', label: 'Content Studio', icon: Sparkles },
-      { route: 'media', label: 'Image & Reel Studio', icon: Video },
-      { route: 'calendar', label: 'Content Calendar', icon: Calendar },
+      { route: 'content', label: 'AI Content Studio', shortLabel: 'Content', icon: Sparkles },
+      { route: 'media', label: 'Image & Reel Studio', shortLabel: 'Studio', icon: Video, shortcut: 'G M' },
+      { route: 'calendar', label: 'Content Calendar', shortLabel: 'Calendar', icon: Calendar },
     ],
   },
   {
     title: 'Automation',
     items: [
-      { route: 'automation', label: 'Automation Center', icon: Cpu },
-      { route: 'queue', label: 'Publishing Queue', icon: ListChecks },
+      { route: 'automation', label: 'Automation Center', shortLabel: 'Pipeline', icon: Cpu },
+      { route: 'queue', label: 'Publishing Queue', shortLabel: 'Queue', icon: ListChecks, shortcut: 'G Q' },
     ],
   },
   {
     title: 'Performance',
-    items: [{ route: 'analytics', label: 'Analytics & Reports', icon: BarChart3 }],
+    items: [{ route: 'analytics', label: 'Analytics & Reports', shortLabel: 'Analytics', icon: BarChart3 }],
   },
   {
     title: 'Workspace',
     items: [
-      { route: 'integrations', label: 'Integrations', icon: Link2 },
+      { route: 'integrations', label: 'Integrations', icon: Link2, shortcut: 'G I' },
       { route: 'notifications', label: 'Notifications', icon: Bell },
-      { route: 'settings', label: 'Settings', icon: Settings },
+      { route: 'settings', label: 'Settings', icon: Settings, shortcut: 'G S' },
     ],
   },
 ];
+
+const FLAT_NAV = NAV_GROUPS.flatMap((g) => g.items.map((item) => ({ ...item, group: g.title })));
+
+interface PaletteEntry {
+  id: string;
+  label: string;
+  meta: string;
+  shortcut?: string;
+  kind: 'page' | 'product' | 'action';
+  action: () => void;
+}
+
+function inferToastTone(message: string): ToastItem['tone'] {
+  if (/error|failed|unable|invalid|blocked|denied|cannot/i.test(message)) return 'error';
+  if (/warning|pending|missing|suppressed|verify|caution/i.test(message)) return 'warning';
+  if (/saved|connected|approved|uploaded|queued|published|copied|updated|added|created|reconciled|signed out/i.test(message))
+    return 'success';
+  return 'info';
+}
 
 function AffiliatePilotShell() {
   const [route, setRoute] = useState<AppRoute>('landing');
@@ -123,11 +148,13 @@ function AffiliatePilotShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
+  const [activePaletteIdx, setActivePaletteIdx] = useState(0);
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
   const [liveWorkspaces, setLiveWorkspaces] = useState<DjangoWorkspaceSummary[]>([]);
   const [liveWorkspaceId, setLiveWorkspaceId] = useState<string | null>(null);
   const [oauthNotice, setOauthNotice] = useState<{ status: string; message: string } | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [openAddProductNonce, setOpenAddProductNonce] = useState(0);
 
   const [workspace, setWorkspace] = useState<WorkspaceConfig>(INITIAL_WORKSPACE);
   const [products, setProducts] = useState<Product[]>(PREVIEW_PRODUCTS);
@@ -139,10 +166,20 @@ function AffiliatePilotShell() {
   const [notifications, setNotifications] = useState<NotificationItem[]>(PREVIEW_NOTIFICATIONS);
   const [localClicks, setLocalClicks] = useState(0);
 
-  const notify = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3200);
-  };
+  const gPrefixRef = useRef<number>(0);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const notify = useCallback((msg: string, explicitTone?: ToastItem['tone']) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const tone = explicitTone || inferToastTone(msg);
+    setToasts((prev) => [{ id, tone, title: msg }, ...prev].slice(0, 4));
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -165,38 +202,145 @@ function AffiliatePilotShell() {
     }
   }, []);
 
+  const navigate = useCallback((next: AppRoute) => {
+    setRoute(next);
+    setMobileMenuOpen(false);
+    setSearchOpen(false);
+    setGlobalQuery('');
+    setActivePaletteIdx(0);
+  }, []);
+
+  // Keyboard shortcuts: Ctrl/Cmd+K command palette + G-prefixed quick navigation
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen((prev) => !prev);
+        setActivePaletteIdx(0);
+        return;
       }
-      if (e.key === 'Escape') setSearchOpen(false);
+      if (e.key === 'Escape') {
+        setSearchOpen(false);
+        setMobileMenuOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'g') {
+        gPrefixRef.current = Date.now();
+        return;
+      }
+      if (Date.now() - gPrefixRef.current < 900) {
+        gPrefixRef.current = 0;
+        const map: Record<string, AppRoute> = {
+          d: 'dashboard',
+          c: 'catalog',
+          m: 'media',
+          q: 'queue',
+          i: 'integrations',
+          s: 'settings',
+        };
+        if (map[key]) {
+          e.preventDefault();
+          navigate(map[key]);
+        }
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [navigate]);
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const activeRouteMeta = FLAT_NAV.find((item) => item.route === route);
+  const isLive = Boolean(liveWorkspaceId);
 
-  const searchResults = useMemo(() => {
+  const paletteEntries = useMemo<PaletteEntry[]>(() => {
     const q = globalQuery.trim().toLowerCase();
-    const flatNav = NAV_GROUPS.flatMap((g) => g.items);
-    if (!q) return { pages: flatNav.slice(0, 6), products: products.slice(0, 4) };
-    return {
-      pages: flatNav.filter((item) => item.label.toLowerCase().includes(q)),
-      products: products.filter((p) => p.title.toLowerCase().includes(q) || p.merchant.toLowerCase().includes(q)),
-    };
-  }, [globalQuery, products]);
+    const quickActions: PaletteEntry[] = [
+      {
+        id: 'act-add-product',
+        label: 'Add new product',
+        meta: 'Action · Product Catalog',
+        kind: 'action',
+        action: () => {
+          navigate('catalog');
+          setOpenAddProductNonce((n) => n + 1);
+        },
+      },
+      {
+        id: 'act-studio',
+        label: 'Create music-only Reel',
+        meta: 'Action · Image & Reel Studio',
+        kind: 'action',
+        action: () => navigate('media'),
+      },
+      {
+        id: 'act-theme',
+        label: darkMode ? 'Switch to light theme' : 'Switch to dark theme',
+        meta: 'Preference · Appearance',
+        kind: 'action',
+        action: () => {
+          setDarkMode((d) => !d);
+          setSearchOpen(false);
+        },
+      },
+      {
+        id: 'act-storefront',
+        label: 'Open Public Storefront',
+        meta: 'View · Customer-facing storefront',
+        kind: 'action',
+        action: () => navigate('storefront'),
+      },
+    ];
+
+    const pageEntries: PaletteEntry[] = FLAT_NAV.map((p) => ({
+      id: `page-${p.route}`,
+      label: p.label,
+      meta: `Page · ${p.group}`,
+      shortcut: p.shortcut,
+      kind: 'page',
+      action: () => navigate(p.route),
+    }));
+
+    const productPool = isLive ? [] : products;
+    const productEntries: PaletteEntry[] = productPool.map((prod) => ({
+      id: `prod-${prod.id}`,
+      label: prod.title,
+      meta: `Product · ${prod.merchant}`,
+      kind: 'product',
+      action: () => navigate('catalog'),
+    }));
+
+    if (!q) {
+      return [...quickActions.slice(0, 3), ...pageEntries.slice(0, 7), ...productEntries.slice(0, 3)];
+    }
+
+    return [...quickActions, ...pageEntries, ...productEntries].filter(
+      (entry) =>
+        entry.label.toLowerCase().includes(q) || entry.meta.toLowerCase().includes(q)
+    );
+  }, [globalQuery, darkMode, isLive, products, navigate]);
+
+  const handlePaletteKeyDown = (e: React.KeyboardEvent) => {
+    if (paletteEntries.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActivePaletteIdx((idx) => (idx + 1) % paletteEntries.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActivePaletteIdx((idx) => (idx - 1 + paletteEntries.length) % paletteEntries.length);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      paletteEntries[activePaletteIdx]?.action();
+    }
+  };
 
   const updateWorkspace = (patch: Partial<WorkspaceConfig>) => {
     setWorkspace((prev) => ({ ...prev, ...patch }));
-  };
-
-  const navigate = (next: AppRoute) => {
-    setRoute(next);
-    setMobileMenuOpen(false);
-    setSearchOpen(false);
   };
 
   if (route === 'landing') {
@@ -219,48 +363,60 @@ function AffiliatePilotShell() {
     return (
       <StorefrontView
         workspace={workspace}
-        products={products}
+        products={isLive ? [] : products}
+        liveWorkspaceId={liveWorkspaceId}
         onBack={() => navigate(signedInEmail ? 'dashboard' : 'landing')}
         onOutboundClick={(product) => {
           setLocalClicks((c) => c + 1);
-          notify(`Recorded local outbound interaction for ${product.title}.`);
+          notify(`Recorded local outbound click for ${product.title}.`, 'info');
         }}
       />
     );
   }
 
   const sidebarContent = (
-    <div className="flex flex-col h-full">
-      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 dark:border-slate-800/80 shrink-0">
-        {!collapsed && (
+    <div className="flex flex-col h-full select-none">
+      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200/90 dark:border-slate-800/80 shrink-0">
+        {!collapsed ? (
           <button
             onClick={() => navigate('landing')}
-            className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 truncate"
+            className="flex items-center gap-2.5 min-w-0 text-left"
           >
-            AffiliatePilot AI
+            <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-blue-600 text-white flex items-center justify-center text-xs font-extrabold shrink-0">
+              AP
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate leading-tight">
+                AffiliatePilot AI
+              </p>
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate leading-tight">
+                {workspace.name}
+              </p>
+            </div>
+          </button>
+        ) : (
+          <button
+            onClick={() => navigate('landing')}
+            title="AffiliatePilot AI"
+            className="mx-auto w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-blue-600 text-white flex items-center justify-center text-xs font-extrabold"
+          >
+            AP
           </button>
         )}
         <button
-          onClick={() => setCollapsed((c) => !c)}
-          className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-        >
-          <ChevronLeft className={`w-4 h-4 transition-transform ${collapsed ? 'rotate-180' : ''}`} />
-        </button>
-        <button
           onClick={() => setMobileMenuOpen(false)}
-          className="lg:hidden p-1.5 rounded-lg text-slate-500"
+          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
           aria-label="Close navigation"
         >
           <X className="w-5 h-5" />
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+      <nav className="flex-1 overflow-y-auto px-2.5 py-4 space-y-5" aria-label="Primary navigation">
         {NAV_GROUPS.map((group) => (
-          <div key={group.title} className="space-y-1">
+          <div key={group.title} className="space-y-0.5">
             {!collapsed && (
-              <p className="px-2.5 pb-1 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+              <p className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                 {group.title}
               </p>
             )}
@@ -271,30 +427,74 @@ function AffiliatePilotShell() {
                 <button
                   key={item.route}
                   onClick={() => navigate(item.route)}
-                  title={collapsed ? item.label : undefined}
-                  className={`w-full flex items-center gap-3 px-2.5 py-2 rounded-lg text-sm transition-colors ${
+                  title={collapsed ? `${item.label}${item.shortcut ? ` (${item.shortcut})` : ''}` : undefined}
+                  aria-current={active ? 'page' : undefined}
+                  className={`group relative w-full flex items-center ${
+                    collapsed ? 'justify-center px-2' : 'justify-between px-2.5'
+                  } py-2 rounded-lg text-[13px] transition-colors ${
                     active
-                      ? 'bg-emerald-600/12 text-emerald-700 dark:text-emerald-400 font-medium'
-                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-200'
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  {!collapsed && <span className="truncate">{item.label}</span>}
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {!collapsed && <span className="truncate whitespace-nowrap">{item.label}</span>}
+                  </span>
+                  {!collapsed && item.route === 'notifications' && unreadCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
+                      {unreadCount}
+                    </span>
+                  )}
+                  {collapsed && (
+                    <span className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity fixed left-[74px] z-40 px-2.5 py-1 rounded-md bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium whitespace-nowrap shadow-md">
+                      {item.label}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
         ))}
       </nav>
+
+      {/* Bottom collapse toggle + compact mode note */}
+      <div className="border-t border-slate-200/90 dark:border-slate-800/80 p-2.5 shrink-0 hidden lg:flex items-center justify-between gap-2">
+        {!collapsed && (
+          <div className="min-w-0 px-1.5">
+            <p className="text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
+              {isLive ? 'Live Django API' : 'Preview Workspace'}
+            </p>
+            <p className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
+              {workspace.dryRun ? 'DRY_RUN=true' : 'LIVE'}
+            </p>
+          </div>
+        )}
+        <button
+          onClick={() => setCollapsed((c) => !c)}
+          className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100 ml-auto"
+          aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        >
+          <ChevronLeft className={`w-4 h-4 transition-transform duration-200 ${collapsed ? 'rotate-180' : ''}`} />
+        </button>
+      </div>
     </div>
   );
+
+  const mobileTabs: Array<{ route: AppRoute; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { route: 'dashboard', label: 'Home', icon: LayoutDashboard },
+    { route: 'discovery', label: 'Discover', icon: Compass },
+    { route: 'media', label: 'Studio', icon: Video },
+    { route: 'queue', label: 'Queue', icon: ListChecks },
+  ];
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#060D1A] text-slate-900 dark:text-slate-100 flex">
       {/* Desktop Sidebar */}
       <aside
-        className={`hidden lg:flex flex-col shrink-0 bg-white dark:bg-[#091121] border-r border-slate-200 dark:border-slate-800/80 transition-all duration-200 ${
-          collapsed ? 'w-[72px]' : 'w-[252px]'
+        className={`hidden lg:flex flex-col shrink-0 sticky top-0 h-screen bg-white dark:bg-[#091121] border-r border-slate-200/90 dark:border-slate-800/80 transition-[width] duration-200 ${
+          collapsed ? 'w-[68px]' : 'w-[248px]'
         }`}
       >
         {sidebarContent}
@@ -303,67 +503,101 @@ function AffiliatePilotShell() {
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-black/50" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="relative w-64 max-w-[82vw] bg-white dark:bg-[#091121] border-r border-slate-200 dark:border-slate-800 h-full">
+          <div className="fixed inset-0 bg-slate-950/55" onClick={() => setMobileMenuOpen(false)} />
+          <aside className="relative w-64 max-w-[84vw] bg-white dark:bg-[#091121] border-r border-slate-200 dark:border-slate-800 h-full">
             {sidebarContent}
           </aside>
         </div>
       )}
 
       {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-20 h-16 px-4 lg:px-8 bg-white/90 dark:bg-[#060D1A]/90 backdrop-blur border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between gap-4">
+      <div className="flex-1 flex flex-col min-w-0 pb-16 lg:pb-0">
+        <header className="sticky top-0 z-20 h-14 px-4 lg:px-8 bg-white/90 dark:bg-[#060D1A]/90 backdrop-blur-md border-b border-slate-200/90 dark:border-slate-800/80 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
               aria-label="Open menu"
             >
               <Menu className="w-5 h-5" />
             </button>
+
+            <div className="hidden md:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+              <span className="truncate max-w-[140px]">{workspace.name}</span>
+              <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-60" />
+              <span className="font-medium text-slate-900 dark:text-slate-100 truncate whitespace-nowrap">
+                {activeRouteMeta?.label || 'Workspace'}
+              </span>
+            </div>
+
             <button
-              onClick={() => setSearchOpen(true)}
-              className="flex items-center gap-2 px-3 py-1.5 text-xs text-slate-500 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 whitespace-nowrap"
+              onClick={() => {
+                setSearchOpen(true);
+                setActivePaletteIdx(0);
+              }}
+              className="flex items-center gap-2 px-3 py-1.5 text-xs text-slate-500 dark:text-slate-400 rounded-lg bg-slate-100/90 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 whitespace-nowrap md:ml-3"
             >
-              <Search className="w-3.5 h-3.5" />
-              <span>Search workspace...</span>
+              <Search className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Search or jump to...</span>
               <kbd className="hidden sm:inline font-mono text-[10px] opacity-70 ml-2">Ctrl+K</kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="hidden sm:inline text-xs font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap">
-              {workspace.dataMode === 'preview' ? 'Preview Mode' : 'Production Mode'}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <span
+              className={`hidden sm:inline text-xs font-medium whitespace-nowrap ${
+                isLive || workspace.dataMode === 'production'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {isLive ? 'Live Workspace' : workspace.dataMode === 'production' ? 'Production Mode' : 'Preview Mode'}
             </span>
             <button
+              onClick={() => {
+                navigate('catalog');
+                setOpenAddProductNonce((n) => n + 1);
+              }}
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Product
+            </button>
+            <button
               onClick={() => setDarkMode((d) => !d)}
-              className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               aria-label="Toggle light or dark mode"
+              title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
             <button
               onClick={() => navigate('notifications')}
-              className="relative p-2 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               aria-label="Notifications"
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="sr-only">{unreadCount} unread notifications</span>
+                <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                  {unreadCount}
+                </span>
               )}
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-5 lg:p-8 max-w-[1400px] w-full mx-auto">
+        <main key={route} className="animate-page-enter flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {route === 'dashboard' && (
             <DashboardView
               workspace={workspace}
               products={products}
               networks={networks}
               jobs={jobs}
+              drafts={drafts}
+              slots={slots}
               commissions={commissions}
               localClicks={localClicks}
+              liveWorkspaceId={liveWorkspaceId}
               onNavigate={navigate}
             />
           )}
@@ -375,6 +609,8 @@ function AffiliatePilotShell() {
               liveWorkspaceId={liveWorkspaceId}
               apiBaseUrl={workspace.apiBaseUrl}
               onNotify={notify}
+              openAddTrigger={openAddProductNonce}
+              onNavigate={navigate}
               onProductUpdated={(updated) => {
                 setProducts((prev) => {
                   const exists = prev.some((p) => p.id === updated.id);
@@ -407,6 +643,10 @@ function AffiliatePilotShell() {
                 );
                 notify('Product verification timestamp updated.');
               }}
+              onDeleteProduct={(id) => {
+                setProducts((prev) => prev.filter((p) => p.id !== id));
+                notify('Product removed from local catalog.');
+              }}
             />
           )}
 
@@ -416,7 +656,8 @@ function AffiliatePilotShell() {
               onTestNetwork={(id) => {
                 const net = networks.find((n) => n.id === id);
                 notify(
-                  `${net?.name}: Live verification requires authorized credentials configured on the Django server.`
+                  `${net?.name}: Live verification requires authorized credentials configured on the Django server.`,
+                  'info'
                 );
               }}
               onSaveTag={(id, partnerTag) => {
@@ -435,10 +676,14 @@ function AffiliatePilotShell() {
               drafts={drafts}
               liveWorkspaceId={liveWorkspaceId}
               onNavigate={navigate}
-              onSaveDraft={(d) => setDrafts((prev) => [d, ...prev])}
-              onApproveDraft={(id) =>
-                setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, status: 'approved' } : d)))
-              }
+              onSaveDraft={(d) => {
+                setDrafts((prev) => [d, ...prev]);
+                notify('Content draft saved and queued for approval.');
+              }}
+              onApproveDraft={(id) => {
+                setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, status: 'approved' } : d)));
+                notify('Draft approved for scheduling.');
+              }}
             />
           )}
 
@@ -456,19 +701,41 @@ function AffiliatePilotShell() {
           {route === 'calendar' && (
             <ContentCalendarView
               slots={slots}
+              products={isLive ? [] : products}
+              liveWorkspaceId={liveWorkspaceId}
+              apiBaseUrl={workspace.apiBaseUrl}
+              maxImagesPerDay={workspace.maxImagesPerDay}
+              maxReelsPerDay={workspace.maxReelsPerDay}
               onToggleSlot={(id) =>
                 setSlots((prev) => prev.map((s) => (s.id === id ? { ...s, active: !s.active } : s)))
               }
+              onRescheduleSlot={(id, dayOfWeek, timeIst) => {
+                setSlots((prev) =>
+                  prev.map((s) => (s.id === id ? { ...s, dayOfWeek, timeIst } : s))
+                );
+                notify(`Slot rescheduled to ${dayOfWeek} · ${timeIst} IST.`, 'info');
+              }}
             />
           )}
 
           {route === 'automation' && (
-            <AutomationCenterView workspace={workspace} onUpdateWorkspace={updateWorkspace} />
+            <AutomationCenterView
+              workspace={workspace}
+              liveWorkspaceId={liveWorkspaceId}
+              products={isLive ? [] : products}
+              drafts={isLive ? [] : drafts}
+              jobs={isLive ? [] : jobs}
+              onUpdateWorkspace={updateWorkspace}
+              onNavigate={navigate}
+            />
           )}
 
           {route === 'queue' && (
             <PublishingQueueView
               jobs={jobs}
+              liveWorkspaceId={liveWorkspaceId}
+              apiBaseUrl={workspace.apiBaseUrl}
+              dryRun={workspace.dryRun}
               onRetryJob={(id) => {
                 setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, status: 'queued' } : j)));
                 notify('Job re-queued safely.');
@@ -493,9 +760,15 @@ function AffiliatePilotShell() {
           {route === 'analytics' && (
             <AnalyticsView
               workspace={workspace}
-              commissions={commissions}
+              products={isLive ? [] : products}
+              jobs={isLive ? [] : jobs}
+              commissions={isLive ? [] : commissions}
               localClicks={localClicks}
-              onImportCommissions={(rows) => setCommissions((prev) => [...rows, ...prev])}
+              liveWorkspaceId={liveWorkspaceId}
+              onImportCommissions={(rows) => {
+                setCommissions((prev) => [...rows, ...prev]);
+                notify(`Imported ${rows.length} commission row(s).`);
+              }}
             />
           )}
 
@@ -520,6 +793,7 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
+                queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
                 notify(`Connected to Django workspace: ${workspaces[0]?.name || email}`);
               }}
               onSelectLiveWorkspace={(id) => {
@@ -533,6 +807,7 @@ function AffiliatePilotShell() {
                 queryClient.invalidateQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-video-projects'] });
                 queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] });
+                queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
               }}
               onLiveSignOut={() => {
                 setAccessToken(null);
@@ -544,6 +819,7 @@ function AffiliatePilotShell() {
                 queryClient.removeQueries({ queryKey: ['workspace-media-assets'] });
                 queryClient.removeQueries({ queryKey: ['workspace-video-projects'] });
                 queryClient.removeQueries({ queryKey: ['workspace-render-jobs'] });
+                queryClient.removeQueries({ queryKey: ['integrations-status'] });
                 notify('Signed out of Django API session.');
               }}
             />
@@ -552,7 +828,15 @@ function AffiliatePilotShell() {
           {route === 'notifications' && (
             <NotificationsView
               notifications={notifications}
-              onMarkAllRead={() => setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))}
+              onMarkAllRead={() => {
+                setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+                notify('All notifications marked read.');
+              }}
+              onMarkRead={(id) =>
+                setNotifications((prev) =>
+                  prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+                )
+              }
             />
           )}
 
@@ -562,61 +846,123 @@ function AffiliatePilotShell() {
               onUpdateWorkspace={updateWorkspace}
               darkMode={darkMode}
               onToggleDarkMode={() => setDarkMode((d) => !d)}
+              signedInEmail={signedInEmail}
+              onNotify={notify}
             />
           )}
         </main>
       </div>
 
-      {/* Global Search Modal */}
+      {/* Mobile Bottom Navigation */}
+      <nav
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-white/95 dark:bg-[#091121]/95 backdrop-blur border-t border-slate-200 dark:border-slate-800/90 grid grid-cols-5"
+        aria-label="Mobile navigation"
+      >
+        {mobileTabs.map((tab) => {
+          const Icon = tab.icon;
+          const active = route === tab.route;
+          return (
+            <button
+              key={tab.route}
+              onClick={() => navigate(tab.route)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                active
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span className="truncate">{tab.label}</span>
+            </button>
+          );
+        })}
+        <button
+          onClick={() => setMobileMenuOpen(true)}
+          className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400"
+        >
+          <Menu className="w-4 h-4" />
+          <span>More</span>
+        </button>
+      </nav>
+
+      {/* Global Command Palette (Ctrl+K) */}
       {searchOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex items-start justify-center pt-24 px-4" onClick={() => setSearchOpen(false)}>
-          <div className="w-full max-w-lg bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden" onClick={(e) => e.stopPropagation()}>
-            <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
-              <Search className="w-4 h-4 text-slate-400" />
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-start justify-center pt-[14vh] px-4"
+          onClick={() => setSearchOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Command palette"
+        >
+          <div
+            className="w-full max-w-xl bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+              <Search className="w-4 h-4 text-slate-400 shrink-0" />
               <input
                 autoFocus
                 value={globalQuery}
-                onChange={(e) => setGlobalQuery(e.target.value)}
-                placeholder="Jump to page or product..."
-                className="flex-1 bg-transparent text-sm focus:outline-none"
+                onChange={(e) => {
+                  setGlobalQuery(e.target.value);
+                  setActivePaletteIdx(0);
+                }}
+                onKeyDown={handlePaletteKeyDown}
+                placeholder="Type a command, page, or product..."
+                className="flex-1 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
               />
+              <kbd className="font-mono text-[10px] text-slate-400 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700">
+                ESC
+              </kbd>
             </div>
-            <div className="p-2 max-h-72 overflow-y-auto space-y-2">
-              <div className="space-y-0.5">
-                {searchResults.pages.map((p) => (
-                  <button
-                    key={p.route}
-                    onClick={() => navigate(p.route)}
-                    className="w-full text-left px-3 py-2 text-sm rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-              {searchResults.products.length > 0 && (
-                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-0.5">
-                  {searchResults.products.map((prod) => (
+            <div className="p-2 max-h-[360px] overflow-y-auto space-y-0.5">
+              {paletteEntries.length === 0 ? (
+                <p className="px-3 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No matching pages, actions, or products.
+                </p>
+              ) : (
+                paletteEntries.map((entry, idx) => {
+                  const selected = idx === activePaletteIdx;
+                  return (
                     <button
-                      key={prod.id}
-                      onClick={() => navigate('catalog')}
-                      className="w-full text-left px-3 py-2 text-xs text-slate-600 dark:text-slate-300 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 truncate"
+                      key={entry.id}
+                      onMouseEnter={() => setActivePaletteIdx(idx)}
+                      onClick={entry.action}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg text-left transition-colors ${
+                        selected
+                          ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                      }`}
                     >
-                      {prod.title} — {prod.merchant}
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium truncate">{entry.label}</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {entry.meta}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {entry.shortcut && (
+                          <kbd className="font-mono text-[10px] text-slate-400">
+                            {entry.shortcut}
+                          </kbd>
+                        )}
+                        <ArrowRight className="w-3.5 h-3.5 opacity-50" />
+                      </div>
                     </button>
-                  ))}
-                </div>
+                  );
+                })
               )}
+            </div>
+            <div className="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#091121] flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Arrow keys to navigate · Enter to open</span>
+              <span className="font-mono">G D · G C · G M · G Q · G I</span>
             </div>
           </div>
         </div>
       )}
 
-      {/* Lightweight Toast */}
-      {toast && (
-        <div className="fixed bottom-5 right-5 z-50 px-4 py-2.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 shadow-lg">
-          {toast}
-        </div>
-      )}
+      {/* Toast Stack */}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
