@@ -285,7 +285,16 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
     )
 
     fake_frame = tmp_path / "frame.png"
-    fake_frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+    try:
+        from PIL import Image
+        img = Image.new("RGBA", (400, 400), (30, 100, 220, 255))
+        img.save(fake_frame, "PNG")
+    except Exception:
+        fake_frame.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\x00\x00\x00\x1f\xf3\xffa"
+            b"\x00\x00\x00\x19IDATx\x9cc\xfc\xff\xff?\x03\x13\x01\x18\x0c\xfe\xff\xff?\x00\x05\xfe\x02\xfe\xa74d\xa2"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
     fake_storyboard = {
         "scenes": [
             {"name": "reveal", "window": "0-3s", "path": str(fake_frame)},
@@ -294,20 +303,16 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
             {"name": "cta", "window": "14-20s", "path": str(fake_frame)},
         ],
         "scene_count": 4,
-        "used_text_only_fallback": True,
+        "used_text_only_fallback": False,
         "structure": "0-3s reveal | 3-8s hero_feature | 8-14s specs | 14-20s cta",
     }
 
     with (
         patch("apps.media_pipeline.tts_service.synthesize_narration") as mock_tts,
         patch(
-            "apps.media_pipeline.worker.download_and_verify_product_media",
-            return_value={
-                "cutout_path": str(fake_frame),
-                "closeup_path": str(fake_frame),
-                "shadow_path": str(fake_frame),
-            },
-        ),
+            "apps.media_pipeline.worker._download_authorized_image",
+            return_value=fake_frame,
+        ) as mock_download,
         patch(
             "apps.media_pipeline.image_renderer.render_tech_showcase_frames",
             return_value=fake_storyboard,
@@ -338,6 +343,7 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
         execute_video_render(job=job)
 
     mock_tts.assert_not_called()
+    mock_download.assert_called_once()
     mock_frames.assert_called_once()
     mock_render.assert_called_once()
 

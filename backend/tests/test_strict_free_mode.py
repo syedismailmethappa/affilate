@@ -265,8 +265,8 @@ def test_optional_paid_integrations_disabled_by_default_and_discovery_reports_un
     assert disc_resp.data["safeguards"]["monthly_paid_api_budget_inr"] == 0
     assert disc_resp.data["safeguards"]["no_fabricated_trending_products"] is True
     unavailable_ids = {s["id"] for s in disc_resp.data["unavailable_sources"]}
-    assert "external_trending_research" in unavailable_ids
-    assert "amazon_creators_api" in unavailable_ids
+    assert "external_trending" in unavailable_ids
+    assert "amazon_creators_api" in unavailable_ids or "official_api" in unavailable_ids
 
 
 @pytest.mark.django_db

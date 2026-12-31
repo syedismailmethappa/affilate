@@ -533,10 +533,19 @@ def execute_video_render(
             tmp = Path(tmp_dir)
             _update_progress(job_id_str, worker_id, 15, "downloading_media")
             
-            media_info = download_and_verify_product_media(media_item, tmp, apply_cutout=True) if media_item else None
-            image_path = Path(media_info["cutout_path"]) if media_info and media_info.get("cutout_path") else None
-            closeup_path = Path(media_info["closeup_path"]) if media_info and media_info.get("closeup_path") else None
-            shadow_path = Path(media_info["shadow_path"]) if media_info and media_info.get("shadow_path") else None
+            image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
+            closeup_path = None
+            shadow_path = None
+            if image_path and getattr(media_item, "allow_modification", False):
+                try:
+                    from apps.media_pipeline.media_acquisition import build_product_visual_derivatives
+                    derivatives = build_product_visual_derivatives(image_path, tmp, allow_modification=True)
+                    closeup_path = Path(derivatives["closeup_path"]) if derivatives.get("closeup_path") else image_path
+                    shadow_path = Path(derivatives["shadow_path"]) if derivatives.get("shadow_path") else None
+                    if derivatives.get("cutout_path"):
+                        image_path = Path(derivatives["cutout_path"])
+                except Exception as exc:
+                    logger.warning("worker.media.derivatives_failed detail=%s", exc)
 
             if music_only:
                 # --------------------------------------------------------------
@@ -621,44 +630,75 @@ def execute_video_render(
                         "source": "builtin_original",
                     }
 
-                _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
-                template_id = str(payload.get("template_id") or preset_key)
-                storyboard = render_cinematic_storyboard_layers(
-                    output_dir=tmp / "cinematic_layers",
-                    template_id=template_id,
-                    product_title=product.title,
-                    merchant=product.merchant,
-                    price_text=product.public_price_display,
-                    original_price_text=_verified_original_price_text(product),
-                    disclosure=disclosure,
-                    has_media_rights=bool(image_path is not None),
-                    block_without_rights=bool(workspace.block_render_without_media_rights),
-                    product_image_path=image_path,
-                    product_closeup_path=closeup_path,
-                    product_shadow_path=shadow_path,
-                    font_path=repo_fonts_dir / "NotoSansTamil-Regular.ttf" if (repo_fonts_dir / "NotoSansTamil-Regular.ttf").exists() else None,
-                    brand_name=brand["store_name"],
-                    brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
-                    brand_secondary_color=brand["secondary_color"],
-                    brand_bg_color=brand["background_color"],
-                    specs=_extract_verified_specs(product, project.draft, max_items=5),
-                    is_verified_deal=_is_verified_deal(product),
-                    language=language,
-                    category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
-                    scene_overrides=payload.get("scene_overrides"),
-                )
+                use_cinematic_layers = bool(payload.get("template_id") or payload.get("layered_composition"))
+                if use_cinematic_layers:
+                    _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
+                    template_id = str(payload.get("template_id") or "cinematic_tech_reveal")
+                    storyboard = render_cinematic_storyboard_layers(
+                        output_dir=tmp / "cinematic_layers",
+                        template_id=template_id,
+                        product_title=product.title,
+                        merchant=product.merchant,
+                        price_text=product.public_price_display,
+                        original_price_text=_verified_original_price_text(product),
+                        disclosure=disclosure,
+                        has_media_rights=bool(image_path is not None),
+                        block_without_rights=bool(workspace.block_render_without_media_rights),
+                        product_image_path=image_path,
+                        product_closeup_path=closeup_path,
+                        product_shadow_path=shadow_path,
+                        font_path=repo_fonts_dir / "NotoSansTamil-Regular.ttf" if (repo_fonts_dir / "NotoSansTamil-Regular.ttf").exists() else None,
+                        brand_name=brand["store_name"],
+                        brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
+                        brand_secondary_color=brand["secondary_color"],
+                        brand_bg_color=brand["background_color"],
+                        specs=_extract_verified_specs(product, project.draft, max_items=5),
+                        is_verified_deal=_is_verified_deal(product),
+                        language=language,
+                        category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+                        scene_overrides=payload.get("scene_overrides"),
+                    )
 
-                _update_progress(job_id_str, worker_id, 72, "rendering_layered_video")
-                mp4_path = tmp / f"reel_{project.id}.mp4"
-                probe = render_cinematic_layered_reel(
-                    scene_layers=storyboard["scenes"],
-                    music_audio_path=audio_path,
-                    output_mp4_path=mp4_path,
-                    total_duration=target_duration,
-                    bpm=int(selected_track.get("bpm") or 120),
-                    animation_style=animation_style,
-                    music_volume=music_volume,
-                )
+                    _update_progress(job_id_str, worker_id, 72, "rendering_layered_video")
+                    mp4_path = tmp / f"reel_{project.id}.mp4"
+                    probe = render_cinematic_layered_reel(
+                        scene_layers=storyboard["scenes"],
+                        music_audio_path=audio_path,
+                        output_mp4_path=mp4_path,
+                        total_duration=target_duration,
+                        bpm=int(selected_track.get("bpm") or 120),
+                        animation_style=animation_style,
+                        music_volume=music_volume,
+                    )
+                else:
+                    _update_progress(job_id_str, worker_id, 50, "rendering_storyboard_frames")
+                    storyboard = render_tech_showcase_frames(
+                        output_dir=tmp / "showcase_frames",
+                        preset_key=preset_key,
+                        product_title=product.title,
+                        merchant=product.merchant,
+                        price_text=product.public_price_display,
+                        disclosure=disclosure,
+                        has_media_rights=bool(image_path is not None),
+                        product_image_path=image_path,
+                        brand_name=brand["store_name"],
+                        specs=_extract_verified_specs(product, project.draft, max_items=4),
+                        language=language,
+                        category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+                    )
+
+                    _update_progress(job_id_str, worker_id, 72, "rendering_showcase_reel")
+                    mp4_path = tmp / f"reel_{project.id}.mp4"
+                    probe = render_music_showcase_reel(
+                        scene_paths=[s["path"] for s in storyboard["scenes"]],
+                        music_audio_path=audio_path,
+                        output_mp4_path=mp4_path,
+                        total_duration=target_duration,
+                        bpm=int(selected_track.get("bpm") or 120),
+                        animation_style=animation_style,
+                        music_volume=music_volume,
+                    )
+
                 srt_text = ""
                 ass_text = ""
                 normalized_script = ""
@@ -674,11 +714,11 @@ def execute_video_render(
                     "bpm": selected_track.get("bpm"),
                     "animation_style": animation_style,
                     "template_id": storyboard.get("template_id"),
-                    "layered_composition": True,
+                    "layered_composition": use_cinematic_layers,
                     "structure": storyboard.get("structure"),
                     **(
                         {"ugc_prompt_spec": payload["ugc_prompt_spec"]}
-                        if isinstance(payload.get("ugc_prompt_spec"), dict)
+                        if payload.get("ugc_prompt_spec")
                         else {}
                     ),
                 }

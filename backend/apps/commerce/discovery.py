@@ -754,6 +754,21 @@ def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
             "supports_auto_sync": connected_api_count > 0 and not paid_disabled,
             "optional_paid": True,
         },
+        *(
+            [
+                {
+                    "id": "amazon_creators_api",
+                    "name": "Amazon Creators API",
+                    "status": "disabled_by_default" if paid_disabled else "pending_setup",
+                    "detail": "Optional paid integration disabled by default in Strict Free Mode.",
+                    "item_count": 0,
+                    "supports_auto_sync": False,
+                    "optional_paid": True,
+                }
+            ]
+            if any(getattr(a.network, "slug", "") == "amazon-creators-india" for a in accounts)
+            else []
+        ),
         {
             "id": "external_trending",
             "name": "External Trending Research",
