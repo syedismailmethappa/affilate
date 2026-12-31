@@ -110,8 +110,9 @@ def test_heuristics_labeling_performance_boost_and_anti_repetition():
     link = AffiliateLink.objects.create(
         workspace=ws,
         product=p_hot,
+        network=net,
         short_code="v3hot1",
-        target_url=p_hot.affiliate_url,
+        destination_url=p_hot.affiliate_url,
         click_count_local=4,
     )
     ClickEvent.objects.create(workspace=ws, product=p_hot, affiliate_link=link)
