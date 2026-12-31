@@ -1014,10 +1014,25 @@ class StudioRenderReelView(APIView):
         script = ""
         normalized = ""
 
+        from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+        from apps.media_pipeline.templates_library import resolve_cinematic_template
+
+        resolved_template = resolve_cinematic_template(
+            str(request.data.get("template_id") or preset_key).strip()
+        )
+        template_id = str(resolved_template["id"])
+        raw_force = request.data.get("force_rerender", False)
+        force_rerender = (
+            raw_force
+            if isinstance(raw_force, bool)
+            else str(raw_force).strip().lower() in ("1", "true", "yes")
+        )
+
         if music_only:
             duration_target = max(15, min(duration_target, 25))
             dedupe_key = (
                 f"render_video:{ws.id}:{product.id}:music:{language}:"
+                f"{CINEMATIC_RENDERER_VERSION}:{template_id}:"
                 f"{music_style}:{music_track_id or 'auto'}:{animation_style}:{duration_target}:{preset_key}"
             )
         else:
@@ -1050,13 +1065,19 @@ class StudioRenderReelView(APIView):
             if not draft_obj:
                 return Response({"detail": "Draft not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
 
-        existing = find_duplicate_active_render_job(ws, AutomationJob.JobType.RENDER_VIDEO, dedupe_key)
+        existing = (
+            None
+            if force_rerender
+            else find_duplicate_active_render_job(ws, AutomationJob.JobType.RENDER_VIDEO, dedupe_key)
+        )
         if existing:
             return Response(
                 {
                     "duplicate": True,
                     "job": AutomationJobSerializer(existing).data,
                     "project_id": (existing.payload or {}).get("project_id"),
+                    "template_id": template_id,
+                    "renderer_version": CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1",
                     "dispatch_status": "already_queued",
                     "message": "An identical Reel render job is already queued or running.",
                 },
@@ -1088,11 +1109,11 @@ class StudioRenderReelView(APIView):
             else None
         )
 
-        template_id = str(request.data.get("template_id") or preset_key).strip()
         music_mood = str(request.data.get("music_mood") or "").strip() or None
         animation_intensity = str(request.data.get("animation_intensity") or "balanced").strip()
         brand_primary_color = str(request.data.get("brand_primary_color") or "").strip() or None
         scene_overrides = request.data.get("scene_overrides") if isinstance(request.data.get("scene_overrides"), dict) else None
+        renderer_version = CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1"
 
         job, _ = enqueue_job(
             ws,
@@ -1101,6 +1122,7 @@ class StudioRenderReelView(APIView):
             payload={
                 "dedupe_key": dedupe_key,
                 "manual_render": True,
+                "force_rerender": force_rerender,
                 "music_only": music_only,
                 "music_style": music_style,
                 "music_mood": music_mood,
@@ -1108,6 +1130,8 @@ class StudioRenderReelView(APIView):
                 "animation_style": animation_style,
                 "animation_intensity": animation_intensity,
                 "template_id": template_id,
+                "layered_composition": bool(music_only),
+                "renderer_version": renderer_version,
                 "brand_primary_color": brand_primary_color,
                 "scene_overrides": scene_overrides,
                 "music_volume": music_volume,
@@ -1139,6 +1163,8 @@ class StudioRenderReelView(APIView):
                 "project": VideoProjectSerializer(project).data,
                 "job": AutomationJobSerializer(job).data,
                 "music_only": music_only,
+                "template_id": template_id,
+                "renderer_version": renderer_version,
                 "dispatch_status": "dispatched" if ok else "queued_for_scheduler",
                 "dispatch_note": dispatch_note,
                 "text_only_expected": not has_rights,

@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -497,7 +498,10 @@ def execute_video_render(
         mark_product_media_required,
         select_authorized_media_item,
     )
-    from apps.media_pipeline.cinematic_storyboard import render_cinematic_storyboard_layers
+    from apps.media_pipeline.cinematic_storyboard import (
+        RENDERER_VERSION as CINEMATIC_RENDERER_VERSION,
+        render_cinematic_storyboard_layers,
+    )
     from apps.media_pipeline.image_renderer import (
         render_reel_storyboard_frames,
         render_tech_showcase_frames,
@@ -508,14 +512,19 @@ def execute_video_render(
         synthesize_instrumental_wav,
     )
     from apps.media_pipeline.subtitles import build_ass, build_srt
+    from apps.media_pipeline.templates_library import resolve_cinematic_template
     from apps.media_pipeline.tts_service import synthesize_narration
     from apps.media_pipeline.video_renderer import (
+        LEGACY_RENDERER_VERSION,
+        get_ffmpeg_version,
+        get_git_commit_sha,
         render_cinematic_layered_reel,
         render_dynamic_reel,
         render_music_showcase_reel,
     )
 
     started = time.monotonic()
+    render_run_id = uuid.uuid4().hex[:12]
     payload = dict(job.payload or {}) if job else {}
     resolved_project_id = project_id or payload.get("project_id")
     if not resolved_project_id:
@@ -667,12 +676,22 @@ def execute_video_render(
                         "source": "builtin_original",
                     }
 
-                use_cinematic_layers = bool(payload.get("template_id") or payload.get("layered_composition"))
+                use_cinematic_layers = bool(
+                    payload.get("layered_composition") is True
+                    or payload.get("template_id")
+                    or payload.get("renderer_version") == CINEMATIC_RENDERER_VERSION
+                )
+                ffmpeg_version = get_ffmpeg_version()
+                git_commit_sha = get_git_commit_sha()
+                mp4_path = tmp / f"reel_{project.id}_{render_run_id}.mp4"
                 if use_cinematic_layers:
                     _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
-                    template_id = str(payload.get("template_id") or "cinematic_tech_reveal")
+                    resolved_tpl = resolve_cinematic_template(
+                        str(payload.get("template_id") or preset_key or "cinematic_tech_reveal")
+                    )
+                    template_id = str(resolved_tpl["id"])
                     storyboard = render_cinematic_storyboard_layers(
-                        output_dir=tmp / "cinematic_layers",
+                        output_dir=tmp / f"cinematic_layers_{render_run_id}",
                         template_id=template_id,
                         product_title=product.title,
                         merchant=product.merchant,
@@ -697,7 +716,6 @@ def execute_video_render(
                     )
 
                     _update_progress(job_id_str, worker_id, 72, "rendering_layered_video")
-                    mp4_path = tmp / f"reel_{project.id}.mp4"
                     probe = render_cinematic_layered_reel(
                         scene_layers=storyboard["scenes"],
                         music_audio_path=audio_path,
@@ -707,10 +725,14 @@ def execute_video_render(
                         animation_style=animation_style,
                         music_volume=music_volume,
                     )
+                    renderer_version = str(storyboard.get("renderer_version") or CINEMATIC_RENDERER_VERSION)
+                    template_label = str(storyboard.get("template_label") or resolved_tpl.get("label") or "")
+                    template_geometry = str(storyboard.get("template_geometry") or resolved_tpl.get("geometry") or "")
+                    layer_hashes = storyboard.get("layer_hashes") or {}
                 else:
                     _update_progress(job_id_str, worker_id, 50, "rendering_storyboard_frames")
                     storyboard = render_tech_showcase_frames(
-                        output_dir=tmp / "showcase_frames",
+                        output_dir=tmp / f"showcase_frames_{render_run_id}",
                         preset_key=preset_key,
                         product_title=product.title,
                         merchant=product.merchant,
@@ -725,7 +747,6 @@ def execute_video_render(
                     )
 
                     _update_progress(job_id_str, worker_id, 72, "rendering_showcase_reel")
-                    mp4_path = tmp / f"reel_{project.id}.mp4"
                     probe = render_music_showcase_reel(
                         scene_paths=[s["path"] for s in storyboard["scenes"]],
                         music_audio_path=audio_path,
@@ -735,6 +756,10 @@ def execute_video_render(
                         animation_style=animation_style,
                         music_volume=music_volume,
                     )
+                    renderer_version = LEGACY_RENDERER_VERSION
+                    template_label = ""
+                    template_geometry = ""
+                    layer_hashes = {}
 
                 srt_text = ""
                 ass_text = ""
@@ -750,8 +775,17 @@ def execute_video_render(
                     "music_volume": music_volume,
                     "bpm": selected_track.get("bpm"),
                     "animation_style": animation_style,
+                    "renderer_version": probe.get("renderer_version") or renderer_version,
                     "template_id": storyboard.get("template_id"),
+                    "template_label": template_label,
+                    "template_geometry": template_geometry,
                     "layered_composition": use_cinematic_layers,
+                    "has_transitions": bool(probe.get("has_transitions")),
+                    "beat_synced": bool(probe.get("beat_synced")),
+                    "ffmpeg_version": probe.get("ffmpeg_version") or ffmpeg_version,
+                    "git_commit_sha": probe.get("git_commit_sha") or git_commit_sha,
+                    "render_run_id": render_run_id,
+                    "layer_hashes": layer_hashes,
                     "structure": storyboard.get("structure"),
                     **(
                         {"ugc_prompt_spec": payload["ugc_prompt_spec"]}
@@ -820,6 +854,11 @@ def execute_video_render(
                     "voice_name": project.voice_name,
                     "tts_provider": tts_info["provider"],
                     "narration_duration_seconds": actual_duration,
+                    "renderer_version": "legacy_narrated_v1",
+                    "layered_composition": False,
+                    "render_run_id": render_run_id,
+                    "ffmpeg_version": get_ffmpeg_version(),
+                    "git_commit_sha": get_git_commit_sha(),
                 }
 
             _update_progress(job_id_str, worker_id, 88, "uploading_cloudinary")
@@ -886,6 +925,19 @@ def execute_video_render(
             "music_only": music_only,
             "verified_by_ffprobe": True,
             "used_text_only_fallback": asset.used_text_only_fallback,
+            "renderer_version": extra_codec_info.get("renderer_version"),
+            "template_id": extra_codec_info.get("template_id"),
+            "template_label": extra_codec_info.get("template_label"),
+            "template_geometry": extra_codec_info.get("template_geometry"),
+            "layered_composition": extra_codec_info.get("layered_composition"),
+            "has_transitions": extra_codec_info.get("has_transitions"),
+            "music_track_id": extra_codec_info.get("music_track_id"),
+            "music_track_title": extra_codec_info.get("music_track_title"),
+            "animation_style": extra_codec_info.get("animation_style"),
+            "ffmpeg_version": extra_codec_info.get("ffmpeg_version"),
+            "git_commit_sha": extra_codec_info.get("git_commit_sha"),
+            "render_run_id": extra_codec_info.get("render_run_id"),
+            "layer_hashes": extra_codec_info.get("layer_hashes"),
             "execution_seconds": elapsed,
         }
     except Exception as exc:
@@ -948,11 +1000,16 @@ def main(argv: list[str] | None = None) -> int:
         if job:
             complete_job(str(job.id), worker_id, result)
         logger.info(
-            "worker.completed mode=%s job_id=%s project_id=%s asset_id=%s text_only=%s duration=%s elapsed=%ss",
+            "worker.completed mode=%s job_id=%s project_id=%s asset_id=%s renderer=%s template=%s run=%s git=%s ffmpeg=%s text_only=%s duration=%s elapsed=%ss",
             args.mode,
             job_id or "",
             result.get("project_id", project_id or ""),
             result.get("media_asset_id", ""),
+            result.get("renderer_version", ""),
+            result.get("template_id", ""),
+            result.get("render_run_id", ""),
+            result.get("git_commit_sha", ""),
+            result.get("ffmpeg_version", ""),
             result.get("used_text_only_fallback", ""),
             result.get("duration_seconds", ""),
             result.get("execution_seconds", ""),

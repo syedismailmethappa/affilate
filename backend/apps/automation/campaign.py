@@ -41,9 +41,11 @@ from apps.commerce.discovery import (
 from apps.commerce.models import Product
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.content.services.gemini_service import append_affiliate_disclosure, generate_marketing_content
+from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
 from apps.media_pipeline.image_renderer import PRESET_PALETTES
 from apps.media_pipeline.media_acquisition import mark_product_media_required
 from apps.media_pipeline.music_library import BUILTIN_TRACKS, MUSIC_STYLES
+from apps.media_pipeline.templates_library import select_cinematic_template_for_product
 from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .free_tier import check_free_tier_quota_for_generation, get_free_tier_usage_summary
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
@@ -202,12 +204,25 @@ def _choose_music_and_animation(
     if music_style not in MUSIC_STYLES:
         music_style = "upbeat_tech"
 
+    recent_templates = [
+        str((v.codec_info or {}).get("template_id") or "")
+        for v in recent_videos
+        if (v.codec_info or {}).get("template_id")
+    ]
+    chosen_template = select_cinematic_template_for_product(
+        category=category,
+        recent_template_ids=recent_templates[:5],
+    )
+
     return {
         "music_only": True,
         "music_track_id": chosen_track["id"],
         "music_track_title": chosen_track["title"],
         "music_style": music_style,
         "animation_style": chosen_anim,
+        "template_id": chosen_template["id"],
+        "layered_composition": True,
+        "renderer_version": CINEMATIC_RENDERER_VERSION,
     }
 
 
@@ -730,6 +745,9 @@ def prepare_daily_campaign(
                             "music_volume": 0.75,
                             "duration_target_seconds": 20,
                             "preset_key": preset_key,
+                            "template_id": reel_meta["template_id"],
+                            "layered_composition": True,
+                            "renderer_version": reel_meta["renderer_version"],
                             "stage": "queued",
                             "progress_pct": 0,
                             "has_authorized_media": has_rights,

@@ -12,10 +12,14 @@ Supports two modes:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Sequence
+
+RENDERER_VERSION = "premium_cinematic_v2"
+LEGACY_RENDERER_VERSION = "legacy_flat_v1"
 
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
@@ -536,16 +540,50 @@ def render_music_showcase_reel(
     probe["bpm"] = bpm
     probe["music_only"] = True
     probe["subtitles_burned"] = False
+    probe["layered_cinematic"] = False
+    probe["renderer_version"] = LEGACY_RENDERER_VERSION
+    probe["ffmpeg_version"] = get_ffmpeg_version(ffmpeg)
+    probe["git_commit_sha"] = get_git_commit_sha()
     probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
     return probe
 
 
-def _get_ffmpeg_version(ffmpeg_bin: str) -> str:
+def get_ffmpeg_version(ffmpeg_bin: str | None = None) -> str:
+    """Return the first line of `ffmpeg -version`, or 'Unknown' if unavailable."""
+    exe = ffmpeg_bin or shutil.which("ffmpeg")
+    if not exe:
+        return "Unknown"
     try:
-        res = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True, timeout=5)
-        return (res.stdout or res.stderr or "").splitlines()[0] if res.returncode == 0 else "Unknown"
+        res = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=5)
+        lines = (res.stdout or res.stderr or "").splitlines()
+        return lines[0].strip() if res.returncode == 0 and lines else "Unknown"
     except Exception:
         return "Unknown"
+
+
+def _get_ffmpeg_version(ffmpeg_bin: str) -> str:
+    return get_ffmpeg_version(ffmpeg_bin)
+
+
+def get_git_commit_sha() -> str:
+    """Resolve short Git commit SHA from CI/Render env vars or local git metadata."""
+    for env_key in ("GITHUB_SHA", "RENDER_GIT_COMMIT", "GIT_COMMIT_SHA", "COMMIT_SHA"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val[:12]
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        sha = (res.stdout or "").strip()
+        if res.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return "unknown"
 
 
 def _extract_first_ffmpeg_error(stderr_text: str) -> str:
@@ -555,6 +593,294 @@ def _extract_first_ffmpeg_error(stderr_text: str) -> str:
         if any(kw in lower for kw in ["error", "invalid", "option", "failed", "no such", "not found"]):
             return line.strip()
     return lines[-1].strip() if lines else "Unknown FFmpeg error"
+
+
+def _subject_motion_expr_for_scene(
+    scene_idx: int,
+    frames: int,
+    animation_style: str = "cinematic_zoom",
+) -> str:
+    """Return unmistakable independent product hero zoom/float/slide motion at 30 FPS.
+
+    Applies larger push/pull depth (8–14%) and smooth sinusoidal floating/gliding (18–28px)
+    tailored per animation style so foreground subjects visibly separate from backgrounds.
+    """
+    total_f = max(1, frames)
+    style = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    variant = scene_idx % 4
+
+    if style == "minimal_luxury":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.0+0.08*on/{total_f},1.08)':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)+18*sin(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='max(1.09-0.07*on/{total_f},1.02)':"
+                f"x='iw/2-(iw/zoom/2)+16*sin(2*PI*on/{total_f})':y='ih/2-(ih/zoom/2)':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='min(1.01+0.075*on/{total_f},1.085)':"
+                f"x='iw/2-(iw/zoom/2)-16*cos(2*PI*on/{total_f})':y='ih/2-(ih/zoom/2)+14*sin(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='max(1.08-0.06*on/{total_f},1.02)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)-18*sin(2*PI*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "parallax_drift":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.02+0.10*on/{total_f},1.12)':"
+                f"x='(iw-iw/zoom)*(0.18+0.64*on/{total_f})+20*sin(2*PI*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.65-0.30*on/{total_f})-16*cos(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='max(1.13-0.09*on/{total_f},1.04)':"
+                f"x='(iw-iw/zoom)*(0.82-0.64*on/{total_f})-18*sin(2*PI*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.25+0.50*on/{total_f})+18*sin(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='min(1.01+0.10*on/{total_f},1.11)':"
+                f"x='(iw-iw/zoom)*(0.20+0.60*on/{total_f})':"
+                f"y='ih/2-(ih/zoom/2)+22*sin(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='max(1.11-0.08*on/{total_f},1.03)':"
+            f"x='iw/2-(iw/zoom/2)+20*cos(2*PI*on/{total_f})':"
+            f"y='(ih-ih/zoom)*(0.75-0.50*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "dynamic_slide":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.02+0.12*on/{total_f},1.14)':"
+                f"x='(iw-iw/zoom)*(0.12+0.76*on/{total_f})':"
+                f"y='ih/2-(ih/zoom/2)-24*sin(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='1.12':"
+                f"x='(iw-iw/zoom)*(0.88-0.76*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.15+0.70*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='max(1.14-0.11*on/{total_f},1.03)':"
+                f"x='(iw-iw/zoom)*(0.20+0.60*on/{total_f})':"
+                f"y='ih/2-(ih/zoom/2)+20*cos(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='min(1.02+0.10*on/{total_f},1.12)':"
+            f"x='(iw-iw/zoom)*(0.82-0.64*on/{total_f})':"
+            f"y='ih/2-(ih/zoom/2)-18*sin(2*PI*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "ugc_handheld":
+        if variant == 0:
+            return (
+                f"zoompan=z='min(1.02+0.10*on/{total_f},1.12)':"
+                f"x='(iw-iw/zoom)*(0.48+0.12*sin(2*PI*on/{total_f}))':"
+                f"y='(ih-ih/zoom)*(0.56-0.14*on/{total_f})+16*sin(3*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            return (
+                f"zoompan=z='min(1.06+0.08*on/{total_f},1.14)':"
+                f"x='(iw-iw/zoom)*(0.25+0.50*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.42+0.12*sin(3*PI*on/{total_f}))':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            return (
+                f"zoompan=z='1.11':"
+                f"x='(iw-iw/zoom)*(0.78-0.56*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.60-0.20*on/{total_f})+14*cos(2*PI*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        return (
+            f"zoompan=z='max(1.11-0.08*on/{total_f},1.03)':"
+            f"x='(iw-iw/zoom)*(0.50+0.10*sin(2*PI*on/{total_f}))':"
+            f"y='ih/2-(ih/zoom/2)-16*sin(2*PI*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    # Default: cinematic_zoom
+    if variant == 0:
+        return (
+            f"zoompan=z='min(1.0+0.12*on/{total_f},1.12)':"
+            f"x='iw/2-(iw/zoom/2)+20*sin(2*PI*on/{total_f})':"
+            f"y='ih/2-(ih/zoom/2)-18*cos(2*PI*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+    if variant == 1:
+        return (
+            f"zoompan=z='min(1.03+0.09*on/{total_f},1.12)':"
+            f"x='iw/2-(iw/zoom/2)-22*sin(2*PI*on/{total_f})':"
+            f"y='(ih-ih/zoom)*(0.80-0.60*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+    if variant == 2:
+        return (
+            f"zoompan=z='max(1.13-0.10*on/{total_f},1.03)':"
+            f"x='(iw-iw/zoom)*(0.25+0.50*on/{total_f})':"
+            f"y='ih/2-(ih/zoom/2)+22*sin(2*PI*on/{total_f})':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+    return (
+        f"zoompan=z='min(1.01+0.10*on/{total_f},1.11)':"
+        f"x='(iw-iw/zoom)*(0.75-0.50*on/{total_f})':"
+        f"y='ih/2-(ih/zoom/2)-18*sin(2*PI*on/{total_f})':"
+        f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+    )
+
+
+def build_cinematic_layered_ffmpeg_cmd(
+    *,
+    ffmpeg_bin: str,
+    scene_layers: Sequence[dict[str, str | Path]],
+    music_audio_path: str | Path,
+    output_mp4_path: str | Path,
+    total_duration: float = 20.0,
+    bpm: int = 120,
+    animation_style: str = "cinematic_zoom",
+    music_volume: float = 0.75,
+    enable_transitions: bool = True,
+) -> list[str]:
+    """Build the FFmpeg command for Premium Cinematic V2 layered RGBA compositing.
+
+    Uses independent opposite-direction background motion, stronger foreground hero zoom/float,
+    animated RGBA HUD alpha entrance fade-ins, and compatible xfade (or concat fallback) with
+    exact duration and music fade-in/fade-out.
+    """
+    n_scenes = len(scene_layers)
+    if n_scenes == 0:
+        raise ValueError("At least one scene layer specification is required.")
+
+    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    default_trans = float(ANIMATION_STYLES[style_key]["default_transition_sec"])  # type: ignore[arg-type]
+    safe_dur = max(5.0, float(total_duration))
+
+    durations, eff_trans, _ = compute_showcase_scene_timings(
+        total_duration=safe_dur,
+        scene_count=n_scenes,
+        bpm=bpm,
+        transition_duration=default_trans if enable_transitions else 0.0,
+    )
+    use_xf = bool(enable_transitions and n_scenes > 1 and eff_trans > 0)
+    if not use_xf:
+        durations, eff_trans, _ = compute_showcase_scene_timings(
+            total_duration=safe_dur,
+            scene_count=n_scenes,
+            bpm=bpm,
+            transition_duration=0.0,
+        )
+
+    cmd: list[str] = [ffmpeg_bin, "-y"]
+    for s in scene_layers:
+        cmd.extend(["-i", str(s["bg_path"])])
+        cmd.extend(["-i", str(s["subject_path"])])
+        cmd.extend(["-i", str(s["hud_path"])])
+
+    audio_idx = n_scenes * 3
+    cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
+
+    filter_parts: list[str] = []
+    for idx in range(n_scenes):
+        dur = durations[idx]
+        frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
+        bg_i = idx * 3
+        subj_i = idx * 3 + 1
+        hud_i = idx * 3 + 2
+
+        # Background drifts using an offset phase/direction for parallax separation
+        bg_motion = _motion_expr_for_scene(idx + 2, frames, animation_style=style_key)
+        filter_parts.append(
+            f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
+            f"crop=1240:2204,{bg_motion},setsar=1,format=rgba[bg{idx}]"
+        )
+
+        # Product hero cutout / framed authorized photo moves independently with zoom + float
+        subj_motion = _subject_motion_expr_for_scene(idx, frames, animation_style=style_key)
+        filter_parts.append(
+            f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
+        )
+
+        # HUD overlay animates smoothly into view via RGBA alpha fade (exact 1080x1920, no distortion)
+        hud_fade_dur = round(min(0.45, max(0.18, dur * 0.14)), 2)
+        filter_parts.append(
+            f"[{hud_i}:v]scale=1080:1920,"
+            f"setsar=1,format=rgba,fade=t=in:st=0:d={hud_fade_dur:.2f}:alpha=1[hud{idx}]"
+        )
+
+        filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
+        filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p[sc{idx}]")
+
+    if n_scenes == 1:
+        merged_label = "sc0"
+    elif use_xf:
+        prev = "sc0"
+        cum_offset = durations[0] - eff_trans
+        transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])  # type: ignore[arg-type]
+        for idx in range(1, n_scenes):
+            trans_name = transitions[(idx - 1) % len(transitions)]
+            out_lbl = f"xf{idx}"
+            filter_parts.append(
+                f"[{prev}][sc{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
+                f"offset={max(0.0, cum_offset):.3f}[{out_lbl}]"
+            )
+            prev = out_lbl
+            cum_offset += durations[idx] - eff_trans
+        merged_label = prev
+    else:
+        concat_inputs = "".join(f"[sc{idx}]" for idx in range(n_scenes))
+        filter_parts.append(f"{concat_inputs}concat=n={n_scenes}:v=1:a=0[vcat]")
+        merged_label = "vcat"
+
+    safe_vol = max(0.05, min(1.0, float(music_volume)))
+    fade_out_start = max(0.0, safe_dur - 1.2)
+    filter_parts.append(
+        f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
+        f"volume={safe_vol:.2f},"
+        f"afade=t=in:st=0:d=0.6,"
+        f"afade=t=out:st={fade_out_start:.2f}:d=1.2[aout]"
+    )
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", f"[{merged_label}]",
+        "-map", "[aout]",
+        "-t", f"{safe_dur:.3f}",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "20",
+        "-r", str(REEL_FPS),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-movflags", "+faststart",
+        str(output_mp4_path),
+    ])
+    return cmd
 
 
 def render_cinematic_layered_reel(
@@ -567,7 +893,7 @@ def render_cinematic_layered_reel(
     animation_style: str = "cinematic_zoom",
     music_volume: float = 0.75,
 ) -> dict:
-    """Render a professional international e-commerce commercial using independent RGBA layers (bg, subject, hud)."""
+    """Render a Premium Cinematic V2 commercial using independent RGBA layers (bg, subject, hud)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found on PATH.")
@@ -580,120 +906,35 @@ def render_cinematic_layered_reel(
 
     style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
     used_transitions = n_scenes > 1
-    ffmpeg_ver = _get_ffmpeg_version(ffmpeg)
+    ffmpeg_ver = get_ffmpeg_version(ffmpeg)
+    git_sha = get_git_commit_sha()
 
-    def _try_render(trans: bool) -> subprocess.CompletedProcess[str]:
-        durations, eff_trans, _ = compute_showcase_scene_timings(
-            total_duration=total_duration,
-            scene_count=n_scenes,
-            bpm=bpm,
-            transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]) if trans else 0.0,
-        )
-        use_xf = bool(trans and n_scenes > 1 and eff_trans > 0)
-        if not use_xf:
-            durations, eff_trans, _ = compute_showcase_scene_timings(
-                total_duration=total_duration,
-                scene_count=n_scenes,
-                bpm=bpm,
-                transition_duration=0.0,
-            )
-
-        cmd = [ffmpeg, "-y"]
-        for s in scene_layers:
-            cmd.extend(["-i", str(s["bg_path"])])
-            cmd.extend(["-i", str(s["subject_path"])])
-            cmd.extend(["-i", str(s["hud_path"])])
-
-        audio_idx = n_scenes * 3
-        cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
-
-        filter_parts: list[str] = []
-        for idx in range(n_scenes):
-            dur = durations[idx]
-            frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
-            bg_i = idx * 3
-            subj_i = idx * 3 + 1
-            hud_i = idx * 3 + 2
-
-            bg_motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
-            filter_parts.append(
-                f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
-                f"crop=1240:2204,{bg_motion},setsar=1,format=rgba[bg{idx}]"
-            )
-
-            subj_motion = (
-                f"zoompan=z='min(1.0+0.045*on/{frames},1.045)':"
-                f"x='iw/2-(iw/zoom/2+12*sin(2*PI*on/{frames}))':"
-                f"y='ih/2-(ih/zoom/2-8*cos(2*PI*on/{frames}))':"
-                f"d={frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
-            )
-            filter_parts.append(
-                f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
-            )
-
-            filter_parts.append(
-                f"[{hud_i}:v]scale=1080:1920,"
-                f"setsar=1,format=rgba[hud{idx}]"
-            )
-
-            filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
-            filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p[sc{idx}]")
-
-        if n_scenes == 1:
-            merged_label = "sc0"
-        elif use_xf:
-            prev = "sc0"
-            cum_offset = durations[0] - eff_trans
-            transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])
-            for idx in range(1, n_scenes):
-                trans_name = transitions[(idx - 1) % len(transitions)]
-                out_lbl = f"xf{idx}"
-                filter_parts.append(
-                    f"[{prev}][sc{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
-                    f"offset={max(0.0, cum_offset):.3f}[{out_lbl}]"
-                )
-                prev = out_lbl
-                cum_offset += durations[idx] - eff_trans
-            merged_label = prev
-        else:
-            concat_inputs = "".join(f"[sc{idx}]" for idx in range(n_scenes))
-            filter_parts.append(f"{concat_inputs}concat=n={n_scenes}:v=1:a=0[vcat]")
-            merged_label = "vcat"
-
-        safe_dur = max(5.0, float(total_duration))
-        safe_vol = max(0.05, min(1.0, float(music_volume)))
-        fade_out_start = max(0.0, safe_dur - 1.2)
-        filter_parts.append(
-            f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"volume={safe_vol:.2f},"
-            f"afade=t=in:st=0:d=0.6,"
-            f"afade=t=out:st={fade_out_start:.2f}:d=1.2[aout]"
-        )
-
-        cmd.extend([
-            "-filter_complex", ";".join(filter_parts),
-            "-map", f"[{merged_label}]",
-            "-map", "[aout]",
-            "-t", f"{safe_dur:.3f}",
-            "-c:v", "libx264",
-            "-preset", "medium",
-            "-crf", "20",
-            "-r", str(REEL_FPS),
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ar", "44100",
-            "-ac", "2",
-            "-movflags", "+faststart",
-            str(out),
-        ])
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=360)
-
-    res = _try_render(used_transitions)
+    cmd = build_cinematic_layered_ffmpeg_cmd(
+        ffmpeg_bin=ffmpeg,
+        scene_layers=scene_layers,
+        music_audio_path=music_audio_path,
+        output_mp4_path=out,
+        total_duration=total_duration,
+        bpm=bpm,
+        animation_style=style_key,
+        music_volume=music_volume,
+        enable_transitions=used_transitions,
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0 and used_transitions:
         used_transitions = False
-        res = _try_render(False)
+        fallback_cmd = build_cinematic_layered_ffmpeg_cmd(
+            ffmpeg_bin=ffmpeg,
+            scene_layers=scene_layers,
+            music_audio_path=music_audio_path,
+            output_mp4_path=out,
+            total_duration=total_duration,
+            bpm=bpm,
+            animation_style=style_key,
+            music_volume=music_volume,
+            enable_transitions=False,
+        )
+        res = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=360)
 
     if res.returncode != 0:
         first_err = _extract_first_ffmpeg_error(res.stderr)
@@ -718,6 +959,9 @@ def render_cinematic_layered_reel(
     probe["music_only"] = True
     probe["subtitles_burned"] = False
     probe["layered_cinematic"] = True
+    probe["renderer_version"] = RENDERER_VERSION
+    probe["ffmpeg_version"] = ffmpeg_ver
+    probe["git_commit_sha"] = git_sha
     probe["has_transitions"] = used_transitions
     probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
     return probe

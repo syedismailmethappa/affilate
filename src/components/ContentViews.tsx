@@ -2048,6 +2048,9 @@ export function MediaStudioView({
             music_volume: Math.round(musicVolume) / 100,
             duration_target_seconds: reelDuration,
             preset_key: presetKey,
+            template_id: presetKey,
+            layered_composition: true,
+            renderer_version: 'premium_cinematic_v2',
             ...(animationStyle === 'ugc_handheld' || showUgcDirector
               ? {
                   ugc_spec: {
@@ -3303,6 +3306,12 @@ export function MediaStudioView({
                           </span>
                           <span className="text-[11px] text-slate-500 dark:text-slate-400">
                             Stage: {stage}
+                            {job.job_type === 'render_video' && job.payload?.renderer_version
+                              ? ` · ${String(job.payload.renderer_version)}`
+                              : ''}
+                            {job.job_type === 'render_video' && job.payload?.template_id
+                              ? ` · ${String(job.payload.template_id).replace(/_/g, ' ')}`
+                              : ''}
                             {job.job_type === 'render_video' && job.payload?.music_only !== false && job.payload?.music_style
                               ? ` · ${String(job.payload.music_style).replace(/_/g, ' ')}`
                               : ''}
@@ -3312,6 +3321,18 @@ export function MediaStudioView({
                             · Attempt {job.attempt_count}/{job.max_retries} ·{' '}
                             {formatElapsed(job.created_at, job.status === 'completed' || job.status === 'failed' ? job.updated_at : undefined)}
                           </span>
+                          {job.job_type === 'render_video' &&
+                            Boolean(job.payload?.git_commit_sha || job.payload?.ffmpeg_version) && (
+                              <span className="block text-[10px] text-slate-400 dark:text-slate-500 font-mono truncate">
+                                {job.payload?.git_commit_sha
+                                  ? `commit ${String(job.payload.git_commit_sha).slice(0, 10)}`
+                                  : ''}
+                                {job.payload?.git_commit_sha && job.payload?.ffmpeg_version ? ' · ' : ''}
+                                {job.payload?.ffmpeg_version
+                                  ? String(job.payload.ffmpeg_version).split(' ').slice(0, 3).join(' ')
+                                  : ''}
+                              </span>
+                            )}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span

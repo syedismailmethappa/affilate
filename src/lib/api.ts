@@ -975,6 +975,10 @@ export function enqueueReelRender(
     animation_style?: string;
     music_volume?: number;
     preset_key?: string;
+    template_id?: string;
+    layered_composition?: boolean;
+    renderer_version?: string;
+    force_rerender?: boolean;
     ugc_spec?: {
       outfit_style?: string;
       room_setting?: string;
@@ -988,6 +992,8 @@ export function enqueueReelRender(
   project_id?: string;
   job: AutomationJobRecord;
   music_only?: boolean;
+  template_id?: string;
+  renderer_version?: string;
   dispatch_status: string;
   dispatch_note?: string;
   text_only_expected?: boolean;

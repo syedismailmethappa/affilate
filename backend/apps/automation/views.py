@@ -167,6 +167,16 @@ class AutomationJobViewSet(viewsets.ModelViewSet):
         payload.pop("last_dispatch_error", None)
         if job.job_type in (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO):
             payload["manual_render"] = True
+        if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("music_only", True):
+            from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+            from apps.media_pipeline.templates_library import resolve_cinematic_template
+
+            resolved_tpl = resolve_cinematic_template(
+                str(payload.get("template_id") or payload.get("preset_key") or "cinematic_tech_reveal")
+            )
+            payload["layered_composition"] = True
+            payload["renderer_version"] = CINEMATIC_RENDERER_VERSION
+            payload["template_id"] = str(resolved_tpl["id"])
 
         job.status = AutomationJob.Status.QUEUED
         job.scheduled_for = timezone.now()
