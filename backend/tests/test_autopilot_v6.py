@@ -38,7 +38,7 @@ from apps.automation.campaign import (
 )
 from apps.automation.models import AutomationJob, PublishedPost, ScheduledPost
 from apps.automation.publisher import execute_prepare_publishing_job, execute_publish_post_job
-from apps.automation.queue import claim_job, complete_job, enqueue_job, seed_default_schedule
+from apps.automation.queue import claim_job_by_id, complete_job, enqueue_job, seed_default_schedule
 from apps.commerce.connectors.amazon_creators import normalize_creators_item
 from apps.commerce.intake_v4 import handle_telegram_v4_command
 from apps.commerce.models import (
@@ -778,6 +778,7 @@ def test_post_render_quality_gate_and_auto_schedule_for_unscheduled_reel_and_ima
         draft=reel_draft,
         video_asset=reel_asset,
         language="en",
+        narration_script="",
         duration_target_seconds=20,
         render_status=VideoProject.RenderStatus.COMPLETED,
     )
@@ -860,7 +861,7 @@ def test_post_render_quality_gate_and_auto_schedule_for_unscheduled_reel_and_ima
             "scheduled_post_id": None,
         },
     )
-    claimed = claim_job("remote-gh-worker", job_id=str(img_job.id))
+    claimed = claim_job_by_id(str(img_job.id), worker_id="remote-gh-worker")
     assert claimed is not None
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
         completed_img_job = complete_job(
@@ -976,6 +977,8 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
     ).count()
 
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist), patch(
+        "apps.automation.campaign.timezone.now", return_value=morning_ist
+    ), patch(
         "apps.commerce.discovery_v2.run_product_research_v2", return_value={"skipped": True}
     ), patch("apps.automation.campaign.send_campaign_approval_reminders", return_value={"sent": 0}):
         tick_res = run_due_daily_automation_ticks(worker_id="tick-recovery-test")
@@ -1088,8 +1091,10 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
         job_type=AutomationJob.JobType.PREPARE_PUBLISHING,
         payload__scheduled_post_id=str(post.id),
     )
+    prep_claimed = claim_job_by_id(str(prep_job.id), worker_id="test-worker")
+    assert prep_claimed is not None
     with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True):
-        prep_res = execute_prepare_publishing_job(prep_job, worker_id="test-worker")
+        prep_res = execute_prepare_publishing_job(prep_claimed, worker_id="test-worker")
     assert prep_res["ok"] is True
     assert prep_res["status"] == "ready"
     pub_job = AutomationJob.objects.get(
@@ -1097,10 +1102,12 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
         job_type=AutomationJob.JobType.PUBLISH_POST,
         payload__scheduled_post_id=str(post.id),
     )
+    pub_claimed = claim_job_by_id(str(pub_job.id), worker_id="test-worker")
+    assert pub_claimed is not None
     with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True), patch(
         "apps.automation.publisher._publish_to_meta"
     ) as mock_meta:
-        pub_res = execute_publish_post_job(pub_job, worker_id="test-worker")
+        pub_res = execute_publish_post_job(pub_claimed, worker_id="test-worker")
     assert pub_res["ok"] is True
     assert pub_res["dry_run"] is True
     assert pub_res["simulated"] is True
