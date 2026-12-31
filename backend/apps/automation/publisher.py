@@ -1146,7 +1146,7 @@ def execute_prepare_publishing_job(job: AutomationJob, worker_id: str) -> dict[s
                 post,
                 job,
                 worker_id,
-                "Skipped campaign post: linked ContentDraft was rejected or missing.",
+                "Skipped campaign post: content was not approved (linked ContentDraft was rejected or missing).",
             )
         if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
             if timezone.now() >= post.scheduled_for:
@@ -1154,7 +1154,7 @@ def execute_prepare_publishing_job(job: AutomationJob, worker_id: str) -> dict[s
                     post,
                     job,
                     worker_id,
-                    "Skipped unapproved campaign post: owner/admin approval was not completed before the scheduled IST slot.",
+                    "Skipped campaign post: content was not approved before the scheduled IST slot.",
                 )
             # Slot is still ahead — revert status from PREPARING back to PLANNED and wait cleanly.
             post.status = ScheduledPost.Status.PLANNED
@@ -1375,7 +1375,7 @@ def execute_publish_post_job(
             post,
             job,
             worker_id,
-            f"Skipped unapproved campaign post at slot time (draft status: {status_label}).",
+            f"Skipped campaign post: content was not approved before the scheduled IST slot (draft status: {status_label}).",
         )
 
     validation = validate_scheduled_post_for_execution(post, require_media=True)

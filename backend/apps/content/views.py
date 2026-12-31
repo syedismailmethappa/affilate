@@ -41,6 +41,7 @@ from .serializers import (
 )
 from .services.gemini_service import generate_marketing_content
 from .services.tamil_validator import ensure_voice_matches_language, validate_tamil_script
+from .services.ugc_prompt import build_ugc_video_prompt
 
 IST = ZoneInfo("Asia/Kolkata")
 ALLOWED_PUBLISH_CHANNELS = {"instagram", "facebook_page"}
@@ -1008,6 +1009,19 @@ class StudioRenderReelView(APIView):
             render_status=VideoProject.RenderStatus.PENDING,
         )
 
+        ugc_raw = request.data.get("ugc_spec")
+        ugc_prompt_spec = (
+            build_ugc_video_prompt(
+                product,
+                outfit_style=ugc_raw.get("outfit_style"),
+                room_setting=ugc_raw.get("room_setting"),
+                product_name=ugc_raw.get("product_name"),
+                product_action=ugc_raw.get("product_action"),
+            )
+            if isinstance(ugc_raw, dict)
+            else None
+        )
+
         job, _ = enqueue_job(
             ws,
             AutomationJob.JobType.RENDER_VIDEO,
@@ -1031,6 +1045,7 @@ class StudioRenderReelView(APIView):
                 "stage": "queued",
                 "progress_pct": 0,
                 "has_authorized_media": has_rights,
+                **({"ugc_prompt_spec": ugc_prompt_spec} if ugc_prompt_spec else {}),
             },
         )
         ok, dispatch_note = dispatch_github_workflow(
@@ -1053,6 +1068,35 @@ class StudioRenderReelView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+class StudioUgcPromptView(APIView):
+    """Compile a verified 9:16 20s 30 FPS UGC Showcase prompt grounded in authorized ProductMedia."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+
+    def post(self, request):
+        ws, err = _resolve_studio_workspace(request, request.data.get("workspace"), min_role="viewer")
+        if err:
+            return err
+
+        product_id = request.data.get("product")
+        product = (
+            Product.objects.filter(id=product_id, workspace=ws)
+            .prefetch_related("media_items")
+            .first()
+        )
+        if not product:
+            return Response({"detail": "Product not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+
+        compiled = build_ugc_video_prompt(
+            product,
+            outfit_style=request.data.get("outfit_style"),
+            room_setting=request.data.get("room_setting"),
+            product_name=request.data.get("product_name"),
+            product_action=request.data.get("product_action"),
+        )
+        return Response(compiled)
 
 
 class MusicTrackListView(APIView):

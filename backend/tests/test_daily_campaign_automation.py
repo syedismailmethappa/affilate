@@ -134,11 +134,11 @@ def _fake_generate_marketing(product: Product, language: str = "en"):
 
 
 @pytest.mark.django_db
-def test_seed_default_schedule_creates_6_images_2_reels_1_report_and_sync_restores_defaults(
+def test_seed_default_schedule_creates_6_images_2_reels_and_preserves_custom_schedules(
     workspace_a,
 ):
     slots = seed_default_schedule(workspace_a)
-    assert len(slots) == 9
+    assert len(slots) == 8
 
     img_times = sorted(
         s.time_ist.strftime("%H:%M") for s in slots if s.content_kind == PublishingSlot.ContentKind.IMAGE
@@ -151,16 +151,21 @@ def test_seed_default_schedule_creates_6_images_2_reels_1_report_and_sync_restor
     ]
     assert img_times == ["08:00", "10:00", "14:00", "16:00", "18:00", "21:00"]
     assert reel_times == ["12:00", "20:00"]
-    assert rep_times == ["22:00"]
+    assert rep_times == []
 
-    # Disable one default slot and verify sync_defaults=True restores it cleanly without duplicates.
+    # Custom schedules must be preserved when sync_defaults=False.
     first_slot = PublishingSlot.objects.filter(workspace=workspace_a, time_ist=time(8, 0)).first()
     first_slot.is_active = False
     first_slot.save(update_fields=["is_active"])
+    preserved = seed_default_schedule(workspace_a, sync_defaults=False)
+    assert len(preserved) == 8
+    first_slot.refresh_from_db()
+    assert first_slot.is_active is False
 
+    # sync_defaults=True restores defaults cleanly without duplicates.
     restored = seed_default_schedule(workspace_a, sync_defaults=True)
-    assert len(restored) == 9
-    assert PublishingSlot.objects.filter(workspace=workspace_a).count() == 9
+    assert len(restored) == 8
+    assert PublishingSlot.objects.filter(workspace=workspace_a).count() == 8
     first_slot.refresh_from_db()
     assert first_slot.is_active is True
 
@@ -668,7 +673,7 @@ def test_daily_campaign_endpoints_slots_and_idempotent_2200_ist_report(
     # Endpoint workspace isolation + campaign summary + slots reset
     status_ok = _make_client(user_a).get(f"/api/v1/automation/campaign/?workspace={workspace_a.id}")
     assert status_ok.status_code == 200
-    assert len(status_ok.data["slots"]) == 9
+    assert len(status_ok.data["slots"]) == 8
     assert len(status_ok.data["publishing_history"]) == 1
 
     status_forbidden = _make_client(user_b).get(f"/api/v1/automation/campaign/?workspace={workspace_a.id}")

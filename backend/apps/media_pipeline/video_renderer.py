@@ -48,6 +48,12 @@ ANIMATION_STYLES: dict[str, dict[str, object]] = {
         "transitions": ("fade", "fade", "fade", "fade"),
         "default_transition_sec": 0.65,
     },
+    "ugc_handheld": {
+        "label": "UGC Handheld Smartphone",
+        "description": "Subtle smartphone front-camera handheld motion, close-up detail zooms, and smooth beat-synced 4-scene cuts.",
+        "transitions": ("fade", "smoothleft", "smoothright", "fade"),
+        "default_transition_sec": 0.42,
+    },
 }
 
 TRANSITION_CYCLE = ("fade", "smoothleft", "fadeblack", "slideup")
@@ -288,6 +294,39 @@ def _motion_expr_for_scene(scene_idx: int, frames: int, animation_style: str = "
         return (
             f"zoompan=z='1.06':"
             f"x='(iw-iw/zoom)*(1-on/{total_f})':y='ih/2-(ih/zoom/2)':"
+            f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+
+    if style == "ugc_handheld":
+        if variant == 0:
+            # Scene 1 (0-3s): Natural reveal push-in with subtle handheld vertical float
+            return (
+                f"zoompan=z='min(1.015+0.055*on/{total_f},1.07)':"
+                f"x='(iw-iw/zoom)*(0.48+0.04*sin(2*PI*on/{total_f}))':"
+                f"y='(ih-ih/zoom)*(0.52-0.06*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 1:
+            # Scene 2 (3-8s): Close-up product demonstration macro pan
+            return (
+                f"zoompan=z='min(1.06+0.04*on/{total_f},1.10)':"
+                f"x='(iw-iw/zoom)*(0.35+0.30*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.42+0.06*sin(3*PI*on/{total_f}))':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        if variant == 2:
+            # Scene 3 (8-14s): Detailed product views with smooth horizontal handheld glide
+            return (
+                f"zoompan=z='1.075':"
+                f"x='(iw-iw/zoom)*(0.72-0.44*on/{total_f})':"
+                f"y='(ih-ih/zoom)*(0.56-0.12*on/{total_f})':"
+                f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+        # Scene 4 (14-20s): Gentle settle back for final showcase + CTA space
+        return (
+            f"zoompan=z='max(1.07-0.05*on/{total_f},1.02)':"
+            f"x='(iw-iw/zoom)*(0.50+0.03*sin(2*PI*on/{total_f}))':"
+            f"y='ih/2-(ih/zoom/2)':"
             f"d={total_f}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
         )
 

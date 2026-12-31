@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CalendarClock,
   Check,
+  Copy,
   Download,
   Eye,
   Film,
@@ -1096,7 +1097,67 @@ const FALLBACK_ANIMATION_STYLES: AnimationStyleOption[] = [
     label: 'Minimal Luxury',
     description: 'Ultra-calm slow breathing zoom with silky dissolve transitions.',
   },
+  {
+    key: 'ugc_handheld',
+    label: 'UGC Handheld Smartphone',
+    description: 'Subtle smartphone front-camera handheld motion, close-up detail zooms, and smooth beat-synced 4-scene cuts.',
+  },
 ];
+
+const UGC_CATEGORY_ACTIONS: Record<string, string> = {
+  smartphones: 'turning the phone gently in hand to highlight the display bezels, camera module, and frame finish',
+  computers: 'tilting the device slightly to show the slim chassis, keyboard deck, and connectivity ports',
+  electronics: 'rotating the device smoothly in hand to highlight its build texture, controls, and compact profile',
+  accessories: 'holding the accessory closer to the lens and demonstrating its clasp, ports, and everyday ergonomic size',
+  home_kitchen: 'presenting the item upright on the palm and rotating it smoothly to reveal surface finish and contours',
+  fashion: 'holding the piece in clear daylight to show stitching details, fabric drape, and true color tone',
+  beauty: 'holding the bottle steadily toward natural window light while rotating the label cleanly toward the camera',
+  books: 'holding the book cover upright and gently fanning the spine and printed pages toward the lens',
+  other: 'holding the product steadily in hand and rotating it smoothly to show its primary features and finish',
+};
+
+function buildLocalUgcPrompt(params: {
+  outfitStyle: string;
+  roomSetting: string;
+  productName: string;
+  productAction: string;
+}): string {
+  const outfit = params.outfitStyle.trim() || 'a smart-casual neutral linen top';
+  const room = params.roomSetting.trim() || 'modern sunlit minimalist desk corner with soft window daylight';
+  const productName = params.productName.trim() || 'the selected product';
+  const action = params.productAction.trim() || UGC_CATEGORY_ACTIONS.other;
+  return [
+    'Vertical 9:16 realistic UGC-style smartphone video with an iPhone 15 Pro front-camera aesthetic.',
+    '',
+    `A fictional young Indian woman in her mid-20s wearing ${outfit} sits in a bright, naturally lit ${room}.`,
+    '',
+    `She smiles naturally and holds ${productName} clearly in the foreground, demonstrating the product through ${action}.`,
+    '',
+    "Use the supplied authorized product reference image. Preserve the product's actual appearance, colors, branding and physical dimensions.",
+    '',
+    'Scene 1 (0–3 seconds):',
+    'Natural product reveal with an engaging visual hook.',
+    '',
+    'Scene 2 (3–8 seconds):',
+    'Close-up product demonstration.',
+    '',
+    'Scene 3 (8–14 seconds):',
+    'Detailed product views with smooth camera movements.',
+    '',
+    'Scene 4 (14–20 seconds):',
+    'Final product showcase with space for a call to action.',
+    '',
+    'Soft natural daylight, realistic skin texture, subtle handheld camera motion, natural expressions, shallow depth of field and authentic home-recorded atmosphere.',
+    '',
+    'No speaking, no lip-sync, no voice narration.',
+    'Original upbeat instrumental technology theme music.',
+    'Smooth beat-synchronized transitions.',
+    '',
+    'No fabricated testimonials, unverified product claims, fake discounts, distorted products or artificial logos.',
+    '',
+    '1080x1920, 30 FPS, 20 seconds.',
+  ].join('\n');
+}
 
 const STYLE_PREVIEW_PROFILES: Record<string, { bpm: number; notes: number[]; wave: OscillatorType; bass: number }> = {
   futuristic_electronic: { bpm: 124, notes: [293.66, 349.23, 440, 523.25], wave: 'sawtooth', bass: 73.42 },
@@ -1233,6 +1294,13 @@ export function MediaStudioView({
   const [confirmDeleteTrackId, setConfirmDeleteTrackId] = useState<string | null>(null);
   const [musicFeedback, setMusicFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const [showUgcDirector, setShowUgcDirector] = useState(false);
+  const [ugcOutfitStyle, setUgcOutfitStyle] = useState('a smart-casual neutral linen top');
+  const [ugcRoomSetting, setUgcRoomSetting] = useState('modern sunlit minimalist desk corner with soft window daylight');
+  const [ugcProductNameOverride, setUgcProductNameOverride] = useState('');
+  const [ugcProductActionOverride, setUgcProductActionOverride] = useState('');
+  const [ugcCopied, setUgcCopied] = useState(false);
+
   const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'review' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'warn'; text: string } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
@@ -1352,6 +1420,26 @@ export function MediaStudioView({
   }, [activeProducts, productId]);
 
   const selectedProduct = activeProducts.find((p) => p.id === productId) || activeProducts[0];
+  const ugcEffectiveName = (ugcProductNameOverride || selectedProduct?.title || 'Featured Product').trim();
+  const ugcEffectiveAction = (
+    ugcProductActionOverride ||
+    UGC_CATEGORY_ACTIONS[selectedProduct?.category || 'other'] ||
+    UGC_CATEGORY_ACTIONS.other
+  ).trim();
+  const compiledUgcPrompt = useMemo(
+    () =>
+      buildLocalUgcPrompt({
+        outfitStyle: ugcOutfitStyle,
+        roomSetting: ugcRoomSetting,
+        productName: ugcEffectiveName,
+        productAction: ugcEffectiveAction,
+      }),
+    [ugcOutfitStyle, ugcRoomSetting, ugcEffectiveName, ugcEffectiveAction]
+  );
+  const hasAuthorizedProductRef = Boolean(
+    selectedProduct?.imageUrl &&
+      ['authorized', 'licensed', 'user_owned'].includes(selectedProduct.imageRights)
+  );
   const activeTemplate: StudioTemplate = getTemplateById(presetKey);
   const preset = {
     key: activeTemplate.id,
@@ -1960,6 +2048,16 @@ export function MediaStudioView({
             music_volume: Math.round(musicVolume) / 100,
             duration_target_seconds: reelDuration,
             preset_key: presetKey,
+            ...(animationStyle === 'ugc_handheld' || showUgcDirector
+              ? {
+                  ugc_spec: {
+                    outfit_style: ugcOutfitStyle,
+                    room_setting: ugcRoomSetting,
+                    product_name: ugcEffectiveName,
+                    product_action: ugcEffectiveAction,
+                  },
+                }
+              : {}),
           }
         : {
             workspace: liveWorkspaceId!,
@@ -2502,15 +2600,149 @@ export function MediaStudioView({
                     : 'Optional legacy mode with TTS narration and burned Tamil/English subtitles.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowMusicLibrary((prev) => !prev)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-              >
-                <Music className="w-3.5 h-3.5" />
-                Library
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowUgcDirector((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border shrink-0 ${
+                    showUgcDirector || animationStyle === 'ugc_handheld'
+                      ? 'border-blue-500/60 bg-blue-500/10 text-blue-600 dark:text-blue-300'
+                      : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  UGC Prompt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMusicLibrary((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <Music className="w-3.5 h-3.5" />
+                  Library
+                </button>
+              </div>
             </div>
+
+            {showUgcDirector && (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold">9:16 UGC Showcase Prompt & Handheld Preset</h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      1080×1920 · 30 FPS · 20s · No voice/lip-sync · Upbeat tech music · Grounded in authorized reference image
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnimationStyle('ugc_handheld');
+                      setMusicStyle('upbeat_tech');
+                      setMusicTrackId('');
+                      setReelDuration(20);
+                      setMusicOnly(true);
+                    }}
+                    className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white shrink-0"
+                  >
+                    Apply Preset
+                  </button>
+                </div>
+
+                {selectedProduct && (
+                  <div className="flex items-center gap-3 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1527]">
+                    {hasAuthorizedProductRef && selectedProduct.imageUrl ? (
+                      <SafeImage
+                        src={selectedProduct.imageUrl}
+                        alt={selectedProduct.title}
+                        className="w-11 h-11 rounded object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                        <ImageIcon className="w-4 h-4 text-slate-400" />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 text-[11px]">
+                      <p className="font-semibold truncate text-slate-900 dark:text-slate-100">
+                        {hasAuthorizedProductRef
+                          ? 'Authorized Product Reference Image Attached'
+                          : 'No Authorized Product Image (Verified Spec Cards Used)'}
+                      </p>
+                      <p className="text-slate-500 truncate">
+                        Rights: {selectedProduct.imageRights} · Appearance & colors preserved cleanly
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Outfit style</label>
+                    <input
+                      type="text"
+                      value={ugcOutfitStyle}
+                      onChange={(e) => setUgcOutfitStyle(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Room setting</label>
+                    <input
+                      type="text"
+                      value={ugcRoomSetting}
+                      onChange={(e) => setUgcRoomSetting(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Product name</label>
+                    <input
+                      type="text"
+                      value={ugcProductNameOverride}
+                      onChange={(e) => setUgcProductNameOverride(e.target.value)}
+                      placeholder={selectedProduct?.title || 'Selected product'}
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">Product action</label>
+                    <input
+                      type="text"
+                      value={ugcProductActionOverride}
+                      onChange={(e) => setUgcProductActionOverride(e.target.value)}
+                      placeholder={UGC_CATEGORY_ACTIONS[selectedProduct?.category || 'other'] || UGC_CATEGORY_ACTIONS.other}
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-500">
+                      Compiled 4-scene prompt (0–3s, 3–8s, 8–14s, 14–20s CTA)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(compiledUgcPrompt).then(() => {
+                          setUgcCopied(true);
+                          window.setTimeout(() => setUgcCopied(false), 2000);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {ugcCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                      {ugcCopied ? 'Copied' : 'Copy Prompt'}
+                    </button>
+                  </div>
+                  <pre className="p-3 rounded-lg bg-slate-900 text-slate-200 text-[11px] leading-relaxed whitespace-pre-wrap max-h-44 overflow-y-auto">
+                    {compiledUgcPrompt}
+                  </pre>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Server rendering uses the built-in 1080×1920 30 FPS FFmpeg pipeline with authorized product media and original upbeat instrumental music (cloud AI video models requiring a paid Gemini key are not active).
+                  </p>
+                </div>
+              </div>
+            )}
 
             {musicOnly ? (
               <div className="space-y-3.5">

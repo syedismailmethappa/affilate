@@ -405,7 +405,7 @@ export function ContentCalendarView({
       await refreshSlotsAndCampaign();
       setSlotFeedback({
         tone: 'ok',
-        text: 'Restored default IST slots (6 Images: 08, 10, 14, 16, 18, 21; 2 Reels: 12, 20; Report: 22:00).',
+        text: 'Restored default IST slots (6 Images: 08, 10, 14, 16, 18, 21; 2 Reels: 12, 20).',
       });
     } catch (err) {
       setSlotFeedback({
@@ -479,7 +479,7 @@ export function ContentCalendarView({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  Reset 6+2+1 Defaults
+                  Reset 6+2 Defaults
                 </button>
                 <button
                   onClick={() => {

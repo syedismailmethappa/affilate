@@ -158,7 +158,8 @@ def _choose_music_and_animation(
             }
         )
 
-    for track in BUILTIN_TRACKS:
+    for raw_track in BUILTIN_TRACKS:
+        track = raw_track.to_dict() if hasattr(raw_track, "to_dict") else dict(raw_track)
         track_pool.append(
             {
                 "id": track["id"],
@@ -479,7 +480,7 @@ def prepare_daily_campaign(
         PublishingSlot.objects.filter(
             workspace=workspace,
             is_active=True,
-            content_kind__in=[PublishingSlot.Kind.IMAGE, PublishingSlot.Kind.REEL],
+            content_kind__in=[PublishingSlot.ContentKind.IMAGE, PublishingSlot.ContentKind.REEL],
         ).order_by("time_ist")
     )
 
@@ -488,8 +489,10 @@ def prepare_daily_campaign(
     active_img_count = count_active_scheduled_posts(workspace, "image", target_dt=day_ref_dt)
     active_reel_count = count_active_scheduled_posts(workspace, "reel", target_dt=day_ref_dt)
 
-    remaining_img_quota = max(0, int(workspace.max_images_per_day or 6) - active_img_count)
-    remaining_reel_quota = max(0, int(workspace.max_reels_per_day or 2) - active_reel_count)
+    max_images = int(workspace.max_images_per_day if workspace.max_images_per_day is not None else 6)
+    max_reels = int(workspace.max_reels_per_day if workspace.max_reels_per_day is not None else 2)
+    remaining_img_quota = max(0, max_images - active_img_count)
+    remaining_reel_quota = max(0, max_reels - active_reel_count)
 
     # Filter slots that aren't already planned for target_date and aren't in the past
     eligible_img_slots: list[PublishingSlot] = []
@@ -502,10 +505,10 @@ def prepare_daily_campaign(
         slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
         if slot_dt_ist <= now_utc.astimezone(IST) + timedelta(minutes=5):
             continue
-        if slot.content_kind == PublishingSlot.Kind.IMAGE:
+        if slot.content_kind == PublishingSlot.ContentKind.IMAGE:
             if len(eligible_img_slots) < remaining_img_quota:
                 eligible_img_slots.append(slot)
-        elif slot.content_kind == PublishingSlot.Kind.REEL:
+        elif slot.content_kind == PublishingSlot.ContentKind.REEL:
             if len(eligible_reel_slots) < remaining_reel_quota:
                 eligible_reel_slots.append(slot)
 

@@ -656,6 +656,11 @@ def execute_video_render(
                     "bpm": selected_track.get("bpm"),
                     "animation_style": animation_style,
                     "structure": storyboard.get("structure"),
+                    **(
+                        {"ugc_prompt_spec": payload["ugc_prompt_spec"]}
+                        if isinstance(payload.get("ugc_prompt_spec"), dict)
+                        else {}
+                    ),
                 }
             else:
                 # --------------------------------------------------------------

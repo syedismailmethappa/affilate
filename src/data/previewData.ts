@@ -256,7 +256,6 @@ export const PREVIEW_SLOTS: PublishingSlot[] = [
   { id: 'sl-6', timeIst: '18:00', label: 'Prime evening pick', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
   { id: 'sl-7', timeIst: '20:00', label: 'Prime-time music-only Reel', contentKind: 'reel', language: 'en', active: true, prepLeadMinutes: 35 },
   { id: 'sl-8', timeIst: '21:00', label: 'Night Tamil recommendation', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-9', timeIst: '22:00', label: 'Daily analytics report', contentKind: 'report', language: 'en', active: true, prepLeadMinutes: 10 },
 ];
 
 export const PREVIEW_JOBS: AutomationJob[] = [

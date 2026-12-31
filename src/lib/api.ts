@@ -974,6 +974,12 @@ export function enqueueReelRender(
     animation_style?: string;
     music_volume?: number;
     preset_key?: string;
+    ugc_spec?: {
+      outfit_style?: string;
+      room_setting?: string;
+      product_name?: string;
+      product_action?: string;
+    };
   }
 ): Promise<{
   duplicate: boolean;
@@ -987,6 +993,38 @@ export function enqueueReelRender(
   message?: string;
 }> {
   return apiRequest(baseUrl, '/content/studio/render-reel/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function compileUgcPrompt(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    product: string;
+    outfit_style?: string;
+    room_setting?: string;
+    product_name?: string;
+    product_action?: string;
+  }
+): Promise<{
+  prompt: string;
+  variables: {
+    outfit_style: string;
+    room_setting: string;
+    product_name: string;
+    product_action: string;
+  };
+  reference_media: {
+    has_authorized_reference: boolean;
+    image_url: string | null;
+    rights_status: string | null;
+    rights_source: string;
+    allow_modification: boolean;
+  };
+}> {
+  return apiRequest(baseUrl, '/content/studio/ugc-prompt/', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

@@ -20,19 +20,22 @@ PUBLISHING_JOB_TYPES = (AutomationJob.JobType.PREPARE_PUBLISHING, AutomationJob.
 DISPATCH_COOLDOWN_SECONDS = 300
 
 DEFAULT_IST_SCHEDULE = [
-    (time(8, 0), "Morning product spotlight", "image", "en"),
-    (time(10, 0), "Mid-morning featured deal", "image", "ta"),
-    (time(12, 0), "Midday Product Showcase Reel", "reel", "ta"),
-    (time(14, 0), "Afternoon curated pick", "image", "en"),
-    (time(16, 0), "Afternoon value offer", "image", "ta"),
-    (time(18, 0), "Evening product recommendation", "image", "en"),
-    (time(20, 0), "Prime Time Showcase Reel", "reel", "en"),
-    (time(21, 0), "Night highlight post", "image", "ta"),
-    (time(22, 0), "Daily analytics report", "report", "en"),
+    (time(8, 0), "Morning product spotlight", PublishingSlot.ContentKind.IMAGE, "en"),
+    (time(10, 0), "Mid-morning featured deal", PublishingSlot.ContentKind.IMAGE, "ta"),
+    (time(12, 0), "Midday Product Showcase Reel", PublishingSlot.ContentKind.REEL, "ta"),
+    (time(14, 0), "Afternoon curated pick", PublishingSlot.ContentKind.IMAGE, "en"),
+    (time(16, 0), "Afternoon value offer", PublishingSlot.ContentKind.IMAGE, "ta"),
+    (time(18, 0), "Evening product recommendation", PublishingSlot.ContentKind.IMAGE, "en"),
+    (time(20, 0), "Prime Time Showcase Reel", PublishingSlot.ContentKind.REEL, "en"),
+    (time(21, 0), "Night highlight post", PublishingSlot.ContentKind.IMAGE, "ta"),
 ]
 
 
 def seed_default_schedule(workspace, *, sync_defaults: bool = False) -> list[PublishingSlot]:
+    existing = list(PublishingSlot.objects.filter(workspace=workspace).order_by("time_ist", "id"))
+    if existing and not sync_defaults:
+        return existing
+
     created = []
     for t, label, kind, lang in DEFAULT_IST_SCHEDULE:
         defaults = {
