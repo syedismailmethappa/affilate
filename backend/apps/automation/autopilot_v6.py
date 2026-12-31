@@ -28,6 +28,7 @@ from datetime import date, datetime, time, timedelta
 import json
 import re
 from typing import Any
+import uuid
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -258,7 +259,7 @@ def authorize_autopilot_live_v6(
     if not confirm:
         raise ValueError("Explicit confirmation (confirm=true) is required to authorize Full Autopilot LIVE.")
     phrase = (confirmation_phrase or "").strip()
-    if phrase and phrase.upper() != LIVE_AUTH_CONFIRM_PHRASE:
+    if phrase.upper() != LIVE_AUTH_CONFIRM_PHRASE:
         raise ValueError(f"Confirmation phrase must match '{LIVE_AUTH_CONFIRM_PHRASE}'.")
 
     now_iso = timezone.now().isoformat()
@@ -1250,7 +1251,11 @@ def run_autopilot_v6_for_product(
                 rjob, _ = enqueue_job(
                     workspace,
                     AutomationJob.JobType.RENDER_IMAGE,
-                    idempotency_key=build_bounded_idempotency_key("autopilot_v6_img", f"{workspace.id}:{pid}:{timezone.now().strftime('%Y%m%d%H')}"),
+                    idempotency_key=build_bounded_idempotency_key(
+                        "autopilot_v6_img",
+                        dedupe,
+                        nonce=uuid.uuid4().hex[:12],
+                    ),
                     scheduled_for=now_utc,
                     payload={
                         "dedupe_key": dedupe,
@@ -1287,7 +1292,11 @@ def run_autopilot_v6_for_product(
                     vjob, _ = enqueue_job(
                         workspace,
                         AutomationJob.JobType.RENDER_VIDEO,
-                        idempotency_key=build_bounded_idempotency_key("autopilot_v6_reel", f"{workspace.id}:{pid}:{timezone.now().strftime('%Y%m%d%H')}"),
+                        idempotency_key=build_bounded_idempotency_key(
+                            "autopilot_v6_reel",
+                            dedupe,
+                            nonce=vp.id.hex[:12],
+                        ),
                         scheduled_for=now_utc,
                         payload={
                             "dedupe_key": dedupe,

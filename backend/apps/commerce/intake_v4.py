@@ -1792,6 +1792,7 @@ def handle_telegram_v4_command(
             )
             if not res.get("ok"):
                 return {"handled": True, "ok": False, "reply": f"Link rejected: {res.get('error')}"}
+            v6_error = ""
             try:
                 from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
 
@@ -1821,17 +1822,20 @@ def handle_telegram_v4_command(
                             "autopilot_v6": v6,
                             "reply": f"Autopilot V6 started for '{res['title'][:60]}' ({res['short_id']}) [{v6.get('execution_mode')}]: {len(v6.get('job_ids', []))} render(s) queued.",
                         }
-            except Exception:
-                pass
+            except Exception as exc:
+                v6_error = sanitize_error_message(str(exc))
             missing = res.get("verification", {}).get("missing_fields", [])
             suffix = f"\nMissing: {', '.join(missing)}" if missing else "\nReady for approval."
-            return {
+            out = {
                 "handled": True,
                 "ok": True,
                 "command": "reply_link",
                 "product_id": res["product_id"],
                 "reply": f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}).{suffix}",
             }
+            if v6_error:
+                out["autopilot_v6_error"] = v6_error
+            return out
 
     if not cleaned_text.startswith("/"):
         return {"handled": False, "ok": False, "reply": ""}
@@ -1930,6 +1934,7 @@ def handle_telegram_v4_command(
             )
         if not res.get("ok"):
             return {"handled": True, "ok": False, "command": cmd, "reply": f"Link rejected: {res.get('error')}"}
+        v6_error = ""
         try:
             from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
 
@@ -1959,17 +1964,20 @@ def handle_telegram_v4_command(
                         "autopilot_v6": v6,
                         "reply": f"Autopilot V6 running for '{res['title'][:60]}' ({res['short_id']}) [{v6.get('execution_mode')}]: {len(v6.get('job_ids', []))} render(s) queued.",
                     }
-        except Exception:
-            pass
+        except Exception as exc:
+            v6_error = sanitize_error_message(str(exc))
         missing = res.get("verification", {}).get("missing_fields", [])
         miss_txt = f"\nMissing: {', '.join(missing)}" if missing else "\nAll verification fields complete."
-        return {
+        out = {
             "handled": True,
             "ok": True,
             "command": cmd,
             "product_id": res["product_id"],
             "reply": f"{'Created draft' if res['created_draft'] else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).{miss_txt}",
         }
+        if v6_error:
+            out["autopilot_v6_error"] = v6_error
+        return out
 
     if cmd == "/approve":
         if not _has_min_role(role, WorkspaceMember.Role.ADMIN):

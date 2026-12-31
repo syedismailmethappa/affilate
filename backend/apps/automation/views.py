@@ -837,7 +837,12 @@ class AutopilotV6ConfigureView(APIView):
                 {"detail": "Only the workspace owner may switch Autopilot V6 into autopilot_live mode."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        save_autopilot_v6_config(ws, request.data, actor=request.user)
+        try:
+            save_autopilot_v6_config(ws, request.data, actor=request.user)
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(get_autopilot_v6_status(ws))
 
     def patch(self, request):
@@ -873,7 +878,12 @@ class AutopilotV6AuthorizeLiveView(APIView):
             )
         phrase = str(request.data.get("confirmation_phrase") or "").strip()
         try:
-            authorize_autopilot_live_v6(ws, actor=request.user, confirmation_phrase=phrase)
+            authorize_autopilot_live_v6(
+                ws,
+                actor=request.user,
+                confirm=True,
+                confirmation_phrase=phrase,
+            )
         except ValueError as exc:
             return Response(
                 {"detail": f"{exc} Required phrase: {LIVE_AUTH_CONFIRM_PHRASE}"},

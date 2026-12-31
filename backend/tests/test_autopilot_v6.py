@@ -45,7 +45,7 @@ from apps.commerce.models import (
     Product,
     ProductMedia,
 )
-from apps.content.models import ContentDraft, MediaAsset
+from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.content.services.gemini_service import (
     generate_deterministic_marketing_content,
     generate_marketing_content,
@@ -121,7 +121,7 @@ def autopilot_ctx():
         is_enabled=True,
         daily_report_time_ist="22:00",
     )
-    SocialAccountConnection.objects.create(
+    ig_conn = SocialAccountConnection.objects.create(
         workspace=ws,
         provider=SocialAccountConnection.Provider.INSTAGRAM,
         external_account_id="ig_17841400001",
@@ -130,6 +130,8 @@ def autopilot_ctx():
         can_publish=True,
         is_selected=True,
     )
+    ig_conn.set_access_token("ig-test-access-token")
+    ig_conn.save(update_fields=["encrypted_access_token"])
     seed_default_schedule(ws)
     return {
         "owner": owner,
@@ -239,7 +241,14 @@ def test_autopilot_v6_full_end_to_end_telegram_link_to_renders_and_schedule(auto
 
     url = "https://www.amazon.in/dp/B09G9BL5CP?tag=myexacttag-21&ref_=as_li_ss_tl"
 
+    fixed_morning_ist = timezone.now().astimezone(IST).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+
     with patch(
+        "apps.automation.autopilot_v6._ist_now",
+        return_value=fixed_morning_ist,
+    ), patch(
         "apps.automation.autopilot_v6.AmazonCreatorsApiClient.get_items_by_asin",
         return_value=[creators_item],
     ), patch(
@@ -258,13 +267,14 @@ def test_autopilot_v6_full_end_to_end_telegram_link_to_renders_and_schedule(auto
             resolve_dns=False,
         )
 
-    assert res["ok"] is True
-    assert "autopilot_v6" in res
+    assert res["ok"] is True, res
+    assert "autopilot_v6" in res, res
     v6 = res["autopilot_v6"]
-    assert v6["ok"] is True
+    assert v6["ok"] is True, v6
     assert v6["skipped"] is False
     assert "product_auto_validated" in v6["stages_completed"]
     assert "renders_queued" in v6["stages_completed"]
+    assert {s["content_kind"] for s in v6["scheduled_posts"]} == {"image", "reel"}
 
     product = Product.objects.get(id=res["product_id"])
     assert product.status == Product.Status.APPROVED
@@ -303,10 +313,21 @@ def test_autopilot_v6_full_end_to_end_telegram_link_to_renders_and_schedule(auto
         payload__product_id=str(product.id),
     )
     assert img_jobs.exists() and reel_jobs.exists()
+    assert img_jobs.count() == 1
+    assert reel_jobs.count() == 1
     for rj in reel_jobs:
         assert rj.payload["music_only"] is True
         assert rj.payload["tts_skipped"] is True
         assert rj.payload["duration_target_seconds"] == 20
+        vp = VideoProject.objects.filter(
+            id=rj.payload.get("project_id"),
+            workspace=ws,
+            product=product,
+        ).first()
+        assert vp is not None
+        assert vp.render_status == VideoProject.RenderStatus.PENDING
+        assert vp.duration_target_seconds == 20
+        assert vp.narration_script == ""
 
 
 def test_autopilot_v6_missing_media_auto_skips_and_alerts_telegram(autopilot_ctx):
@@ -373,11 +394,12 @@ def test_deterministic_fallback_preserves_strict_free_mode_default_behavior(auto
     # V6 explicit opt-in uses factual template fallback with zero fabricated claims
     with override_settings(GEMINI_API_KEY=""):
         fallback = generate_marketing_content(product, language="en", allow_deterministic_fallback=True)
-    assert fallback["model_used"].startswith("deterministic-fallback-")
+    assert fallback["model_used"] == "deterministic-factual-template"
     assert "Sony WH-1000XM5" in fallback["short_caption"]
     assert "Check price on Amazon" in fallback["short_caption"]
 
     ta_fallback = generate_deterministic_marketing_content(product, language="ta")
+    assert ta_fallback["model_used"] == "deterministic-factual-template"
     assert ta_fallback["script_validation_passed"] is True
 
 
@@ -398,9 +420,11 @@ def test_content_quality_gate_and_live_authorization_safeguards(autopilot_ctx):
     assert live_ok is False
     assert any("authorization" in b.lower() for b in blockers)
 
-    # Wrong phrase must reject
+    # Wrong or blank phrase must reject
     with pytest.raises(ValueError):
         authorize_autopilot_live_v6(ws, actor=owner, confirm=True, confirmation_phrase="wrong")
+    with pytest.raises(ValueError):
+        authorize_autopilot_live_v6(ws, actor=owner, confirm=True, confirmation_phrase="")
 
     # Correct phrase records owner live authorization AuditLog
     authorize_autopilot_live_v6(ws, actor=owner, confirm=True, confirmation_phrase=LIVE_AUTH_CONFIRM_PHRASE)
@@ -410,9 +434,10 @@ def test_content_quality_gate_and_live_authorization_safeguards(autopilot_ctx):
         DRY_RUN=False,
         ALLOW_LIVE_PUBLISHING=True,
         ENABLE_SCHEDULED_LIVE_PUBLISHING=True,
+        AUTOMATION_ENABLED=True,
     ):
         live_ok_after, blockers_after = check_autopilot_live_publish_gate(ws)
-        assert live_ok_after is True
+        assert live_ok_after is True, blockers_after
         assert blockers_after == []
 
     # Quality Gate rejects fallback text-only asset
@@ -527,12 +552,16 @@ def test_existing_dry_run_post_never_converts_to_live_even_when_v6_live_authoriz
         payload={"scheduled_post_id": str(post.id), "daily_campaign": True},
     )
     with override_settings(
-        DRY_RUN=False, ALLOW_LIVE_PUBLISHING=True, ENABLE_SCHEDULED_LIVE_PUBLISHING=True
+        DRY_RUN=False,
+        ALLOW_LIVE_PUBLISHING=True,
+        ENABLE_SCHEDULED_LIVE_PUBLISHING=True,
+        AUTOMATION_ENABLED=True,
     ), patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True), patch(
         "apps.automation.publisher._publish_to_meta"
     ) as mock_meta:
         res = execute_publish_post_job(job, worker_id="test-worker")
 
+    assert res.get("ok") is True, res
     assert res["dry_run"] is True
     assert res["simulated"] is True
     assert not mock_meta.called
@@ -601,8 +630,31 @@ def test_rbac_and_cross_workspace_isolation_on_autopilot_v6_endpoints(autopilot_
     )
     assert r_admin_mode.status_code == 403
 
-    # Owner succeeds with exact confirmation phrase
+    # Owner validation: missing confirm or wrong phrase -> 400
     client.force_authenticate(user=owner)
+    r_owner_no_confirm = client.post(
+        "/api/v1/automation/autopilot-v6/authorize-live/",
+        {
+            "workspace": str(ws.id),
+            "confirm": False,
+            "confirmation_phrase": LIVE_AUTH_CONFIRM_PHRASE,
+        },
+        format="json",
+    )
+    assert r_owner_no_confirm.status_code == 400
+
+    r_owner_bad_phrase = client.post(
+        "/api/v1/automation/autopilot-v6/authorize-live/",
+        {
+            "workspace": str(ws.id),
+            "confirm": True,
+            "confirmation_phrase": "",
+        },
+        format="json",
+    )
+    assert r_owner_bad_phrase.status_code == 400
+
+    # Owner succeeds with exact confirmation phrase
     r_owner_auth = client.post(
         "/api/v1/automation/autopilot-v6/authorize-live/",
         {
@@ -612,25 +664,33 @@ def test_rbac_and_cross_workspace_isolation_on_autopilot_v6_endpoints(autopilot_
         },
         format="json",
     )
-    assert r_owner_auth.status_code == 200
+    assert r_owner_auth.status_code == 200, r_owner_auth.data
     assert r_owner_auth.data["config"]["live_authorized"]["authorized"] is True
 
 
-def test_worker_tick_records_scheduler_heartbeat_and_daily_report_includes_v6_metrics(autopilot_ctx, settings):
-    settings.WORKER_SECRET = "worker-secret-test"
+def test_worker_tick_records_scheduler_heartbeat_and_daily_report_includes_v6_metrics(autopilot_ctx):
     ws = autopilot_ctx["ws"]
     owner = autopilot_ctx["owner"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
     client = APIClient()
-    with patch("apps.commerce.discovery_v2.run_product_research_v2", return_value={"skipped": True}):
-        r_tick = client.post(
+    with override_settings(WORKER_SERVICE_TOKEN="worker-secret-test"):
+        r_unauth = client.post(
             "/api/v1/automation/worker/tick/",
             {"worker_id": "cf-cron-test", "dispatch_render_jobs": False, "execute_publishing_jobs": False},
             format="json",
-            HTTP_X_WORKER_SECRET="worker-secret-test",
+            HTTP_X_WORKER_TOKEN="wrong-token",
         )
-    assert r_tick.status_code == 200
+        assert r_unauth.status_code == 401
+
+        with patch("apps.commerce.discovery_v2.run_product_research_v2", return_value={"skipped": True}):
+            r_tick = client.post(
+                "/api/v1/automation/worker/tick/",
+                {"worker_id": "cf-cron-test", "dispatch_render_jobs": False, "execute_publishing_jobs": False},
+                format="json",
+                HTTP_X_WORKER_TOKEN="worker-secret-test",
+            )
+    assert r_tick.status_code == 200, r_tick.data
     assert "scheduler_heartbeat" in r_tick.data
     assert r_tick.data["scheduler_heartbeat"]["worker_id"] == "cf-cron-test"
 
