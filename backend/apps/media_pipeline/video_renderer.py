@@ -629,7 +629,7 @@ def render_cinematic_layered_reel(
             )
             filter_parts.append(
                 f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:{subj_motion},setsar=1,format=rgba[subj{idx}]"
+                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
             )
 
             filter_parts.append(
