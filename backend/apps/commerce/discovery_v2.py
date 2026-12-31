@@ -150,7 +150,14 @@ DEFAULT_DISCOVERY_V2_CONFIG: dict[str, Any] = {
 }
 
 _SHORTLINK_HOSTS = frozenset({"amzn.to", "amzn.in", "fkrt.it", "fkrt.co", "bit.ly", "cutt.ly", "t.co", "clnk.in"})
-_ASIN_PATH_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
+_AMAZON_DOMAIN_RE = re.compile(
+    r"^(?:[a-z0-9-]+\.)*amazon\.(?:com|in|co\.uk|de|fr|it|es|ca|co\.jp|com\.au|ae|sg|com\.br|com\.mx|nl|se|pl|sa|eg|tr)$",
+    re.IGNORECASE,
+)
+_ASIN_PATH_RE = re.compile(
+    r"/(?:dp|gp/product|gp/aw/d|gp/offer-listing|exec/obidos/ASIN|exec/obidos/tg/detail/-|o/ASIN|product)/([A-Z0-9]+)(?:[/?#]|$)",
+    re.IGNORECASE,
+)
 _STOPWORDS = frozenset({"the", "and", "for", "with", "from", "new", "best", "pack", "set", "india", "pro", "buy", "online"})
 _MEDIA_MIN_DIM = 400
 _MEDIA_RECOMMENDED_DIM = 600
@@ -438,6 +445,64 @@ def _registrable_domain(host: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else host
 
 
+def _is_amazon_domain(host: str) -> bool:
+    return bool(_AMAZON_DOMAIN_RE.match((host or "").lower().strip(".")))
+
+
+def _extract_amazon_asin_from_url(url: str) -> str | None:
+    """Extract and normalize an ASIN token from supported Amazon URL path or query formats."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if not _is_amazon_domain(host):
+        return None
+    match = _ASIN_PATH_RE.search(parsed.path or "")
+    if match:
+        return match.group(1).strip().upper()
+    query_pairs = dict((k.lower(), v) for k, v in parse_qsl(parsed.query, keep_blank_values=False))
+    for key in ("asin", "creativeasin"):
+        val = (query_pairs.get(key) or "").strip().upper()
+        if val and re.fullmatch(r"[A-Z0-9]+", val):
+            return val
+    return None
+
+
+def _validate_asin_and_extract(
+    product,
+    safe_url: str,
+    sub_host: str,
+    src_host: str,
+    source_url: str,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Compare normalized ASINs on recognized Amazon domains before generic URL/title matching."""
+    raw_product_asin = extract_asin_from_product(product)
+    product_asin = raw_product_asin.strip().upper() if raw_product_asin else None
+    if not product_asin and _is_amazon_domain(src_host):
+        product_asin = _extract_amazon_asin_from_url(source_url)
+
+    submitted_asin = _extract_amazon_asin_from_url(safe_url) if _is_amazon_domain(sub_host) else None
+    if product_asin and submitted_asin and product_asin != submitted_asin:
+        return (
+            product_asin,
+            submitted_asin,
+            {
+                "valid": False,
+                "error": "Submitted affiliate link ASIN does not match the selected product.",
+                "checks": {
+                    "safe_url": True,
+                    "https": True,
+                    "domain_match": True if (_is_amazon_domain(sub_host) and _is_amazon_domain(src_host)) else None,
+                    "asin_match": False,
+                    "product_asin": product_asin,
+                    "submitted_asin": submitted_asin,
+                },
+            },
+        )
+    return product_asin, submitted_asin, None
+
+
 def validate_affiliate_link_matches_product(
     product,
     submitted_url: str,
@@ -481,25 +546,12 @@ def validate_affiliate_link_matches_product(
     ]
     is_shortlink = sub_host in _SHORTLINK_HOSTS
 
-    # 1. ASIN match check (when extractable)
-    product_asin = extract_asin_from_product(product)
-    sub_asin_match = _ASIN_PATH_RE.search(safe_url)
-    submitted_asin = sub_asin_match.group(1).upper() if sub_asin_match else None
-    if product_asin and submitted_asin and product_asin != submitted_asin:
-        return {
-            "valid": False,
-            "error": (
-                f"Submitted link points to ASIN {submitted_asin}, which does not match "
-                f"this product's ASIN {product_asin}."
-            ),
-            "checks": {
-                "safe_url": True,
-                "https": True,
-                "asin_match": False,
-                "product_asin": product_asin,
-                "submitted_asin": submitted_asin,
-            },
-        }
+    # 1. Normalized ASIN match check BEFORE generic domain/title/path matching
+    product_asin, submitted_asin, asin_error = _validate_asin_and_extract(
+        product, safe_url, sub_host, src_host, source_url
+    )
+    if asin_error is not None:
+        return asin_error
 
     # 2. Domain / merchant alignment check
     warnings: list[str] = []
