@@ -2,7 +2,8 @@ name: Product Sync Worker
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    # 06:00 IST, 12:00 IST, 18:00 IST (UTC = IST - 05:30)
+    - cron: "30 0,6,12 * * *"
   workflow_dispatch:
 
 jobs:

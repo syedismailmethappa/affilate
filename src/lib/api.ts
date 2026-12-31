@@ -23,6 +23,7 @@ import type {
   PublishingSlot,
   ScheduledPostRecord,
   SocialConnectionInfo,
+  TelegramIntegrationStatus,
   TelegramTestResponse,
   VideoProjectRecord,
   WorkspaceApiRecord,
@@ -1520,4 +1521,281 @@ export function updateFreeTierConfig(
     body: JSON.stringify(payload),
   });
 }
+
+// ---------------------------------------------------------------------------
+// Intelligent Trending Product Discovery V2 Client API
+// ---------------------------------------------------------------------------
+export interface DiscoveryV2Category {
+  slug: string;
+  label: string;
+  db_category: string;
+  enabled: boolean;
+}
+
+export interface DiscoveryV2EvidenceFactor {
+  weight: number;
+  status: 'available' | 'unavailable';
+  score: number | null;
+  weighted_points: number | null;
+  source: string;
+  detail: string;
+}
+
+export interface DiscoveryV2Opportunity {
+  opportunity_score: number | null;
+  verified_weighted_points: number;
+  available_weight: number;
+  unavailable_weight: number;
+  confidence: 'high' | 'moderate' | 'limited';
+  penalties: string[];
+  evidence: {
+    demand_signals: DiscoveryV2EvidenceFactor;
+    trend_growth: DiscoveryV2EvidenceFactor;
+    audience_relevance: DiscoveryV2EvidenceFactor;
+    content_potential: DiscoveryV2EvidenceFactor;
+    authorized_media: DiscoveryV2EvidenceFactor;
+    data_completeness: DiscoveryV2EvidenceFactor;
+  };
+  recommendation_reason: string;
+  category_v2: string;
+  category_v2_label: string;
+  has_unavailable_signals: boolean;
+}
+
+export interface DiscoveryV2MediaCheck {
+  status: 'verified' | 'quality_warning' | 'media_required';
+  ready_for_content: boolean;
+  ready_for_reel: boolean;
+  media_id: string | null;
+  image_url: string | null;
+  reason: string;
+  rights_status: string | null;
+  rights_source?: string;
+  allow_modification: boolean;
+  width: number | null;
+  height: number | null;
+  identity_verified: boolean;
+  quality_ok: boolean;
+  warnings: string[];
+}
+
+export type DiscoveryV2Bucket =
+  | 'affiliate_link_required'
+  | 'media_required'
+  | 'ready_for_content'
+  | 'rejected';
+
+export interface DiscoveryV2ProductCard {
+  id: string;
+  short_id: string;
+  title: string;
+  merchant: string;
+  category: string;
+  category_v2: string;
+  category_v2_label: string;
+  description: string;
+  status: string;
+  availability: string;
+  bucket: DiscoveryV2Bucket;
+  network_name: string;
+  public_price_display: string;
+  source_url: string;
+  affiliate_url: string;
+  affiliate_link_pending: boolean;
+  affiliate_link_requested_at: string | null;
+  short_code: string | null;
+  click_count_local: number;
+  asin: string | null;
+  image_url: string | null;
+  media_check: DiscoveryV2MediaCheck;
+  opportunity: DiscoveryV2Opportunity;
+  is_duplicate: boolean;
+  recently_promoted: boolean;
+  rejected_reason: string | null;
+  verified_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DiscoveryV2Source {
+  id: string;
+  name: string;
+  status: string;
+  available: boolean;
+  item_count: number;
+  detail: string;
+  scraping_allowed: boolean;
+}
+
+export interface DiscoveryV2Config {
+  enabled_categories: string[];
+  research_slots_ist: string[];
+  telegram_link_requests_enabled: boolean;
+  auto_media_check_enabled: boolean;
+  dedup_content_window_days: number;
+  min_opportunity_score: number;
+  daily_image_quota: number;
+  daily_reel_quota: number;
+  weights: Record<string, number>;
+}
+
+export interface DiscoveryV2OverviewResponse {
+  workspace_id: string;
+  version: string;
+  config: DiscoveryV2Config;
+  categories: DiscoveryV2Category[];
+  scheduler: {
+    timezone: string;
+    available_slots_ist: string[];
+    enabled_slots_ist: string[];
+    next_research_at_ist: string | null;
+    last_successful_research_at: string | null;
+    automation_enabled: boolean;
+    global_pause: boolean;
+  };
+  telegram: TelegramIntegrationStatus;
+  sources: DiscoveryV2Source[];
+  bucket_counts: {
+    all: number;
+    affiliate_link_required: number;
+    media_required: number;
+    ready_for_content: number;
+    rejected: number;
+  };
+  products: DiscoveryV2ProductCard[];
+  duplicate_count: number;
+  duplicate_groups: DiscoveryDuplicateGroup[];
+  daily_plan_summary: {
+    image_quota: number;
+    reel_quota: number;
+    ready_products_count: number;
+    awaiting_affiliate_link: number;
+    media_required: number;
+    requires_human_approval: boolean;
+    music_only_reels: boolean;
+  };
+  research_history: DiscoveryImportHistoryItem[];
+  safeguards: Record<string, boolean>;
+}
+
+export function fetchDiscoveryV2Overview(
+  baseUrl: string,
+  workspaceId: string,
+  category?: string,
+  status?: string
+): Promise<DiscoveryV2OverviewResponse> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (category && category !== 'all') params.set('category', category);
+  if (status && status !== 'all') params.set('status', status);
+  return apiRequest<DiscoveryV2OverviewResponse>(
+    baseUrl,
+    `/commerce/discovery/v2/overview/?${params.toString()}`,
+    { method: 'GET' }
+  );
+}
+
+export function updateDiscoveryV2Config(
+  baseUrl: string,
+  workspaceId: string,
+  updates: Partial<DiscoveryV2Config>
+): Promise<DiscoveryV2Config> {
+  return apiRequest<DiscoveryV2Config>(baseUrl, '/commerce/discovery/v2/config/', {
+    method: 'PATCH',
+    body: JSON.stringify({ workspace: workspaceId, ...updates }),
+  });
+}
+
+export function runDiscoveryV2ResearchNow(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{
+  run: {
+    skipped: boolean;
+    analyzed_count?: number;
+    ready_count?: number;
+    affiliate_required_count?: number;
+    media_required_flagged?: number;
+    link_requests_sent?: number;
+    exclusions?: { expired_excluded: number; unavailable_excluded: number };
+    reason?: string;
+  };
+  overview: DiscoveryV2OverviewResponse;
+}> {
+  return apiRequest(baseUrl, '/commerce/discovery/v2/research-now/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function submitDiscoveryV2UrlCandidate(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    source_url: string;
+    title: string;
+    merchant?: string;
+    description?: string;
+    current_price?: string | number;
+  }
+): Promise<{ ok: boolean; product_id: string; category_v2: string }> {
+  return apiRequest(baseUrl, '/commerce/discovery/v2/url-candidate/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitDiscoveryV2AffiliateLink(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string,
+  affiliateUrl: string
+): Promise<{
+  ok: boolean;
+  product_id: string;
+  affiliate_url: string;
+  short_code: string | null;
+  validation: { valid: boolean; warnings?: string[]; is_shortlink?: boolean };
+}> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/discovery/v2/products/${encodeURIComponent(productId)}/submit-affiliate-link/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId, affiliate_url: affiliateUrl }),
+    }
+  );
+}
+
+export function requestDiscoveryV2AffiliateLink(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string,
+  force = true
+): Promise<{ ok: boolean; skipped?: boolean; delivered_telegram?: boolean; message?: string; reason?: string }> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/discovery/v2/products/${encodeURIComponent(productId)}/request-affiliate-link/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId, force }),
+    }
+  );
+}
+
+export function rejectDiscoveryV2Product(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string,
+  reason: string,
+  restore = false
+): Promise<{ ok: boolean; product_id: string; rejected: boolean; reason?: string }> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/discovery/v2/products/${encodeURIComponent(productId)}/reject/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId, reason, restore }),
+    }
+  );
+}
+
 

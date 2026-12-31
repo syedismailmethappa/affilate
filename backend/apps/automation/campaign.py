@@ -1187,8 +1187,32 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
     prep_results: list[dict[str, Any]] = []
     reminder_results: list[dict[str, Any]] = []
     report_results: list[dict[str, Any]] = []
+    research_results: list[dict[str, Any]] = []
+
+    from apps.commerce.discovery_v2 import (
+        get_due_research_slot_ist,
+        get_workspace_discovery_v2_config,
+        run_product_research_v2,
+    )
 
     for ws in active_workspaces:
+        # 0. Idempotent Discovery V2 research slots (06:00, 12:00, 18:00 IST configurable per workspace)
+        try:
+            v2_cfg = get_workspace_discovery_v2_config(ws)
+            due_slot = get_due_research_slot_ist(v2_cfg.get("research_slots_ist"), now=now_ist)
+            if due_slot:
+                res_v2 = run_product_research_v2(
+                    ws,
+                    slot_label=due_slot,
+                    source=worker_id,
+                    force=False,
+                    respect_pause=True,
+                )
+                if not res_v2.get("skipped"):
+                    research_results.append({"workspace_id": str(ws.id), **res_v2})
+        except Exception as exc:
+            research_results.append({"workspace_id": str(ws.id), "error": str(exc)[:240]})
+
         # 1. Advance preparation: always ensure tomorrow IST has its campaign prepared once it reaches 18:00 IST
         #    (and ensure today IST has any remaining unscheduled future slots if needed).
         try:
@@ -1230,6 +1254,7 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
             pass
 
     return {
+        "discovery_v2_research": research_results,
         "prepared_campaigns": prep_results,
         "approval_reminders": reminder_results,
         "daily_reports": report_results,

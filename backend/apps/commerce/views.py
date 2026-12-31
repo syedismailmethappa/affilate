@@ -797,3 +797,260 @@ class PublicStorefrontView(APIView):
                 "products": serialized_products,
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# Intelligent Trending Product Discovery V2 API Views
+# ---------------------------------------------------------------------------
+class DiscoveryV2OverviewView(APIView):
+    """Live Django Discovery V2 dashboard payload (zero preview fixtures)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .discovery_v2 import build_discovery_v2_overview
+
+        workspace, err = _resolve_member_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        category_slug = (request.query_params.get("category") or "").strip()
+        status_filter = (request.query_params.get("status") or "").strip()
+        return Response(
+            build_discovery_v2_overview(
+                workspace,
+                category_slug=category_slug,
+                status_filter=status_filter,
+            )
+        )
+
+
+class DiscoveryV2ConfigView(APIView):
+    """Read or update 11-category toggles and configurable IST research slots (06:00, 12:00, 18:00)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .discovery_v2 import get_workspace_discovery_v2_config
+
+        workspace, err = _resolve_member_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        return Response(get_workspace_discovery_v2_config(workspace))
+
+    def patch(self, request):
+        from .discovery_v2 import save_workspace_discovery_v2_config
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        updated = save_workspace_discovery_v2_config(workspace, request.data)
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="product.discovery_v2.config_updated",
+            resource_type="Workspace",
+            resource_id=str(workspace.id),
+            summary=(
+                f"Updated Discovery V2 config ({len(updated['enabled_categories'])} categories, "
+                f"slots={','.join(updated['research_slots_ist']) or 'none'} IST)."
+            ),
+            metadata={
+                "enabled_categories": updated["enabled_categories"],
+                "research_slots_ist": updated["research_slots_ist"],
+                "telegram_link_requests_enabled": updated["telegram_link_requests_enabled"],
+            },
+        )
+        return Response(updated)
+
+
+class DiscoveryV2ResearchNowView(APIView):
+    """Manual owner/editor trigger for Discovery V2 research (idempotent maintenance; zero auto-publish)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .discovery_v2 import build_discovery_v2_overview, run_product_research_v2
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        result = run_product_research_v2(
+            workspace,
+            slot_label="manual",
+            source="dashboard_research_now",
+            actor=request.user,
+            force=True,
+            respect_pause=False,
+        )
+        return Response(
+            {
+                "run": result,
+                "overview": build_discovery_v2_overview(workspace),
+            }
+        )
+
+
+class DiscoveryV2SubmitUrlCandidateView(APIView):
+    """Add an owner-provided product URL candidate without scraping Amazon pages."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .discovery_v2 import add_product_url_candidate
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        res = add_product_url_candidate(
+            workspace,
+            source_url=str(request.data.get("source_url") or ""),
+            title=str(request.data.get("title") or ""),
+            merchant=str(request.data.get("merchant") or ""),
+            description=str(request.data.get("description") or ""),
+            current_price=request.data.get("current_price") or "0.00",
+            actor=request.user,
+        )
+        if not res.get("ok"):
+            return Response({"detail": res.get("error", "Invalid URL candidate.")}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(res, status=status.HTTP_201_CREATED)
+
+
+class DiscoveryV2SubmitAffiliateLinkView(APIView):
+    """Submit and validate an owner-provided affiliate link matching the exact product."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        from .discovery_v2 import submit_owner_affiliate_link
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(id=pk, workspace=workspace).select_related("network").first()
+        if not product:
+            return Response({"detail": "Product not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+        res = submit_owner_affiliate_link(
+            workspace,
+            product,
+            str(request.data.get("affiliate_url") or ""),
+            actor=request.user,
+            source="dashboard",
+        )
+        if not res.get("ok"):
+            return Response(
+                {"detail": res.get("error", "Affiliate link rejected."), "validation": res.get("validation")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(res)
+
+
+class DiscoveryV2RequestAffiliateLinkView(APIView):
+    """Send a Telegram affiliate link request for a specific product."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        from .discovery_v2 import send_affiliate_link_request_telegram
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        product = (
+            Product.objects.filter(id=pk, workspace=workspace)
+            .select_related("network")
+            .prefetch_related("media_items", "price_history")
+            .first()
+        )
+        if not product:
+            return Response({"detail": "Product not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+        force = bool(request.data.get("force", True))
+        res = send_affiliate_link_request_telegram(workspace, product, actor=request.user, force=force)
+        return Response(res)
+
+
+class DiscoveryV2RejectProductView(APIView):
+    """Reject or restore a product candidate in Discovery V2 (persisted via AuditLog)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk):
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(id=pk, workspace=workspace).first()
+        if not product:
+            return Response({"detail": "Product not found in this workspace."}, status=status.HTTP_404_NOT_FOUND)
+        restore = bool(request.data.get("restore", False))
+        reason = str(request.data.get("reason") or "Rejected from Discovery V2 review.").strip()[:240]
+        if restore:
+            AuditLog.objects.create(
+                workspace=workspace,
+                actor=request.user,
+                action="product.discovery_v2.unrejected",
+                resource_type="Product",
+                resource_id=str(product.id),
+                summary=f"Restored '{product.title[:60]}' to Discovery V2 review.",
+                metadata={"restored": True},
+            )
+            return Response({"ok": True, "product_id": str(product.id), "rejected": False})
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=request.user,
+            action="product.discovery_v2.rejected",
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=f"Rejected '{product.title[:60]}': {reason}",
+            metadata={"reason": reason},
+        )
+        if product.status == Product.Status.DRAFT:
+            product.status = Product.Status.PAUSED
+            product.save(update_fields=["status", "updated_at"])
+        return Response({"ok": True, "product_id": str(product.id), "rejected": True, "reason": reason})
+
+
+class DiscoveryV2TelegramWebhookView(APIView):
+    """Secret-verified Telegram webhook allowing authorized owners to submit '/link <id> <url>'."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        import hmac
+        from django.conf import settings
+        from .discovery_v2 import process_telegram_link_command
+
+        expected_secret = (getattr(settings, "TELEGRAM_WEBHOOK_SECRET", "") or "").strip()
+        if not expected_secret:
+            return Response(
+                {"detail": "Telegram webhook secret is not configured."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        provided_secret = (request.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+        if not provided_secret or not hmac.compare_digest(expected_secret, provided_secret):
+            return Response({"detail": "Invalid webhook secret."}, status=status.HTTP_403_FORBIDDEN)
+
+        message = request.data.get("message") or request.data.get("edited_message") or {}
+        if not isinstance(message, dict):
+            return Response({"ok": True, "handled": False})
+        chat = message.get("chat") or {}
+        chat_id = str(chat.get("id") or "")
+        text = str(message.get("text") or "")
+        result = process_telegram_link_command(chat_id, text)
+        return Response({"ok": True, **result})
+
