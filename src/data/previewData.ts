@@ -248,14 +248,15 @@ export const PREVIEW_NETWORKS: AffiliateNetworkAccount[] = [
 ];
 
 export const PREVIEW_SLOTS: PublishingSlot[] = [
-  { id: 'sl-1', timeIst: '08:00', label: 'Morning product recommendation', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-2', timeIst: '10:00', label: 'Product Reel', contentKind: 'reel', language: 'ta', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-3', timeIst: '12:00', label: 'Budget product post', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-4', timeIst: '14:00', label: 'Featured product post', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-5', timeIst: '16:00', label: 'New offer', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-6', timeIst: '18:00', label: 'Evening promotion', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-7', timeIst: '20:00', label: 'Product Reel', contentKind: 'reel', language: 'en', active: true, prepLeadMinutes: 35 },
-  { id: 'sl-8', timeIst: '22:00', label: 'Daily analytics report', contentKind: 'report', language: 'en', active: true, prepLeadMinutes: 10 },
+  { id: 'sl-1', timeIst: '08:00', label: 'Morning product pick', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-2', timeIst: '10:00', label: 'Mid-morning Tamil showcase', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-3', timeIst: '12:00', label: 'Noon music-only Reel', contentKind: 'reel', language: 'ta', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-4', timeIst: '14:00', label: 'Afternoon featured pick', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-5', timeIst: '16:00', label: 'Evening offer showcase', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-6', timeIst: '18:00', label: 'Prime evening pick', contentKind: 'image', language: 'en', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-7', timeIst: '20:00', label: 'Prime-time music-only Reel', contentKind: 'reel', language: 'en', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-8', timeIst: '21:00', label: 'Night Tamil recommendation', contentKind: 'image', language: 'ta', active: true, prepLeadMinutes: 35 },
+  { id: 'sl-9', timeIst: '22:00', label: 'Daily analytics report', contentKind: 'report', language: 'en', active: true, prepLeadMinutes: 10 },
 ];
 
 export const PREVIEW_JOBS: AutomationJob[] = [

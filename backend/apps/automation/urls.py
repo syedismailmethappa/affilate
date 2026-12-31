@@ -2,9 +2,12 @@ from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from .views import (
     AutomationJobViewSet,
+    DailyCampaignStatusView,
     PublishedPostViewSet,
     PublishingSlotViewSet,
+    RunDailyPreparationView,
     ScheduledPostViewSet,
+    SendDailyReportView,
     WorkerClaimView,
     WorkerCompleteView,
     WorkerFailView,
@@ -20,6 +23,9 @@ router.register("scheduled-posts", ScheduledPostViewSet, basename="scheduled-pos
 router.register("published-posts", PublishedPostViewSet, basename="published-post")
 
 urlpatterns = [
+    path("campaign/", DailyCampaignStatusView.as_view(), name="daily-campaign-status"),
+    path("campaign/prepare/", RunDailyPreparationView.as_view(), name="daily-campaign-prepare"),
+    path("campaign/daily-report/", SendDailyReportView.as_view(), name="daily-campaign-report"),
     path("worker/tick/", WorkerTickView.as_view(), name="worker-tick"),
     path("worker/claim/", WorkerClaimView.as_view(), name="worker-claim"),
     path("worker/heartbeat/", WorkerHeartbeatView.as_view(), name="worker-heartbeat"),

@@ -20,30 +20,40 @@ PUBLISHING_JOB_TYPES = (AutomationJob.JobType.PREPARE_PUBLISHING, AutomationJob.
 DISPATCH_COOLDOWN_SECONDS = 300
 
 DEFAULT_IST_SCHEDULE = [
-    (time(8, 0), "Morning product recommendation", "image", "en"),
-    (time(10, 0), "Morning Product Reel", "reel", "ta"),
-    (time(12, 0), "Budget product post", "image", "en"),
-    (time(14, 0), "Featured product post", "image", "ta"),
-    (time(16, 0), "New offer alert", "image", "en"),
-    (time(18, 0), "Evening promotion", "image", "ta"),
-    (time(20, 0), "Evening Product Reel", "reel", "en"),
+    (time(8, 0), "Morning product spotlight", "image", "en"),
+    (time(10, 0), "Mid-morning featured deal", "image", "ta"),
+    (time(12, 0), "Midday Product Showcase Reel", "reel", "ta"),
+    (time(14, 0), "Afternoon curated pick", "image", "en"),
+    (time(16, 0), "Afternoon value offer", "image", "ta"),
+    (time(18, 0), "Evening product recommendation", "image", "en"),
+    (time(20, 0), "Prime Time Showcase Reel", "reel", "en"),
+    (time(21, 0), "Night highlight post", "image", "ta"),
     (time(22, 0), "Daily analytics report", "report", "en"),
 ]
 
 
-def seed_default_schedule(workspace) -> list[PublishingSlot]:
+def seed_default_schedule(workspace, *, sync_defaults: bool = False) -> list[PublishingSlot]:
     created = []
     for t, label, kind, lang in DEFAULT_IST_SCHEDULE:
-        slot, _ = PublishingSlot.objects.get_or_create(
-            workspace=workspace,
-            time_ist=t,
-            defaults={
-                "label": label,
-                "content_kind": kind,
-                "language": lang,
-                "prep_lead_minutes": settings.DEFAULT_PREP_LEAD_MINUTES,
-            },
-        )
+        defaults = {
+            "label": label,
+            "content_kind": kind,
+            "language": lang,
+            "is_active": True,
+            "prep_lead_minutes": settings.DEFAULT_PREP_LEAD_MINUTES,
+        }
+        if sync_defaults:
+            slot, _ = PublishingSlot.objects.update_or_create(
+                workspace=workspace,
+                time_ist=t,
+                defaults=defaults,
+            )
+        else:
+            slot, _ = PublishingSlot.objects.get_or_create(
+                workspace=workspace,
+                time_ist=t,
+                defaults=defaults,
+            )
         created.append(slot)
     return created
 

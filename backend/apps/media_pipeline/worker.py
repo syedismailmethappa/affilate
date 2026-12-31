@@ -288,6 +288,37 @@ def _update_progress(job_id: str | None, worker_id: str, pct: int, stage: str) -
         pass
 
 
+def _attach_rendered_asset_to_draft_and_post(
+    asset,
+    *,
+    workspace,
+    draft_id: str | None = None,
+    scheduled_post_id: str | None = None,
+) -> None:
+    """Link a completed MediaAsset back to its ContentDraft metadata and ScheduledPost safely.
+
+    Never alters draft.approval_status or scheduled_post.is_dry_run.
+    """
+    from django.db import transaction
+    from apps.automation.models import ScheduledPost
+    from apps.content.models import ContentDraft
+
+    with transaction.atomic():
+        if draft_id:
+            draft = ContentDraft.objects.select_for_update().filter(id=draft_id, workspace=workspace).first()
+            if draft:
+                meta = dict(draft.advantages_limitations) if isinstance(draft.advantages_limitations, dict) else {}
+                meta["media_asset_id"] = str(asset.id)
+                draft.advantages_limitations = meta
+                draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+        if scheduled_post_id:
+            post = ScheduledPost.objects.select_for_update().filter(id=scheduled_post_id, workspace=workspace).first()
+            if post and post.status not in (ScheduledPost.Status.PUBLISHED, ScheduledPost.Status.SKIPPED):
+                post.media_asset = asset
+                post.save(update_fields=["media_asset", "updated_at"])
+
+
 def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
     """Execute a claimed RENDER_IMAGE AutomationJob, upload PNG to Cloudinary, and persist MediaAsset."""
     from apps.commerce.models import Product
@@ -387,6 +418,13 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
         },
         used_text_only_fallback=render_info["used_text_only_fallback"],
         verified_by_ffprobe=False,
+    )
+
+    _attach_rendered_asset_to_draft_and_post(
+        asset,
+        workspace=job.workspace,
+        draft_id=str(draft.id) if draft else payload.get("draft_id"),
+        scheduled_post_id=payload.get("scheduled_post_id"),
     )
 
     elapsed = round(time.monotonic() - started, 2)
@@ -723,6 +761,13 @@ def execute_video_render(
                 "error_reason",
                 "updated_at",
             ]
+        )
+
+        _attach_rendered_asset_to_draft_and_post(
+            asset,
+            workspace=workspace,
+            draft_id=str(project.draft_id) if project.draft_id else payload.get("draft_id"),
+            scheduled_post_id=payload.get("scheduled_post_id"),
         )
 
         elapsed = round(time.monotonic() - started, 2)

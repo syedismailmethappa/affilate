@@ -40,11 +40,39 @@ class PublishingSlotViewSet(viewsets.ModelViewSet):
         workspace_id = self.request.query_params.get("workspace")
         if workspace_id:
             qs = qs.filter(workspace_id=workspace_id)
-        return qs
+        return qs.order_by("time_ist", "id")
+
+    def _require_editor_role(self, workspace_id: str, action_label: str):
+        from rest_framework.exceptions import PermissionDenied
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        role = get_workspace_role(self.request.user, str(workspace_id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            raise PermissionDenied(f"Requires editor permission in this workspace to {action_label} IST slots.")
+
+    def perform_create(self, serializer):
+        ws = serializer.validated_data.get("workspace")
+        self._require_editor_role(str(ws.id), "create")
+        serializer.save()
+
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import ValidationError
+
+        instance = serializer.instance
+        self._require_editor_role(str(instance.workspace_id), "update")
+        target_ws = serializer.validated_data.get("workspace")
+        if target_ws and target_ws.id != instance.workspace_id:
+            raise ValidationError({"workspace": "Cannot move a publishing slot to another workspace."})
+        serializer.save(workspace=instance.workspace)
+
+    def perform_destroy(self, instance):
+        self._require_editor_role(str(instance.workspace_id), "delete")
+        instance.delete()
 
     @action(detail=False, methods=["post"], url_path="seed-default")
     def seed_default(self, request):
         from apps.accounts.models import Workspace
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
 
         ws = Workspace.objects.filter(
             id=request.data.get("workspace"),
@@ -53,7 +81,15 @@ class PublishingSlotViewSet(viewsets.ModelViewSet):
         ).first()
         if not ws:
             return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
-        slots = seed_default_schedule(ws)
+        role = get_workspace_role(request.user, str(ws.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response(
+                {"detail": "Requires editor permission to reset default IST schedule slots."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        raw_sync = request.data.get("sync_defaults", False)
+        sync_defaults = raw_sync is True or str(raw_sync).strip().lower() == "true"
+        slots = seed_default_schedule(ws, sync_defaults=sync_defaults)
         return Response(PublishingSlotSerializer(slots, many=True).data)
 
 
@@ -389,11 +425,20 @@ class WorkerTickView(APIView):
     permission_classes = [IsWorkerOrAdmin]
 
     def post(self, request):
+        from .campaign import run_due_daily_automation_ticks
+
         recovered = recover_stale_jobs()
         worker_id = str(request.data.get("worker_id", "cloudflare-cron"))[:120]
         auto_dispatch = bool(request.data.get("dispatch_render_jobs", True))
         execute_publishing = bool(request.data.get("execute_publishing_jobs", True))
+        run_daily = bool(request.data.get("run_daily_automation", True))
         max_publishing = max(1, min(int(request.data.get("max_publishing_jobs", 5) or 5), 20))
+
+        daily_automation = (
+            run_due_daily_automation_ticks(worker_id=worker_id)
+            if run_daily
+            else {"prepared_campaigns": [], "approval_reminders": [], "daily_reports": []}
+        )
 
         executed_publishing = (
             execute_due_publishing_jobs(worker_id=worker_id, max_jobs=max_publishing)
@@ -418,10 +463,120 @@ class WorkerTickView(APIView):
         return Response(
             {
                 "recovered_stale_jobs": recovered,
+                "daily_automation": daily_automation,
                 "executed_publishing_jobs": executed_publishing,
                 "claimed_job": AutomationJobSerializer(claimed).data if claimed else None,
                 "dispatched_render_jobs": dispatched,
                 "dispatch_candidates": deferred_candidates,
+            }
+        )
+
+
+class DailyCampaignStatusView(APIView):
+    """Workspace-scoped Daily Campaign summary (Today & Tomorrow IST, safeguards, history, reports)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from apps.accounts.models import Workspace
+        from .campaign import get_daily_campaign_status
+
+        ws_id = str(request.query_params.get("workspace") or "").strip()
+        if not ws_id:
+            return Response({"detail": "workspace query parameter is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(
+            id=ws_id,
+            memberships__user=request.user,
+            memberships__is_active=True,
+        ).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(get_daily_campaign_status(ws))
+
+
+class RunDailyPreparationView(APIView):
+    """Manually trigger advance daily campaign planning, caption generation, and render queuing."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from apps.accounts.models import Workspace
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+        from .campaign import get_daily_campaign_status, prepare_daily_campaign
+
+        ws_id = str(request.data.get("workspace") or "").strip()
+        if not ws_id:
+            return Response({"detail": "workspace is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(
+            id=ws_id,
+            memberships__user=request.user,
+            memberships__is_active=True,
+        ).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        role = get_workspace_role(request.user, str(ws.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["editor"]:
+            return Response(
+                {"detail": "Editor, admin, or owner role is required to run daily preparation."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        target = request.data.get("target_date_ist", "tomorrow")
+        try:
+            prep_res = prepare_daily_campaign(
+                ws,
+                target_date_ist=target,
+                actor=request.user,
+                source="manual",
+                allow_while_paused=True,
+            )
+        except ValueError as exc:
+            return Response({"detail": f"Invalid target_date_ist: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                "preparation": prep_res,
+                "campaign": get_daily_campaign_status(ws),
+            }
+        )
+
+
+class SendDailyReportView(APIView):
+    """Owner/admin trigger to compile & deliver the 22:00 IST Telegram daily summary report."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from apps.accounts.models import Workspace
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+        from .campaign import get_daily_campaign_status, resolve_target_date_ist, send_daily_campaign_report
+
+        ws_id = str(request.data.get("workspace") or "").strip()
+        if not ws_id:
+            return Response({"detail": "workspace is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(
+            id=ws_id,
+            memberships__user=request.user,
+            memberships__is_active=True,
+        ).first()
+        if not ws:
+            return Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        role = get_workspace_role(request.user, str(ws.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK["admin"]:
+            return Response(
+                {"detail": "Owner or admin role is required to send daily campaign reports."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        raw_date = request.data.get("report_date_ist")
+        report_date = resolve_target_date_ist(raw_date) if raw_date else None
+        raw_force = request.data.get("force", True)
+        force = raw_force is True or str(raw_force).strip().lower() == "true"
+        rep_res = send_daily_campaign_report(ws, report_date_ist=report_date, force=force)
+        return Response(
+            {
+                "report": rep_res,
+                "campaign": get_daily_campaign_status(ws),
             }
         )
 

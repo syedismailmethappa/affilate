@@ -564,6 +564,105 @@ def _notify_publishing_event(
     return delivered
 
 
+def _is_campaign_post(post: ScheduledPost, job: AutomationJob | None = None) -> bool:
+    """Identify scheduled posts created by the Daily Campaign Automation planner."""
+    if str(post.idempotency_key or "").startswith("campaign:"):
+        return True
+    if job and isinstance(job.payload, dict) and job.payload.get("daily_campaign"):
+        return True
+    return False
+
+
+def _skip_unapproved_campaign_post(
+    post: ScheduledPost,
+    job: AutomationJob,
+    worker_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Skip an unapproved or rejected campaign post cleanly without publishing or marking it failed."""
+    safe_reason = sanitize_error_message(reason)[:300]
+    with transaction.atomic():
+        post.status = ScheduledPost.Status.SKIPPED
+        post.skip_reason = safe_reason
+        post.save(update_fields=["status", "skip_reason", "updated_at"])
+
+        payload = dict(job.payload or {})
+        payload["stage"] = "skipped"
+        payload["progress_pct"] = 100
+        payload["skipped"] = True
+        payload["skipped_reason"] = safe_reason
+        payload["published_to_meta"] = False
+        job.status = AutomationJob.Status.SKIPPED
+        job.worker_id = ""
+        job.lease_expires_at = None
+        job.error_class = ""
+        job.failure_reason = ""
+        job.payload = payload
+        job.save(
+            update_fields=[
+                "status",
+                "worker_id",
+                "lease_expires_at",
+                "error_class",
+                "failure_reason",
+                "payload",
+                "updated_at",
+            ]
+        )
+
+        # Cancel any sibling queued/deferred jobs for the same ScheduledPost
+        sibling_jobs = (
+            AutomationJob.objects.filter(
+                workspace=post.workspace,
+                job_type__in=PUBLISHING_JOB_TYPES,
+                payload__scheduled_post_id=str(post.id),
+                status=AutomationJob.Status.QUEUED,
+            )
+            .exclude(id=job.id)
+        )
+        for sib in sibling_jobs:
+            spay = dict(sib.payload or {})
+            spay["stage"] = "skipped"
+            spay["skipped_reason"] = safe_reason
+            sib.status = AutomationJob.Status.SKIPPED
+            sib.lease_expires_at = None
+            sib.worker_id = ""
+            sib.payload = spay
+            sib.save(update_fields=["status", "lease_expires_at", "worker_id", "payload", "updated_at"])
+
+        AuditLog.objects.create(
+            workspace=post.workspace,
+            action="automation.publish.skipped_unapproved",
+            resource_type="ScheduledPost",
+            resource_id=str(post.id),
+            summary=f"Skipped unapproved campaign {post.content_kind} ({post.channel}): {safe_reason[:160]}",
+            metadata={"job_id": str(job.id), "reason": safe_reason},
+        )
+
+    _notify_publishing_event(
+        post.workspace,
+        event_type="publishing.skipped_unapproved",
+        severity=Notification.Severity.WARNING,
+        title=f"Skipped unapproved campaign post ({post.content_kind})",
+        message=(
+            f"{post.product.title[:80]} ({post.scheduled_for.astimezone(IST).strftime('%Y-%m-%d %H:%M IST')})\n"
+            f"{safe_reason}"
+        ),
+        send_telegram=True,
+    )
+    return {
+        "job_id": str(job.id),
+        "job_type": job.job_type,
+        "scheduled_post_id": str(post.id),
+        "ok": True,
+        "status": "skipped",
+        "skipped": True,
+        "reason": safe_reason,
+        "dry_run": bool(post.is_dry_run),
+        "published_to_meta": False,
+    }
+
+
 def _recheck_live_publish_safeguards(post: ScheduledPost) -> None:
     """Refresh DB state and recheck all publishing safeguards immediately before media_publish."""
     post.workspace.refresh_from_db(fields=["preview_mode", "automation_enabled", "global_pause"])
@@ -575,6 +674,15 @@ def _recheck_live_publish_safeguards(post: ScheduledPost) -> None:
         raise PermissionError(f"Live Meta publishing blocked: post status is '{post.status}'.")
     if PublishedPost.objects.filter(scheduled_post=post, is_dry_run=False).exists():
         raise PermissionError("Live Meta publishing blocked: duplicate PublishedPost already exists.")
+
+    if _is_campaign_post(post):
+        if not post.draft or post.draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
+            raise PermissionError("Live Meta publishing blocked: campaign draft lacks owner/admin approval.")
+        draft_meta = post.draft.advantages_limitations if isinstance(post.draft.advantages_limitations, dict) else {}
+        if draft_meta.get("live_publish_confirmed") is not True:
+            raise PermissionError(
+                "Live Meta publishing blocked: campaign draft approval did not explicitly confirm live publishing."
+            )
 
     live_ok, reason = is_live_publishing_allowed(post.workspace)
     if not live_ok:
@@ -1030,6 +1138,48 @@ def execute_prepare_publishing_job(job: AutomationJob, worker_id: str) -> dict[s
         post.media_asset = candidate_asset
         post.save(update_fields=["media_asset", "updated_at"])
 
+    # Daily campaign posts must NEVER publish or fail if human review hasn't approved them yet.
+    if _is_campaign_post(post, job):
+        draft = post.draft
+        if not draft or draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
+            return _skip_unapproved_campaign_post(
+                post,
+                job,
+                worker_id,
+                "Skipped campaign post: linked ContentDraft was rejected or missing.",
+            )
+        if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
+            if timezone.now() >= post.scheduled_for:
+                return _skip_unapproved_campaign_post(
+                    post,
+                    job,
+                    worker_id,
+                    "Skipped unapproved campaign post: owner/admin approval was not completed before the scheduled IST slot.",
+                )
+            # Slot is still ahead — revert status from PREPARING back to PLANNED and wait cleanly.
+            post.status = ScheduledPost.Status.PLANNED
+            post.save(update_fields=["status", "updated_at"])
+            seconds_left = max(30, min(int((post.scheduled_for - timezone.now()).total_seconds()), 300))
+            defer_publishing_job(
+                job,
+                delay_seconds=seconds_left,
+                payload_updates={
+                    "media_asset_id": str(post.media_asset_id) if post.media_asset_id else None,
+                    "awaiting_approval_since": timezone.now().isoformat(),
+                },
+                stage="awaiting_human_approval",
+            )
+            return {
+                "job_id": str(job.id),
+                "job_type": job.job_type,
+                "scheduled_post_id": str(post.id),
+                "ok": True,
+                "status": "queued",
+                "deferred": True,
+                "awaiting_human_approval": True,
+                "dry_run": effective_dry_run,
+            }
+
     validation = validate_scheduled_post_for_execution(post, require_media=True)
     if not validation["valid"]:
         summary = "; ".join(validation["errors"])[:380]
@@ -1208,6 +1358,25 @@ def execute_publish_post_job(
             "duplicate_prevented": True,
             "dry_run": True,
         }
+
+    if post.status == ScheduledPost.Status.SKIPPED:
+        return _skip_unapproved_campaign_post(
+            post,
+            job,
+            worker_id,
+            post.skip_reason or "ScheduledPost is already in SKIPPED status.",
+        )
+
+    if _is_campaign_post(post, job) and (
+        not post.draft or post.draft.approval_status != ContentDraft.ApprovalStatus.APPROVED
+    ):
+        status_label = post.draft.approval_status if post.draft else "missing"
+        return _skip_unapproved_campaign_post(
+            post,
+            job,
+            worker_id,
+            f"Skipped unapproved campaign post at slot time (draft status: {status_label}).",
+        )
 
     validation = validate_scheduled_post_for_execution(post, require_media=True)
     if not validation["valid"]:

@@ -12,7 +12,9 @@ import {
   ClipboardCheck,
   Clock,
   Cpu,
+  Edit3,
   ExternalLink,
+  Eye,
   FileText,
   Film,
   Image as ImageIcon,
@@ -20,6 +22,7 @@ import {
   Loader2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -27,6 +30,7 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -34,7 +38,9 @@ import {
   AppRoute,
   AutomationJob,
   AutomationJobRecord,
+  CampaignPostItem,
   ContentDraft,
+  DailyCampaignStatusResponse,
   MediaAssetRecord,
   Product,
   PublishingSlot,
@@ -44,10 +50,15 @@ import {
 } from '../types';
 import {
   approveWorkspaceDraft,
+  bulkReviewDrafts,
   cancelAutomationJob,
   cancelScheduledPost,
+  createPublishingSlot,
+  deletePublishingSlot,
   fetchAutomationJobs,
+  fetchDailyCampaign,
   fetchMediaAssets,
+  fetchPublishingSlots,
   fetchScheduledPosts,
   fetchWorkspaceDetail,
   fetchWorkspaceDrafts,
@@ -55,8 +66,12 @@ import {
   rejectWorkspaceDraft,
   requestDraftChanges,
   retryAutomationJob,
+  runDailyPreparation,
   runScheduledPostDryRun,
+  seedDefaultPublishingSlots,
+  sendDailyCampaignReport,
   submitDraftForReview,
+  updatePublishingSlot,
   updateWorkspacePublishingControls,
 } from '../lib/api';
 import {
@@ -249,16 +264,158 @@ export function ContentCalendarView({
   onToggleSlot,
   onRescheduleSlot,
 }: CalendarProps) {
+  const queryClient = useQueryClient();
   const isLive = Boolean(liveWorkspaceId && apiBaseUrl);
-  const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
+  const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [platformFilter, setPlatformFilter] = useState<'all' | 'image' | 'reel'>('all');
   const [draggedSlotId, setDraggedSlotId] = useState<string | null>(null);
+  const [slotBusyId, setSlotBusyId] = useState<string | null>(null);
+  const [slotFeedback, setSlotFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [editingSlot, setEditingSlot] = useState<PublishingSlot | null>(null);
+  const [slotForm, setSlotForm] = useState<{
+    timeIst: string;
+    label: string;
+    contentKind: 'image' | 'reel' | 'report';
+    language: 'en' | 'ta';
+    prepLeadMinutes: number;
+    active: boolean;
+  }>({
+    timeIst: '09:00',
+    label: 'Custom promotional slot',
+    contentKind: 'image',
+    language: 'en',
+    prepLeadMinutes: 35,
+    active: true,
+  });
+  const [addingSlot, setAddingSlot] = useState(false);
 
   const liveScheduledQuery = useQuery({
     queryKey: ['workspace-scheduled-posts', apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchScheduledPosts(apiBaseUrl!, liveWorkspaceId!),
     enabled: isLive,
   });
+
+  const liveSlotsQuery = useQuery({
+    queryKey: ['workspace-publishing-slots', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchPublishingSlots(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const effectiveSlots = isLive && (liveSlotsQuery.data?.length ?? 0) > 0
+    ? liveSlotsQuery.data!
+    : isLive && liveSlotsQuery.isSuccess
+      ? []
+      : slots;
+
+  const refreshSlotsAndCampaign = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['workspace-publishing-slots'] }),
+      queryClient.invalidateQueries({ queryKey: ['daily-campaign'] }),
+    ]);
+  };
+
+  const handleToggleSlotAction = async (slot: PublishingSlot) => {
+    if (!isLive) {
+      onToggleSlot(slot.id);
+      return;
+    }
+    setSlotBusyId(slot.id);
+    setSlotFeedback(null);
+    try {
+      await updatePublishingSlot(apiBaseUrl!, slot.id, { is_active: !slot.active });
+      await refreshSlotsAndCampaign();
+      setSlotFeedback({
+        tone: 'ok',
+        text: `IST slot ${slot.timeIst} ${!slot.active ? 'enabled' : 'paused'}.`,
+      });
+    } catch (err) {
+      setSlotFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to update IST slot.',
+      });
+    } finally {
+      setSlotBusyId(null);
+    }
+  };
+
+  const handleSaveSlotForm = async () => {
+    if (!isLive || !liveWorkspaceId || !apiBaseUrl) return;
+    setSlotBusyId(editingSlot?.id || 'new');
+    setSlotFeedback(null);
+    try {
+      if (editingSlot) {
+        await updatePublishingSlot(apiBaseUrl, editingSlot.id, {
+          time_ist: slotForm.timeIst,
+          label: slotForm.label.trim() || `${slotForm.timeIst} IST slot`,
+          content_kind: slotForm.contentKind,
+          language: slotForm.language,
+          prep_lead_minutes: Number(slotForm.prepLeadMinutes) || 35,
+          is_active: slotForm.active,
+        });
+        setSlotFeedback({ tone: 'ok', text: `Updated ${slotForm.timeIst} IST slot.` });
+      } else {
+        await createPublishingSlot(apiBaseUrl, {
+          workspace: liveWorkspaceId,
+          time_ist: slotForm.timeIst,
+          label: slotForm.label.trim() || `${slotForm.timeIst} IST slot`,
+          content_kind: slotForm.contentKind,
+          language: slotForm.language,
+          prep_lead_minutes: Number(slotForm.prepLeadMinutes) || 35,
+          is_active: slotForm.active,
+        });
+        setSlotFeedback({ tone: 'ok', text: `Created ${slotForm.timeIst} IST slot.` });
+      }
+      setEditingSlot(null);
+      setAddingSlot(false);
+      await refreshSlotsAndCampaign();
+    } catch (err) {
+      setSlotFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to save IST slot.',
+      });
+    } finally {
+      setSlotBusyId(null);
+    }
+  };
+
+  const handleDeleteSlot = async (slot: PublishingSlot) => {
+    if (!isLive || !apiBaseUrl) return;
+    setSlotBusyId(slot.id);
+    setSlotFeedback(null);
+    try {
+      await deletePublishingSlot(apiBaseUrl, slot.id);
+      await refreshSlotsAndCampaign();
+      setSlotFeedback({ tone: 'ok', text: `Deleted ${slot.timeIst} IST slot.` });
+    } catch (err) {
+      setSlotFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to delete IST slot.',
+      });
+    } finally {
+      setSlotBusyId(null);
+    }
+  };
+
+  const handleResetDefaultSlots = async () => {
+    if (!isLive || !liveWorkspaceId || !apiBaseUrl) return;
+    setSlotBusyId('seed-defaults');
+    setSlotFeedback(null);
+    try {
+      await seedDefaultPublishingSlots(apiBaseUrl, liveWorkspaceId, true);
+      await refreshSlotsAndCampaign();
+      setSlotFeedback({
+        tone: 'ok',
+        text: 'Restored default IST slots (6 Images: 08, 10, 14, 16, 18, 21; 2 Reels: 12, 20; Report: 22:00).',
+      });
+    } catch (err) {
+      setSlotFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to reset default IST slots.',
+      });
+    } finally {
+      setSlotBusyId(null);
+    }
+  };
 
   const liveScheduledPosts = useMemo<ScheduledPostRecord[]>(() => {
     if (!isLive) return [];
@@ -275,15 +432,15 @@ export function ContentCalendarView({
     (p) => p.content_kind === 'reel' && p.status !== 'skipped' && getIstDateKey(p.scheduled_for) === todayIstKey
   ).length;
 
-  const filteredSlots = slots.filter(
+  const filteredSlots = effectiveSlots.filter(
     (s) => platformFilter === 'all' || s.contentKind === platformFilter
   );
   const activeImages = isLive
     ? scheduledTodayImages
-    : slots.filter((s) => s.active && s.contentKind === 'image').length;
+    : effectiveSlots.filter((s) => s.active && s.contentKind === 'image').length;
   const activeReels = isLive
     ? scheduledTodayReels
-    : slots.filter((s) => s.active && s.contentKind === 'reel').length;
+    : effectiveSlots.filter((s) => s.active && s.contentKind === 'reel').length;
 
   return (
     <div className="space-y-6">
@@ -291,22 +448,53 @@ export function ContentCalendarView({
         title="Content Calendar"
         subtitle={
           isLive
-            ? `Live Asia/Kolkata (IST) schedule enforcing ${maxImagesPerDay} image posts and ${maxReelsPerDay} Reels daily.`
+            ? `Configurable Asia/Kolkata (IST) posting slots enforcing ${maxImagesPerDay} images (08, 10, 14, 16, 18, 21) and ${maxReelsPerDay} music-only Reels (12, 20) daily.`
             : 'Asia/Kolkata schedule enforcing 6 image posts and 2 music-only Reels daily. Drag slots between days to reschedule.'
         }
         action={
           <div className="flex items-center gap-2 flex-wrap">
             {isLive && (
-              <button
-                onClick={() => liveScheduledQuery.refetch()}
-                disabled={liveScheduledQuery.isFetching}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${liveScheduledQuery.isFetching ? 'animate-spin' : ''}`}
-                />
-                Refresh
-              </button>
+              <>
+                <button
+                  onClick={() => {
+                    setEditingSlot(null);
+                    setSlotForm({
+                      timeIst: '09:00',
+                      label: 'Custom IST slot',
+                      contentKind: 'image',
+                      language: 'en',
+                      prepLeadMinutes: 35,
+                      active: true,
+                    });
+                    setAddingSlot(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add IST Slot
+                </button>
+                <button
+                  onClick={handleResetDefaultSlots}
+                  disabled={slotBusyId === 'seed-defaults'}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset 6+2+1 Defaults
+                </button>
+                <button
+                  onClick={() => {
+                    liveScheduledQuery.refetch();
+                    liveSlotsQuery.refetch();
+                  }}
+                  disabled={liveScheduledQuery.isFetching || liveSlotsQuery.isFetching}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${liveScheduledQuery.isFetching || liveSlotsQuery.isFetching ? 'animate-spin' : ''}`}
+                  />
+                  Refresh
+                </button>
+              </>
             )}
             <div className="flex items-center gap-0.5 p-1 rounded-lg bg-slate-200/70 dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800">
               {(['daily', 'weekly', 'monthly'] as const).map((m) => (
@@ -373,6 +561,127 @@ export function ContentCalendarView({
         </div>
       </div>
 
+      {slotFeedback && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl border text-xs ${
+            slotFeedback.tone === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{slotFeedback.text}</span>
+          <button onClick={() => setSlotFeedback(null)} className="underline shrink-0">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {(addingSlot || editingSlot) && isLive && (
+        <div className="bg-white dark:bg-[#0C1527] border border-emerald-500/35 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold">
+              {editingSlot ? `Edit IST Slot (${editingSlot.timeIst})` : 'Add Custom IST Posting Slot'}
+            </h3>
+            <button
+              onClick={() => {
+                setEditingSlot(null);
+                setAddingSlot(false);
+              }}
+              className="text-xs text-slate-400 hover:text-slate-200"
+            >
+              Close
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+            <div>
+              <label className="block text-slate-500 mb-1">Time (IST HH:MM)</label>
+              <input
+                type="time"
+                value={slotForm.timeIst}
+                onChange={(e) => setSlotForm((prev) => ({ ...prev, timeIst: e.target.value }))}
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 font-mono"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label className="block text-slate-500 mb-1">Label</label>
+              <input
+                type="text"
+                value={slotForm.label}
+                onChange={(e) => setSlotForm((prev) => ({ ...prev, label: e.target.value }))}
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-500 mb-1">Format</label>
+              <select
+                value={slotForm.contentKind}
+                onChange={(e) =>
+                  setSlotForm((prev) => ({
+                    ...prev,
+                    contentKind: e.target.value as 'image' | 'reel' | 'report',
+                  }))
+                }
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              >
+                <option value="image">Image Post</option>
+                <option value="reel">Music-only Reel</option>
+                <option value="report">Daily Report</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-slate-500 mb-1">Lang</label>
+                <select
+                  value={slotForm.language}
+                  onChange={(e) =>
+                    setSlotForm((prev) => ({ ...prev, language: e.target.value as 'en' | 'ta' }))
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 uppercase"
+                >
+                  <option value="en">EN</option>
+                  <option value="ta">TA</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">Lead (m)</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={120}
+                  value={slotForm.prepLeadMinutes}
+                  onChange={(e) =>
+                    setSlotForm((prev) => ({
+                      ...prev,
+                      prepLeadMinutes: Number(e.target.value) || 35,
+                    }))
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 font-mono"
+                />
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center justify-between pt-2">
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={slotForm.active}
+                onChange={(e) => setSlotForm((prev) => ({ ...prev, active: e.target.checked }))}
+                className="accent-emerald-600"
+              />
+              Slot enabled for Daily Campaign Planner
+            </label>
+            <button
+              type="button"
+              disabled={slotBusyId !== null}
+              onClick={handleSaveSlotForm}
+              className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+            >
+              {slotBusyId ? 'Saving...' : editingSlot ? 'Save Slot Changes' : 'Create IST Slot'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {isLive && liveScheduledQuery.isError && (
         <ErrorBanner
           message={
@@ -399,7 +708,7 @@ export function ContentCalendarView({
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => {
                   if (draggedSlotId && onRescheduleSlot) {
-                    const slot = slots.find((s) => s.id === draggedSlotId);
+                    const slot = effectiveSlots.find((s) => s.id === draggedSlotId);
                     if (slot) onRescheduleSlot(slot.id, day, slot.timeIst);
                   }
                   setDraggedSlotId(null);
@@ -411,7 +720,7 @@ export function ContentCalendarView({
                     {day}
                   </span>
                   <span className="text-[10px] font-mono text-slate-400 tabular-nums">
-                    {isLive ? `${dayPosts.length} live` : daySlots.length}
+                    {isLive ? `${dayPosts.length} scheduled` : daySlots.length}
                   </span>
                 </div>
                 <div className="space-y-1.5">
@@ -454,13 +763,15 @@ export function ContentCalendarView({
                   {daySlots.map((slot) => (
                     <div
                       key={`${day}-${slot.id}`}
-                      draggable={Boolean(onRescheduleSlot)}
+                      draggable={!isLive && Boolean(onRescheduleSlot)}
                       onDragStart={() => setDraggedSlotId(slot.id)}
-                      className={`p-2 rounded-lg border text-[11px] cursor-grab active:cursor-grabbing transition-colors ${
+                      className={`p-2 rounded-lg border text-[11px] transition-colors ${
                         slot.active
                           ? slot.contentKind === 'reel'
                             ? 'border-violet-500/30 bg-violet-500/8 text-violet-700 dark:text-violet-300'
-                            : 'border-blue-500/30 bg-blue-500/8 text-blue-700 dark:text-blue-300'
+                            : slot.contentKind === 'report'
+                              ? 'border-amber-500/30 bg-amber-500/8 text-amber-700 dark:text-amber-300'
+                              : 'border-blue-500/30 bg-blue-500/8 text-blue-700 dark:text-blue-300'
                           : 'border-slate-200 dark:border-slate-800 text-slate-400'
                       }`}
                     >
@@ -470,10 +781,11 @@ export function ContentCalendarView({
                       </div>
                       <p className="truncate font-medium mt-0.5">{slot.label}</p>
                       <button
-                        onClick={() => onToggleSlot(slot.id)}
+                        disabled={slotBusyId === slot.id}
+                        onClick={() => handleToggleSlotAction(slot)}
                         className="mt-1 text-[10px] underline opacity-80 hover:opacity-100"
                       >
-                        {slot.active ? 'Pause' : 'Enable'}
+                        {slot.active ? 'Disable' : 'Enable'}
                       </button>
                     </div>
                   ))}
@@ -546,6 +858,12 @@ export function ContentCalendarView({
           )}
 
           <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl overflow-hidden">
+            <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Configured IST Posting Slots</h3>
+              <span className="text-xs font-mono text-slate-500 tabular-nums">
+                {filteredSlots.length} slot{filteredSlots.length === 1 ? '' : 's'}
+              </span>
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead className="text-xs text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800/80">
@@ -555,18 +873,22 @@ export function ContentCalendarView({
                     <th className="text-left font-medium px-4 py-3">Type</th>
                     <th className="text-left font-medium px-4 py-3">Language</th>
                     <th className="text-left font-medium px-4 py-3">Prep lead</th>
-                    <th className="text-right font-medium px-5 py-3">Status</th>
+                    <th className="text-right font-medium px-5 py-3">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                   {filteredSlots.map((slot) => (
                     <tr key={slot.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/30">
                       <td className="px-5 py-3 font-mono tabular-nums text-emerald-600 dark:text-emerald-400 text-xs">
-                        {slot.timeIst}
+                        {slot.timeIst} IST
                       </td>
                       <td className="px-4 py-3 font-medium text-xs">{slot.label}</td>
                       <td className="px-4 py-3 text-xs capitalize text-slate-500 dark:text-slate-400">
-                        {slot.contentKind === 'reel' ? 'Music-only Reel' : 'Image Post'}
+                        {slot.contentKind === 'reel'
+                          ? 'Music-only Reel'
+                          : slot.contentKind === 'report'
+                            ? 'Telegram Report'
+                            : 'Image Post'}
                       </td>
                       <td className="px-4 py-3 text-xs uppercase text-slate-500 dark:text-slate-400">
                         {slot.language}
@@ -574,16 +896,46 @@ export function ContentCalendarView({
                       <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-500">
                         {slot.prepLeadMinutes}m
                       </td>
-                      <td className="px-5 py-3 text-right">
+                      <td className="px-5 py-3 text-right space-x-2 whitespace-nowrap">
+                        {isLive && (
+                          <>
+                            <button
+                              onClick={() => {
+                                setAddingSlot(false);
+                                setEditingSlot(slot);
+                                setSlotForm({
+                                  timeIst: slot.timeIst,
+                                  label: slot.label,
+                                  contentKind: slot.contentKind,
+                                  language: slot.language,
+                                  prepLeadMinutes: slot.prepLeadMinutes,
+                                  active: slot.active,
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              Edit
+                            </button>
+                            <button
+                              disabled={slotBusyId === slot.id}
+                              onClick={() => handleDeleteSlot(slot)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-md border border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </>
+                        )}
                         <button
-                          onClick={() => onToggleSlot(slot.id)}
-                          className={`px-2.5 py-1 text-xs font-medium rounded-md ${
+                          disabled={slotBusyId === slot.id}
+                          onClick={() => handleToggleSlotAction(slot)}
+                          className={`px-2.5 py-1 text-xs font-medium rounded-md disabled:opacity-50 ${
                             slot.active
                               ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
                               : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
                           }`}
                         >
-                          {slot.active ? 'Enabled' : 'Paused'}
+                          {slot.active ? 'Enabled' : 'Disabled'}
                         </button>
                       </td>
                     </tr>
@@ -663,6 +1015,9 @@ export function AutomationCenterView({
   const [toggleBusy, setToggleBusy] = useState(false);
   const [confirmResume, setConfirmResume] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
+  const [campaignDayTab, setCampaignDayTab] = useState<'today' | 'tomorrow'>('tomorrow');
+  const [campaignBusy, setCampaignBusy] = useState<string | null>(null);
+  const [campaignFeedback, setCampaignFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   const liveWorkspaceQuery = useQuery({
     queryKey: ['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId],
@@ -676,8 +1031,15 @@ export function AutomationCenterView({
     enabled: isLive,
   });
 
+  const liveCampaignQuery = useQuery({
+    queryKey: ['daily-campaign', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchDailyCampaign(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const wsRecord = liveWorkspaceQuery.data ?? null;
-  const safeguards = wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
+  const safeguards =
+    liveCampaignQuery.data?.safeguards ?? wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
   const role = wsRecord?.role ?? workspace.role ?? null;
   const isAdminOrOwner = role === 'owner' || role === 'admin';
   const effectivePause = wsRecord ? wsRecord.global_pause : workspace.globalPause;
@@ -731,12 +1093,15 @@ export function AutomationCenterView({
         }
       );
       queryClient.setQueryData(['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId], updated);
-      await queryClient.invalidateQueries({ queryKey: ['integrations-status'] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['integrations-status'] }),
+        queryClient.invalidateQueries({ queryKey: ['daily-campaign'] }),
+      ]);
       onWorkspaceSynced?.(updated);
       setConfirmResume(false);
       onNotify?.(
         nextPause
-          ? 'Workspace global pause enabled.'
+          ? 'Emergency Pause enabled: all scheduled live & automated runs halted.'
           : updated.publishing_safeguards.live_publishing_allowed
             ? 'Workspace resumed. Explicit live scheduling is now permitted.'
             : 'Workspace resumed (remaining gates keep publishing in DRY_RUN).'
@@ -748,42 +1113,116 @@ export function AutomationCenterView({
     }
   };
 
+  const handleRunPreparation = async (target: 'today' | 'tomorrow') => {
+    if (!isLive || !liveWorkspaceId) return;
+    setCampaignBusy(`prepare-${target}`);
+    setCampaignFeedback(null);
+    try {
+      const res = await runDailyPreparation(workspace.apiBaseUrl, liveWorkspaceId, target);
+      queryClient.setQueryData(['daily-campaign', workspace.apiBaseUrl, liveWorkspaceId], res.campaign);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+      ]);
+      const planned = Number((res.preparation as { planned_count?: number }).planned_count ?? 0);
+      const reason = String((res.preparation as { reason?: string }).reason || '');
+      const msg =
+        planned > 0
+          ? `Prepared ${planned} post(s) for ${target.toUpperCase()} IST in Content Review (captions + renders queued).`
+          : reason || `No additional unscheduled IST slots to prepare for ${target}.`;
+      setCampaignDayTab(target);
+      setCampaignFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setCampaignFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Daily campaign preparation failed.',
+      });
+    } finally {
+      setCampaignBusy(null);
+    }
+  };
+
+  const handleSendDailyReport = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setCampaignBusy('report');
+    setCampaignFeedback(null);
+    try {
+      const res = await sendDailyCampaignReport(workspace.apiBaseUrl, liveWorkspaceId, true);
+      queryClient.setQueryData(['daily-campaign', workspace.apiBaseUrl, liveWorkspaceId], res.campaign);
+      const delivered = Boolean((res.report as { delivered_telegram?: boolean }).delivered_telegram);
+      const msg = delivered
+        ? '22:00 IST Daily Performance Report sent to Telegram.'
+        : '22:00 IST Daily Performance Report compiled (Telegram delivery skipped or unconfigured).';
+      setCampaignFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setCampaignFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to send daily report.',
+      });
+    } finally {
+      setCampaignBusy(null);
+    }
+  };
+
+  const campaignData: DailyCampaignStatusResponse | null = liveCampaignQuery.data ?? null;
+  const activePlan =
+    campaignData && (campaignDayTab === 'today' ? campaignData.today : campaignData.tomorrow);
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Automation Center"
-        subtitle="Visual 9-stage pipeline, daily quotas, media-rights enforcement, and server-side publishing safeguards."
+        subtitle="Daily Campaign Planner (6 images + 2 music-only Reels IST), advance preparation, human review gate, and 22:00 IST Telegram reporting."
         action={
-          isLive && !isAdminOrOwner ? (
-            <span className="text-xs font-mono text-slate-400">
-              {effectivePause ? 'Paused (owner/admin control)' : 'Active (owner/admin control)'}
-            </span>
-          ) : effectivePause ? (
-            <button
-              disabled={toggleBusy}
-              onClick={() => {
-                if (isLive) {
-                  setConfirmResume(true);
-                  setControlError(null);
-                } else {
-                  onUpdateWorkspace({ globalPause: false });
-                }
-              }}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              Resume Workspace Queue
-            </button>
-          ) : (
-            <button
-              disabled={toggleBusy}
-              onClick={() => handleToggleGlobalPause(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-amber-600 hover:bg-amber-500 disabled:opacity-50"
-            >
-              <Pause className="w-3.5 h-3.5" />
-              Pause All Automation
-            </button>
-          )
+          <div className="flex items-center gap-2 flex-wrap">
+            {isLive && (
+              <button
+                disabled={campaignBusy !== null}
+                onClick={() => handleRunPreparation(campaignDayTab)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 whitespace-nowrap"
+              >
+                {campaignBusy?.startsWith('prepare-') ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                Run Daily Preparation
+              </button>
+            )}
+            {isLive && !isAdminOrOwner ? (
+              <span className="text-xs font-mono text-slate-400">
+                {effectivePause ? 'Paused (owner/admin control)' : 'Active (owner/admin control)'}
+              </span>
+            ) : effectivePause ? (
+              <button
+                disabled={toggleBusy}
+                onClick={() => {
+                  if (isLive) {
+                    setConfirmResume(true);
+                    setControlError(null);
+                  } else {
+                    onUpdateWorkspace({ globalPause: false });
+                  }
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-blue-600 hover:bg-blue-500 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                Resume Workspace Queue
+              </button>
+            ) : (
+              <button
+                disabled={toggleBusy}
+                onClick={() => handleToggleGlobalPause(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg text-white whitespace-nowrap bg-rose-600 hover:bg-rose-500 disabled:opacity-50"
+              >
+                <Pause className="w-3.5 h-3.5" />
+                Emergency Pause
+              </button>
+            )}
+          </div>
         }
       />
 
@@ -812,8 +1251,246 @@ export function AutomationCenterView({
         </div>
       )}
 
-      {controlError && (
-        <ErrorBanner message={controlError} />
+      {controlError && <ErrorBanner message={controlError} />}
+
+      {campaignFeedback && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+            campaignFeedback.tone === 'ok'
+              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          <span>{campaignFeedback.text}</span>
+          <button onClick={() => setCampaignFeedback(null)} className="underline shrink-0">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Daily Campaign Planner (Today & Tomorrow IST) */}
+      {isLive && (
+        <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold">Daily Campaign Plan (IST)</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Selects up to {campaignData?.quotas.max_images_per_day ?? workspace.maxImagesPerDay} verified images &{' '}
+                {campaignData?.quotas.max_reels_per_day ?? workspace.maxReelsPerDay} music-only Reels without repeating products or auto-approving drafts.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800">
+                {(['today', 'tomorrow'] as const).map((dayKey) => {
+                  const plan = campaignData ? campaignData[dayKey] : null;
+                  return (
+                    <button
+                      key={dayKey}
+                      onClick={() => setCampaignDayTab(dayKey)}
+                      className={`px-3 py-1 text-xs font-semibold rounded-md capitalize ${
+                        campaignDayTab === dayKey
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {dayKey} ({plan?.counts.total ?? 0})
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={campaignBusy !== null}
+                onClick={() => handleRunPreparation('today')}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                Prepare Today
+              </button>
+              <button
+                type="button"
+                disabled={campaignBusy !== null}
+                onClick={() => handleRunPreparation('tomorrow')}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50"
+              >
+                Prepare Tomorrow
+              </button>
+              {isAdminOrOwner && (
+                <button
+                  type="button"
+                  disabled={campaignBusy !== null}
+                  onClick={handleSendDailyReport}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-500/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50"
+                >
+                  <Send className="w-3 h-3" />
+                  Send 22:00 IST Report
+                </button>
+              )}
+            </div>
+          </div>
+
+          {activePlan && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">IST Date</p>
+                  <p className="font-mono font-semibold mt-0.5">{activePlan.date_ist}</p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">Images / Reels</p>
+                  <p className="font-mono font-semibold mt-0.5">
+                    {activePlan.counts.images} img · {activePlan.counts.reels} reel
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">Rendered Media</p>
+                  <p className="font-mono font-semibold mt-0.5 text-blue-600 dark:text-blue-400">
+                    {activePlan.counts.rendered} / {activePlan.counts.total}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">Awaiting Review</p>
+                  <p className="font-mono font-semibold mt-0.5 text-amber-600 dark:text-amber-400">
+                    {activePlan.counts.awaiting_review}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">Approved / Live</p>
+                  <p className="font-mono font-semibold mt-0.5 text-emerald-600 dark:text-emerald-400">
+                    {activePlan.counts.approved} / {activePlan.counts.published_live} live
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                  <p className="text-slate-500">Skipped</p>
+                  <p className="font-mono font-semibold mt-0.5 text-slate-600 dark:text-slate-300">
+                    {activePlan.counts.skipped}
+                  </p>
+                </div>
+              </div>
+
+              {activePlan.posts.length === 0 ? (
+                <div className="p-5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-3">
+                  <span>
+                    No campaign posts prepared yet for {activePlan.date_ist} IST. Click{' '}
+                    <b>Run Daily Preparation</b> to select eligible products, generate EN/TA Gemini captions, and queue image &amp; music-only Reel renders.
+                  </span>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200/80 dark:border-slate-800 rounded-xl">
+                  <table className="w-full text-xs">
+                    <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                      <tr>
+                        <th className="text-left font-medium px-4 py-2.5">IST Slot</th>
+                        <th className="text-left font-medium px-3 py-2.5">Product</th>
+                        <th className="text-left font-medium px-3 py-2.5">Creative</th>
+                        <th className="text-left font-medium px-3 py-2.5">Render</th>
+                        <th className="text-left font-medium px-3 py-2.5">Approval</th>
+                        <th className="text-left font-medium px-4 py-2.5">Execution / Permalink</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+                      {activePlan.posts.map((item: CampaignPostItem) => (
+                        <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/25">
+                          <td className="px-4 py-2.5 font-mono tabular-nums whitespace-nowrap">
+                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                              {item.time_ist} IST
+                            </span>
+                            <div className="text-[10px] text-slate-400 uppercase">
+                              {item.content_kind} · {item.draft_language}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 max-w-[240px]">
+                            <p className="font-medium truncate text-slate-900 dark:text-slate-100">
+                              {item.product_title}
+                            </p>
+                            <p className="text-[10px] text-slate-500 truncate">
+                              {item.merchant}
+                              {item.public_price_display ? ` · ${item.public_price_display}` : ''}
+                            </p>
+                          </td>
+                          <td className="px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                            {item.content_kind === 'reel' ? (
+                              <div>
+                                <span className="font-medium text-violet-600 dark:text-violet-400">
+                                  Music-only Reel
+                                </span>
+                                <div className="text-[10px] text-slate-400 truncate max-w-[180px]">
+                                  {item.animation_style || 'showcase'} · {item.music_track_title || 'original track'}
+                                </div>
+                              </div>
+                            ) : (
+                              <div>
+                                <span className="font-medium text-blue-600 dark:text-blue-400">
+                                  Image Template
+                                </span>
+                                <div className="text-[10px] text-slate-400">
+                                  {item.template_preset || 'varied preset'}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            {item.media_asset?.storage_url ? (
+                              <a
+                                href={item.media_asset.storage_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium hover:underline"
+                              >
+                                Ready
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <span className="font-mono text-[11px] text-slate-500 capitalize">
+                                {item.render_status} ({item.render_progress_pct}%)
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <span
+                              className={`font-semibold capitalize ${
+                                item.draft_status === 'approved'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : item.draft_status === 'rejected'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                              }`}
+                            >
+                              {item.draft_status.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            {item.published_url ? (
+                              <a
+                                href={item.published_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+                              >
+                                View Instagram Post
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ) : (
+                              <div className="text-[11px]">
+                                <span className="font-medium capitalize">{item.status}</span>
+                                <span className="ml-1.5 font-mono text-[10px] text-slate-400">
+                                  {item.is_dry_run
+                                    ? 'DRY_RUN'
+                                    : item.live_publish_confirmed
+                                      ? 'Live confirmed'
+                                      : 'Confirm needed'}
+                                </span>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </section>
       )}
 
       {/* 9-stage pipeline visualizer */}
@@ -973,6 +1650,81 @@ export function AutomationCenterView({
           </p>
         </div>
       </div>
+
+      {/* Real Publishing History & Last 22:00 IST Telegram Report */}
+      {isLive && campaignData && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-semibold">Recent Live Publishing History</h3>
+            {campaignData.publishing_history.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                No live Instagram posts published yet. Synthetic DRY_RUN post IDs are never recorded.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/60 text-xs">
+                {campaignData.publishing_history.slice(0, 8).map((pub) => (
+                  <div key={pub.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">{pub.product_title}</p>
+                      <p className="text-[10px] font-mono text-slate-400">
+                        {formatIst(pub.published_at)} · {pub.content_kind.toUpperCase()} · {pub.platform_post_id}
+                      </p>
+                    </div>
+                    {pub.published_url && (
+                      <a
+                        href={pub.published_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium shrink-0 hover:underline"
+                      >
+                        Permalink
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">Latest 22:00 IST Telegram Report</h3>
+              <span className="text-[11px] font-mono text-slate-400">
+                {campaignData.telegram.ready ? 'Telegram Ready' : 'Telegram Not Configured'}
+              </span>
+            </div>
+            {campaignData.last_daily_report ? (
+              <div className="space-y-2 text-xs">
+                <p className="text-slate-500 dark:text-slate-400">
+                  Date: <span className="font-mono font-semibold">{campaignData.last_daily_report.period_end}</span>
+                  {campaignData.last_daily_report.sent_at
+                    ? ` · Delivered ${formatIst(campaignData.last_daily_report.sent_at)}`
+                    : ' · Compiled locally'}
+                </p>
+                <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A]">
+                    Live Posts: {String(campaignData.last_daily_report.summary.live_published_count ?? 0)}
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A]">
+                    DRY_RUN Sims: {String(campaignData.last_daily_report.summary.dry_run_simulated_count ?? 0)}
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A]">
+                    Outbound Clicks: {String(campaignData.last_daily_report.summary.outbound_clicks_local ?? 0)}
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A]">
+                    Confirmed INR: ₹{String(campaignData.last_daily_report.summary.confirmed_commissions_inr ?? '0.00')}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                No 22:00 IST report has been generated yet. Automated Cloudflare ticks send this daily at 22:00 IST.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1024,6 +1776,12 @@ export function PublishingQueueView({
   const [scheduleDraftTarget, setScheduleDraftTarget] = useState<ContentDraft | null>(null);
   const [dryRunBusyId, setDryRunBusyId] = useState<string | null>(null);
   const [cancelBusyId, setCancelBusyId] = useState<string | null>(null);
+  const [selectedDraftIds, setSelectedDraftIds] = useState<string[]>([]);
+  const [bulkPreviewOpen, setBulkPreviewOpen] = useState(false);
+  const [bulkActionMode, setBulkActionMode] = useState<'approve' | 'reject' | 'request_changes' | null>(null);
+  const [bulkNote, setBulkNote] = useState('');
+  const [bulkConfirmLive, setBulkConfirmLive] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
 
   // Automation Jobs tab state
   const [search, setSearch] = useState('');
@@ -1038,6 +1796,12 @@ export function PublishingQueueView({
   );
 
   // Real authenticated queries when connected to Django
+  const liveWorkspaceQuery = useQuery({
+    queryKey: ['workspace-detail', apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchWorkspaceDetail(apiBaseUrl!, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const liveJobsQuery = useQuery({
     queryKey: ['workspace-render-jobs', apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchAutomationJobs(apiBaseUrl!, liveWorkspaceId!),
@@ -1067,12 +1831,16 @@ export function PublishingQueueView({
     enabled: isLive,
   });
 
+  const safeguards = liveWorkspaceQuery.data?.publishing_safeguards ?? null;
+  const effectiveLivePermitted = safeguards ? safeguards.live_publishing_allowed : !dryRun;
+
   const invalidateAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
       queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
       queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
       queryClient.invalidateQueries({ queryKey: ['dashboard-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['daily-campaign'] }),
     ]);
   };
 
@@ -1203,6 +1971,66 @@ export function PublishingQueueView({
     }
   };
 
+  const toggleSelectDraft = (id: string) => {
+    setSelectedDraftIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const selectedDrafts = useMemo(
+    () => reviewDrafts.filter((d) => selectedDraftIds.includes(d.id)),
+    [reviewDrafts, selectedDraftIds]
+  );
+
+  const handleBulkReviewSubmit = async (
+    actionName: 'approve' | 'reject' | 'request_changes',
+    noteValue = bulkNote,
+    confirmLive = bulkConfirmLive
+  ) => {
+    if (!isLive || !apiBaseUrl || !liveWorkspaceId || selectedDraftIds.length === 0) return;
+    if ((actionName === 'reject' || actionName === 'request_changes') && !noteValue.trim()) {
+      setActionFeedback({
+        tone: 'err',
+        text: 'Provide review feedback notes before bulk rejecting or requesting changes.',
+      });
+      return;
+    }
+    setBulkBusy(true);
+    setActionFeedback(null);
+    try {
+      const res = await bulkReviewDrafts(apiBaseUrl, {
+        workspace: liveWorkspaceId,
+        draft_ids: selectedDraftIds,
+        action: actionName,
+        note: noteValue.trim() || undefined,
+        confirm_live_publish: actionName === 'approve' ? Boolean(confirmLive && effectiveLivePermitted) : false,
+      });
+      await invalidateAll();
+      setSelectedDraftIds([]);
+      setBulkActionMode(null);
+      setBulkPreviewOpen(false);
+      setBulkNote('');
+      setBulkConfirmLive(false);
+      const errSuffix = res.errors.length ? ` (${res.errors.length} skipped)` : '';
+      const modeSuffix =
+        actionName === 'approve'
+          ? confirmLive && effectiveLivePermitted
+            ? ' Live publishing confirmed for campaign slots.'
+            : ' Safe DRY_RUN default retained for campaign slots.'
+          : '';
+      const msg = `Bulk ${actionName.replace('_', ' ')} updated ${res.updated_count} draft(s)${errSuffix}.${modeSuffix}`;
+      setActionFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setActionFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Bulk review request failed.',
+      });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const retryMutation = useMutation({
     mutationFn: (id: string) => retryAutomationJob(apiBaseUrl!, id),
     onSuccess: () => {
@@ -1330,11 +2158,15 @@ export function PublishingQueueView({
         }
         action={
           <div className="flex items-center gap-2">
-            {dryRun && (
-              <span className="text-xs font-mono text-amber-600 dark:text-amber-400 whitespace-nowrap">
-                DRY_RUN=true
-              </span>
-            )}
+            <span
+              className={`text-xs font-mono whitespace-nowrap ${
+                effectiveLivePermitted
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {effectiveLivePermitted ? 'LIVE PERMITTED' : 'DRY_RUN ACTIVE'}
+            </span>
             {isLive && (
               <button
                 onClick={() => invalidateAll()}
@@ -1450,10 +2282,148 @@ export function PublishingQueueView({
                 </button>
               ))}
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Owner/Admin role required to approve, request changes, or reject drafts.
-            </p>
+            <div className="flex items-center gap-2">
+              {isLive && filteredReviewDrafts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const visibleIds = filteredReviewDrafts.map((d) => d.id);
+                    const allSelected = visibleIds.every((id) => selectedDraftIds.includes(id));
+                    setSelectedDraftIds(allSelected ? [] : visibleIds);
+                  }}
+                  className="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {filteredReviewDrafts.every((d) => selectedDraftIds.includes(d.id))
+                    ? 'Deselect Visible'
+                    : 'Select All Visible'}
+                </button>
+              )}
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Owner/Admin role required to approve, request changes, or reject drafts.
+              </p>
+            </div>
           </div>
+
+          {isLive && selectedDrafts.length > 0 && (
+            <div className="p-3.5 rounded-xl border border-emerald-500/35 bg-emerald-500/8 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <span className="font-semibold text-emerald-800 dark:text-emerald-200">
+                {selectedDrafts.length} draft{selectedDrafts.length === 1 ? '' : 's'} selected
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBulkPreviewOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-medium rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Bulk Preview
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setBulkConfirmLive(false);
+                    setBulkNote('');
+                    setBulkActionMode('approve');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  Bulk Approve
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setBulkNote('');
+                    setBulkActionMode('request_changes');
+                  }}
+                  className="px-3 py-1.5 font-medium rounded-lg border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
+                >
+                  Bulk Request Changes
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    setBulkNote('');
+                    setBulkActionMode('reject');
+                  }}
+                  className="px-3 py-1.5 font-medium rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-50"
+                >
+                  Bulk Reject
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDraftIds([])}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 underline"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          {isLive && bulkActionMode && selectedDrafts.length > 0 && (
+            <div className="p-4 rounded-xl border border-blue-500/35 bg-blue-500/5 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <p className="font-semibold text-slate-900 dark:text-slate-100 capitalize">
+                  Confirm Bulk {bulkActionMode.replace('_', ' ')} ({selectedDrafts.length} draft
+                  {selectedDrafts.length === 1 ? '' : 's'})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setBulkActionMode(null)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+              </div>
+              <textarea
+                rows={2}
+                value={bulkNote}
+                onChange={(e) => setBulkNote(e.target.value)}
+                placeholder={
+                  bulkActionMode === 'approve'
+                    ? 'Optional approval note...'
+                    : 'Required feedback explaining why changes or rejection are needed...'
+                }
+                className="w-full px-3 py-2 rounded-lg bg-white dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+              />
+              {bulkActionMode === 'approve' && effectiveLivePermitted && (
+                <label className="flex items-start gap-2.5 p-3 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkConfirmLive}
+                    onChange={(e) => setBulkConfirmLive(e.target.checked)}
+                    className="mt-0.5 accent-emerald-600"
+                  />
+                  <span>
+                    Confirm <b>explicit live publishing</b> for any daily campaign posts linked to these drafts. Leave unchecked to keep the safe <b>DRY_RUN</b> default.
+                  </span>
+                </label>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    bulkBusy ||
+                    ((bulkActionMode === 'reject' || bulkActionMode === 'request_changes') && !bulkNote.trim())
+                  }
+                  onClick={() => handleBulkReviewSubmit(bulkActionMode)}
+                  className={`px-4 py-1.5 font-semibold rounded-lg text-white disabled:opacity-50 ${
+                    bulkActionMode === 'reject'
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : bulkActionMode === 'request_changes'
+                        ? 'bg-amber-600 hover:bg-amber-500'
+                        : 'bg-emerald-600 hover:bg-emerald-500'
+                  }`}
+                >
+                  {bulkBusy ? 'Processing...' : `Apply to ${selectedDrafts.length} Draft(s)`}
+                </button>
+              </div>
+            </div>
+          )}
 
           {isLive && liveDraftsQuery.isLoading ? (
             <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-xs text-slate-500">
@@ -1477,12 +2447,26 @@ export function PublishingQueueView({
                 const asset = draft.mediaAssetDetail;
                 const isBusy = reviewBusyId === draft.id;
                 const showNoteBox = noteAction?.draftId === draft.id;
+                const isChecked = selectedDraftIds.includes(draft.id);
                 return (
                   <div
                     key={draft.id}
-                    className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 flex flex-col gap-4"
+                    className={`bg-white dark:bg-[#0C1527] border rounded-xl p-5 flex flex-col gap-4 transition-colors ${
+                      isChecked
+                        ? 'border-emerald-500/60 ring-1 ring-emerald-500/20'
+                        : 'border-slate-200/90 dark:border-slate-800/80'
+                    }`}
                   >
                     <div className="flex items-start gap-4">
+                      {isLive && (
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectDraft(draft.id)}
+                          aria-label={`Select draft for ${draft.productTitle}`}
+                          className="mt-1 w-4 h-4 accent-emerald-600 shrink-0 cursor-pointer"
+                        />
+                      )}
                       {asset?.storage_url ? (
                         asset.asset_type === 'video' ? (
                           <video
@@ -1513,6 +2497,9 @@ export function PublishingQueueView({
                             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                               {draft.language.toUpperCase()} · {formatIst(draft.updatedAt || draft.createdAt)}
                               {asset ? ` · ${asset.asset_type.toUpperCase()} ${asset.width || '?'}×${asset.height || '?'}` : ''}
+                              {draft.reviewMetadata?.campaign_date_ist
+                                ? ` · Campaign ${draft.reviewMetadata.campaign_date_ist} ${draft.reviewMetadata.campaign_time_ist || ''} IST`
+                                : ''}
                             </p>
                           </div>
                           <span
@@ -2396,6 +3383,113 @@ export function PublishingQueueView({
           setActiveTab('scheduled');
         }}
       />
+
+      {/* Bulk Preview & Review Drawer */}
+      <Drawer
+        open={bulkPreviewOpen && selectedDrafts.length > 0}
+        onClose={() => setBulkPreviewOpen(false)}
+        title={`Bulk Preview (${selectedDrafts.length} Draft${selectedDrafts.length === 1 ? '' : 's'})`}
+        subtitle="Inspect captions, affiliate disclosures, Tamil verification, and rendered media assets before bulk approving."
+        footer={
+          <div className="space-y-3 w-full">
+            {effectiveLivePermitted && (
+              <label className="flex items-start gap-2 text-xs p-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bulkConfirmLive}
+                  onChange={(e) => setBulkConfirmLive(e.target.checked)}
+                  className="mt-0.5 accent-emerald-600"
+                />
+                <span>
+                  Confirm explicit live publishing for linked campaign posts (unchecked keeps DRY_RUN safe default).
+                </span>
+              </label>
+            )}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={() => handleBulkReviewSubmit('approve', '', bulkConfirmLive)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {bulkBusy ? 'Approving...' : `Approve All (${selectedDrafts.length})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkPreviewOpen(false);
+                  setBulkActionMode('request_changes');
+                }}
+                className="px-3 py-2 text-xs font-medium rounded-lg border border-amber-500/40 text-amber-700 dark:text-amber-300"
+              >
+                Request Changes
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkPreviewOpen(false);
+                  setBulkActionMode('reject');
+                }}
+                className="px-3 py-2 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400"
+              >
+                Reject Selected
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          {selectedDrafts.map((draft) => {
+            const asset = draft.mediaAssetDetail;
+            return (
+              <div
+                key={draft.id}
+                className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/70 dark:bg-[#060D1A]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold">{draft.productTitle}</p>
+                    <p className="text-[11px] font-mono text-slate-400">
+                      {draft.language.toUpperCase()} · {draft.status.replace(/_/g, ' ')}
+                      {draft.reviewMetadata?.campaign_time_ist
+                        ? ` · ${draft.reviewMetadata.campaign_time_ist} IST`
+                        : ''}
+                    </p>
+                  </div>
+                  {draft.language === 'ta' && (
+                    <span
+                      className={`text-[11px] font-medium ${
+                        draft.validationPassed ? 'text-emerald-500' : 'text-rose-500'
+                      }`}
+                    >
+                      {draft.validationPassed ? 'Tamil verified' : 'Tamil issues'}
+                    </span>
+                  )}
+                </div>
+                {asset?.storage_url && (
+                  asset.asset_type === 'video' ? (
+                    <video
+                      src={asset.storage_url}
+                      controls
+                      className="w-full max-h-[260px] rounded-lg bg-black border border-slate-200 dark:border-slate-800"
+                    />
+                  ) : (
+                    <SafeImage
+                      src={asset.storage_url}
+                      alt={draft.productTitle}
+                      className="w-full max-h-[260px] object-contain rounded-lg border border-slate-200 dark:border-slate-800"
+                    />
+                  )
+                )}
+                <p className="text-xs font-tamil whitespace-pre-wrap text-slate-700 dark:text-slate-300 leading-relaxed">
+                  {draft.shortCaption || draft.reelNarration}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </Drawer>
     </div>
   );
 }

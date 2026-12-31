@@ -3,8 +3,10 @@
 
 import type {
   AutomationJobRecord,
+  BulkReviewResponse,
   CloudinaryTestResponse,
   ContentDraft,
+  DailyCampaignStatusResponse,
   DashboardSummaryResponse,
   DjangoWorkspaceSummary,
   IntegrationsStatusResponse,
@@ -15,6 +17,7 @@ import type {
   Product,
   ProductMediaItem,
   PublishingSafeguards,
+  PublishingSlot,
   ScheduledPostRecord,
   SocialConnectionInfo,
   TelegramTestResponse,
@@ -727,17 +730,34 @@ export async function submitDraftForReview(
 export async function approveWorkspaceDraft(
   baseUrl: string,
   draftId: string,
-  note = ''
+  note = '',
+  confirmLivePublish = false
 ): Promise<ContentDraft> {
   const raw = await apiRequest<RawDraft>(
     baseUrl,
     `/content/drafts/${encodeURIComponent(draftId)}/approve/`,
     {
       method: 'POST',
-      body: JSON.stringify({ note }),
+      body: JSON.stringify({ note, confirm_live_publish: confirmLivePublish }),
     }
   );
   return mapApiDraft(raw);
+}
+
+export async function bulkReviewDrafts(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    draft_ids: string[];
+    action: 'approve' | 'reject' | 'request_changes';
+    note?: string;
+    confirm_live_publish?: boolean;
+  }
+): Promise<BulkReviewResponse> {
+  return apiRequest<BulkReviewResponse>(baseUrl, '/content/drafts/bulk-review/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function rejectWorkspaceDraft(
@@ -1278,5 +1298,139 @@ export function buildCloudinaryDownloadUrl(url: string, filename?: string): stri
   } catch {
     return null;
   }
+}
+
+interface RawPublishingSlot {
+  id: string;
+  workspace: string;
+  time_ist: string;
+  label: string;
+  content_kind: 'image' | 'reel' | 'report';
+  language: 'en' | 'ta';
+  is_active: boolean;
+  prep_lead_minutes: number;
+}
+
+function mapApiSlot(raw: RawPublishingSlot): PublishingSlot {
+  return {
+    id: raw.id,
+    timeIst: String(raw.time_ist || '').slice(0, 5),
+    label: raw.label || '',
+    contentKind: raw.content_kind || 'image',
+    language: raw.language === 'ta' ? 'ta' : 'en',
+    active: Boolean(raw.is_active),
+    prepLeadMinutes: Number(raw.prep_lead_minutes || 35),
+  };
+}
+
+export async function fetchPublishingSlots(
+  baseUrl: string,
+  workspaceId: string
+): Promise<PublishingSlot[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  const payload = await apiRequest<RawPublishingSlot[] | PaginatedResponse<RawPublishingSlot>>(
+    baseUrl,
+    `/automation/slots/?${qs}`,
+    { method: 'GET' }
+  );
+  return unwrapList(payload).map(mapApiSlot);
+}
+
+export async function createPublishingSlot(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    time_ist: string;
+    label: string;
+    content_kind: 'image' | 'reel' | 'report';
+    language: 'en' | 'ta';
+    is_active: boolean;
+    prep_lead_minutes: number;
+  }
+): Promise<PublishingSlot> {
+  const raw = await apiRequest<RawPublishingSlot>(baseUrl, '/automation/slots/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return mapApiSlot(raw);
+}
+
+export async function updatePublishingSlot(
+  baseUrl: string,
+  slotId: string,
+  payload: Partial<{
+    time_ist: string;
+    label: string;
+    content_kind: 'image' | 'reel' | 'report';
+    language: 'en' | 'ta';
+    is_active: boolean;
+    prep_lead_minutes: number;
+  }>
+): Promise<PublishingSlot> {
+  const raw = await apiRequest<RawPublishingSlot>(
+    baseUrl,
+    `/automation/slots/${encodeURIComponent(slotId)}/`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }
+  );
+  return mapApiSlot(raw);
+}
+
+export async function deletePublishingSlot(baseUrl: string, slotId: string): Promise<void> {
+  await apiRequest<void>(baseUrl, `/automation/slots/${encodeURIComponent(slotId)}/`, {
+    method: 'DELETE',
+  });
+}
+
+export async function seedDefaultPublishingSlots(
+  baseUrl: string,
+  workspaceId: string,
+  syncDefaults = true
+): Promise<PublishingSlot[]> {
+  const raw = await apiRequest<RawPublishingSlot[]>(baseUrl, '/automation/slots/seed-default/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, sync_defaults: syncDefaults }),
+  });
+  return raw.map(mapApiSlot);
+}
+
+export function fetchDailyCampaign(
+  baseUrl: string,
+  workspaceId: string
+): Promise<DailyCampaignStatusResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<DailyCampaignStatusResponse>(baseUrl, `/automation/campaign/?${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function runDailyPreparation(
+  baseUrl: string,
+  workspaceId: string,
+  targetDateIst: 'today' | 'tomorrow' | string = 'tomorrow'
+): Promise<{
+  preparation: Record<string, unknown>;
+  campaign: DailyCampaignStatusResponse;
+}> {
+  return apiRequest(baseUrl, '/automation/campaign/prepare/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, target_date_ist: targetDateIst }),
+  });
+}
+
+export function sendDailyCampaignReport(
+  baseUrl: string,
+  workspaceId: string,
+  force = true
+): Promise<{
+  report: Record<string, unknown>;
+  campaign: DailyCampaignStatusResponse;
+}> {
+  return apiRequest(baseUrl, '/automation/campaign/daily-report/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, force }),
+  });
 }
 

@@ -127,6 +127,7 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         reviewed_by_email: str | None = None,
         reviewed_at: str | None = None,
         submitted_for_review_at: str | None = None,
+        live_publish_confirmed: bool | None = None,
     ) -> dict:
         meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
         if media_asset_id is not ...:
@@ -150,6 +151,8 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
             meta["reviewed_at"] = reviewed_at
         if submitted_for_review_at is not None:
             meta["submitted_for_review_at"] = submitted_for_review_at
+        if live_publish_confirmed is not None:
+            meta["live_publish_confirmed"] = bool(live_publish_confirmed)
         return meta
 
     def _validate_language_and_disclosure(self, workspace, language: str, caption: str, narration: str, disclosure: str):
@@ -413,6 +416,91 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         )
         return Response(ContentDraftSerializer(draft).data)
 
+    def _apply_approve_draft(self, draft, user, *, note: str = "", confirm_live_publish: bool = False):
+        from apps.automation.models import ScheduledPost
+        from apps.automation.queue import get_workspace_publishing_safeguards
+
+        safeguards = get_workspace_publishing_safeguards(draft.workspace)
+        live_confirmed = bool(confirm_live_publish and safeguards.get("live_publishing_allowed"))
+
+        draft.approval_status = ContentDraft.ApprovalStatus.APPROVED
+        draft.approved_by = user
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state=ContentDraft.ApprovalStatus.APPROVED,
+            review_note=note,
+            reviewed_by_email=getattr(user, "email", str(user)),
+            reviewed_at=timezone.now().isoformat(),
+            live_publish_confirmed=live_confirmed,
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+
+        # Keep DRY_RUN safe default if live publishing was NOT explicitly confirmed;
+        # NEVER convert existing is_dry_run=True posts to live!
+        if not live_confirmed:
+            ScheduledPost.objects.filter(
+                workspace=draft.workspace,
+                draft=draft,
+                idempotency_key__startswith="campaign:",
+                status__in=[
+                    ScheduledPost.Status.PLANNED,
+                    ScheduledPost.Status.PREPARING,
+                    ScheduledPost.Status.READY,
+                ],
+                is_dry_run=False,
+            ).update(is_dry_run=True, updated_at=timezone.now())
+
+        return draft
+
+    def _apply_reject_draft(self, draft, user, *, note: str):
+        from apps.automation.models import ScheduledPost
+        from apps.automation.queue import sync_cancelled_jobs_for_post
+
+        draft.approval_status = ContentDraft.ApprovalStatus.REJECTED
+        draft.approved_by = None
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state=ContentDraft.ApprovalStatus.REJECTED,
+            review_note=note,
+            reviewed_by_email=getattr(user, "email", str(user)),
+            reviewed_at=timezone.now().isoformat(),
+            live_publish_confirmed=False,
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+
+        # Cleanly skip any planned/pending daily campaign ScheduledPost tied to this rejected draft.
+        campaign_posts = ScheduledPost.objects.filter(
+            workspace=draft.workspace,
+            draft=draft,
+            idempotency_key__startswith="campaign:",
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+            ],
+        )
+        for post in campaign_posts:
+            reason = f"Skipped: campaign draft rejected ({note[:180]})."
+            post.status = ScheduledPost.Status.SKIPPED
+            post.skip_reason = reason[:300]
+            post.save(update_fields=["status", "skip_reason", "updated_at"])
+            sync_cancelled_jobs_for_post(post, reason=reason)
+        return draft
+
+    def _apply_request_changes_draft(self, draft, user, *, note: str):
+        draft.approval_status = ContentDraft.ApprovalStatus.DRAFT
+        draft.approved_by = None
+        draft.advantages_limitations = self._build_draft_metadata(
+            draft.advantages_limitations,
+            review_state="changes_requested",
+            review_note=note,
+            reviewed_by_email=getattr(user, "email", str(user)),
+            reviewed_at=timezone.now().isoformat(),
+            live_publish_confirmed=False,
+        )
+        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        return draft
+
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
         draft = self.get_object()
@@ -425,16 +513,9 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         note = str(request.data.get("note") or "").strip()[:600]
-        draft.approval_status = ContentDraft.ApprovalStatus.APPROVED
-        draft.approved_by = request.user
-        draft.advantages_limitations = self._build_draft_metadata(
-            draft.advantages_limitations,
-            review_state=ContentDraft.ApprovalStatus.APPROVED,
-            review_note=note,
-            reviewed_by_email=getattr(request.user, "email", str(request.user)),
-            reviewed_at=timezone.now().isoformat(),
-        )
-        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        raw_confirm = request.data.get("confirm_live_publish", False)
+        confirm_live = raw_confirm is True or str(raw_confirm).strip().lower() == "true"
+        self._apply_approve_draft(draft, request.user, note=note, confirm_live_publish=confirm_live)
         AuditLog.objects.create(
             workspace=draft.workspace,
             actor=request.user,
@@ -442,7 +523,7 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
             resource_type="ContentDraft",
             resource_id=str(draft.id),
             summary=f"Approved {draft.language.upper()} draft for scheduling.",
-            metadata={"note": note} if note else {},
+            metadata={"note": note, "confirm_live_publish": confirm_live} if (note or confirm_live) else {},
         )
         return Response(ContentDraftSerializer(draft).data)
 
@@ -458,16 +539,7 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
                 {"detail": "Provide a rejection reason so the editor knows what to fix."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        draft.approval_status = ContentDraft.ApprovalStatus.REJECTED
-        draft.approved_by = None
-        draft.advantages_limitations = self._build_draft_metadata(
-            draft.advantages_limitations,
-            review_state=ContentDraft.ApprovalStatus.REJECTED,
-            review_note=note,
-            reviewed_by_email=getattr(request.user, "email", str(request.user)),
-            reviewed_at=timezone.now().isoformat(),
-        )
-        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        self._apply_reject_draft(draft, request.user, note=note)
         AuditLog.objects.create(
             workspace=draft.workspace,
             actor=request.user,
@@ -491,16 +563,7 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
                 {"detail": "Provide requested changes feedback before returning this draft."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        draft.approval_status = ContentDraft.ApprovalStatus.DRAFT
-        draft.approved_by = None
-        draft.advantages_limitations = self._build_draft_metadata(
-            draft.advantages_limitations,
-            review_state="changes_requested",
-            review_note=note,
-            reviewed_by_email=getattr(request.user, "email", str(request.user)),
-            reviewed_at=timezone.now().isoformat(),
-        )
-        draft.save(update_fields=["approval_status", "approved_by", "advantages_limitations", "updated_at"])
+        self._apply_request_changes_draft(draft, request.user, note=note)
         AuditLog.objects.create(
             workspace=draft.workspace,
             actor=request.user,
@@ -511,6 +574,112 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
             metadata={"note": note},
         )
         return Response(ContentDraftSerializer(draft).data)
+
+    @action(detail=False, methods=["post"], url_path="bulk-review")
+    def bulk_review(self, request):
+        """Owner/admin bulk approve, reject, or request changes for workspace-scoped drafts."""
+        workspace_id = str(request.data.get("workspace") or "").strip()
+        if not workspace_id:
+            return Response({"detail": "workspace is required."}, status=status.HTTP_400_BAD_REQUEST)
+        perm_err = self._require_role(request, workspace_id, "admin", "bulk-review drafts")
+        if perm_err:
+            return perm_err
+
+        action_name = str(request.data.get("action") or "").strip().lower()
+        if action_name not in ("approve", "reject", "request_changes"):
+            return Response(
+                {"detail": "action must be one of approve, reject, request_changes."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_ids = request.data.get("draft_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response(
+                {"detail": "draft_ids must be a non-empty list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        draft_ids = [str(did).strip() for did in raw_ids if str(did).strip()]
+        if len(draft_ids) > 50:
+            return Response(
+                {"detail": "Select at most 50 drafts per bulk action."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        note = str(request.data.get("note") or "").strip()[:600]
+        if action_name in ("reject", "request_changes") and not note:
+            return Response(
+                {"detail": "Provide review feedback note when rejecting or requesting changes."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_confirm = request.data.get("confirm_live_publish", False)
+        confirm_live = raw_confirm is True or str(raw_confirm).strip().lower() == "true"
+
+        drafts_by_id = {
+            str(d.id): d
+            for d in ContentDraft.objects.filter(workspace_id=workspace_id, id__in=draft_ids).select_related(
+                "product", "workspace", "approved_by"
+            )
+        }
+        updated: list[ContentDraft] = []
+        errors: list[dict[str, str]] = []
+
+        for did in draft_ids:
+            draft = drafts_by_id.get(did)
+            if not draft:
+                errors.append({"draft_id": did, "error": "Draft not found in this workspace."})
+                continue
+            if action_name == "approve":
+                if draft.language == "ta" and not draft.script_validation_passed:
+                    errors.append({"draft_id": did, "error": "Tamil script validation failed."})
+                    continue
+                self._apply_approve_draft(
+                    draft,
+                    request.user,
+                    note=note,
+                    confirm_live_publish=confirm_live,
+                )
+            elif action_name == "reject":
+                self._apply_reject_draft(draft, request.user, note=note)
+            else:
+                self._apply_request_changes_draft(draft, request.user, note=note)
+            updated.append(draft)
+
+        if not updated and errors:
+            return Response(
+                {
+                    "ok": False,
+                    "action": action_name,
+                    "updated_count": 0,
+                    "errors": errors,
+                    "detail": errors[0]["error"],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        AuditLog.objects.create(
+            workspace_id=workspace_id,
+            actor=request.user,
+            action=f"content.draft.bulk_{action_name}",
+            resource_type="ContentDraft",
+            resource_id=",".join(str(d.id) for d in updated[:10]),
+            summary=f"Bulk {action_name} completed for {len(updated)} draft(s).",
+            metadata={
+                "action": action_name,
+                "updated_ids": [str(d.id) for d in updated],
+                "errors": errors,
+                "confirm_live_publish": confirm_live,
+            },
+        )
+        return Response(
+            {
+                "ok": True,
+                "action": action_name,
+                "updated_count": len(updated),
+                "errors": errors,
+                "drafts": ContentDraftSerializer(updated, many=True).data,
+            }
+        )
 
 
 class ValidateTamilView(APIView):

@@ -108,6 +108,14 @@ export interface DraftReviewMetadata {
   platform: string;
   content_type: string;
   tone: string;
+  live_publish_confirmed?: boolean;
+  tracked_storefront_url?: string;
+  template_preset?: string;
+  campaign_date_ist?: string;
+  campaign_time_ist?: string;
+  music_only?: boolean;
+  animation_style?: string;
+  music_track_title?: string;
 }
 
 export interface ContentDraft {
@@ -586,4 +594,107 @@ export interface MusicLibraryResponse {
   animation_styles: AnimationStyleOption[];
   builtin_tracks: MusicTrackRecord[];
   uploaded_tracks: MusicTrackRecord[];
+}
+
+export interface CampaignPostItem {
+  id: string;
+  product_id: string;
+  product_title: string;
+  merchant: string;
+  public_price_display?: string;
+  content_kind: 'image' | 'reel';
+  channel: string;
+  scheduled_for: string;
+  time_ist: string;
+  slot_id?: string | null;
+  slot_label?: string;
+  status: string;
+  skip_reason?: string;
+  is_dry_run: boolean;
+  is_campaign: boolean;
+  draft_id?: string | null;
+  draft_language: 'en' | 'ta';
+  draft_status: string;
+  draft_caption: string;
+  tracked_storefront_url?: string;
+  template_preset?: string;
+  music_only: boolean;
+  animation_style?: string;
+  music_track_title?: string;
+  live_publish_confirmed: boolean;
+  render_status: string;
+  render_progress_pct: number;
+  media_asset?: {
+    id: string;
+    asset_type: 'image' | 'video';
+    storage_url: string;
+    width?: number | null;
+    height?: number | null;
+  } | null;
+  published_url?: string | null;
+  platform_post_id?: string | null;
+  published_at?: string | null;
+}
+
+export interface CampaignDayPlan {
+  date_ist: string;
+  counts: {
+    total: number;
+    images: number;
+    reels: number;
+    rendered: number;
+    awaiting_review: number;
+    approved: number;
+    published_live: number;
+    skipped: number;
+  };
+  posts: CampaignPostItem[];
+}
+
+export interface DailyCampaignStatusResponse {
+  workspace_id: string;
+  now_ist: string;
+  safeguards: PublishingSafeguards;
+  telegram: TelegramIntegrationStatus;
+  quotas: {
+    max_images_per_day: number;
+    max_reels_per_day: number;
+    prep_lead_minutes: number;
+  };
+  slots: Array<{
+    id: string;
+    time_ist: string;
+    label: string;
+    content_kind: 'image' | 'reel' | 'report';
+    language: 'en' | 'ta';
+    is_active: boolean;
+    prep_lead_minutes: number;
+  }>;
+  today: CampaignDayPlan;
+  tomorrow: CampaignDayPlan;
+  publishing_history: Array<{
+    id: string;
+    product_id: string;
+    product_title: string;
+    channel: string;
+    content_kind: string;
+    platform_post_id: string;
+    published_url?: string | null;
+    published_at: string;
+    is_dry_run: boolean;
+  }>;
+  last_daily_report?: {
+    id: string;
+    period_end: string;
+    sent_at?: string | null;
+    summary: Record<string, unknown>;
+  } | null;
+}
+
+export interface BulkReviewResponse {
+  ok: boolean;
+  action: 'approve' | 'reject' | 'request_changes';
+  updated_count: number;
+  errors: Array<{ draft_id: string; error: string }>;
+  drafts: unknown[];
 }
