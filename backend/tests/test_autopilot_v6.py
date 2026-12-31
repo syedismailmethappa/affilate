@@ -1724,5 +1724,383 @@ def test_all_six_scheduling_outcomes_diagnostics_and_api_payload(autopilot_ctx):
     assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
 
 
+def test_completed_dry_run_post_retaining_ready_status_defers_distinct_newer_reel_without_republishing(autopilot_ctx):
+    """Completed DRY_RUN post (status=ready, DRY_RUN_SIMULATED) blocks only its own IST date and recovers distinct Reel to tomorrow."""
+    ws = autopilot_ctx["ws"]
+    net = autopilot_ctx["net"]
+    owner = autopilot_ctx["owner"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    after_dry_run_ist = datetime(2027, 1, 1, 1, 0, tzinfo=IST)
+    older_dt_ist = datetime(2027, 1, 1, 0, 33, tzinfo=IST)
+    completed_at_ist = datetime(2027, 1, 1, 0, 40, tzinfo=IST)
+
+    product = _create_verified_product(ws, net, asin="B09REALME1")
+    product.title = "realme Buds Wireless 3 ANC"
+    product.status = Product.Status.APPROVED
+    product.verified_at = older_dt_ist
+    product.save(update_fields=["title", "status", "verified_at"])
+
+    shared_draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=product,
+        language="en",
+        short_caption="realme Buds Wireless 3 ANC review and deal.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+
+    older_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/realme_older_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+    reel_slot = ws.publishing_slots.filter(content_kind="reel").order_by("time_ist").first()
+    older_post = ScheduledPost.objects.create(
+        workspace=ws,
+        product=product,
+        draft=shared_draft,
+        media_asset=older_reel,
+        slot=reel_slot,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=older_dt_ist,
+        prepare_after=older_dt_ist - timedelta(minutes=30),
+        status=ScheduledPost.Status.READY,
+        is_dry_run=True,
+        skip_reason="DRY_RUN_SIMULATED: Simulated dry-run completed at 00:40 IST.",
+        idempotency_key=f"campaign:{ws.id}:2027-01-01:{reel_slot.id}",
+    )
+    pub_job, _ = enqueue_job(
+        ws,
+        AutomationJob.JobType.PUBLISH_POST,
+        idempotency_key=f"publish_post:{older_post.id}",
+        scheduled_for=older_dt_ist,
+        payload={
+            "scheduled_post_id": str(older_post.id),
+            "product_id": str(product.id),
+            "simulated": True,
+            "dry_run": True,
+        },
+    )
+    pub_job.status = AutomationJob.Status.COMPLETED
+    pub_job.save(update_fields=["status"])
+    AutomationJob.objects.filter(id=pub_job.id).update(updated_at=completed_at_ist)
+
+    # Newer distinct completed Reel asset (different media_asset_id) still awaiting scheduling
+    newer_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/realme_newer_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=22.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "ambient_glow_2"},
+    )
+    render_job, _ = enqueue_job(
+        ws,
+        AutomationJob.JobType.RENDER_VIDEO,
+        idempotency_key=f"autopilot_v6_reel:{ws.id}:{product.id}:newer",
+        scheduled_for=completed_at_ist,
+        payload={
+            "autopilot_v6": True,
+            "scheduled_post_id": None,
+            "product_id": str(product.id),
+            "draft_id": str(shared_draft.id),
+            "media_asset_id": str(newer_reel.id),
+        },
+    )
+    render_job.status = AutomationJob.Status.COMPLETED
+    render_job.save(update_fields=["status"])
+
+    with (
+        patch("apps.automation.autopilot_v6.timezone.now", return_value=after_dry_run_ist),
+        patch("apps.automation.queue.timezone.now", return_value=after_dry_run_ist),
+    ):
+        pre_diag = diagnose_unscheduled_completed_creatives_v6(ws)
+        assert pre_diag["unscheduled_creatives_count"] == 1
+        assert pre_diag["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+        pre_item = pre_diag["unscheduled_creatives"][0]
+        assert pre_item["asset_id"] == str(newer_reel.id)
+        assert pre_item["blocking_dates"] == ["2027-01-01"]
+        assert pre_item["next_eligible_date_ist"] == "2027-01-02"
+
+        rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-neon-dryrun-conflict")
+
+    assert rec["evaluated_count"] == 1
+    assert rec["scheduled_count"] == 1
+    assert rec["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+    rec_item = rec["creatives"][0]
+    assert rec_item["asset_id"] == str(newer_reel.id)
+    assert rec_item["outcome"] == OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+    assert rec_item["blocking_dates"] == ["2027-01-01"]
+    assert rec_item["next_eligible_date_ist"] == "2027-01-02"
+
+    # Older completed DRY_RUN post & job are untouched and never republished
+    older_post.refresh_from_db()
+    assert older_post.status == ScheduledPost.Status.READY
+    assert older_post.media_asset_id == older_reel.id
+    assert older_post.skip_reason.startswith("DRY_RUN_SIMULATED:")
+    assert (
+        AutomationJob.objects.filter(
+            workspace=ws,
+            job_type=AutomationJob.JobType.PUBLISH_POST,
+            idempotency_key=f"publish_post:{older_post.id}",
+        ).count()
+        == 1
+    )
+
+    # Newer Reel asset was reused without rerendering and scheduled for tomorrow (2027-01-02)
+    assert AutomationJob.objects.filter(workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO).count() == 1
+    assert VideoProject.objects.filter(workspace=ws, product=product).count() == 0
+    new_post = ScheduledPost.objects.get(workspace=ws, media_asset=newer_reel)
+    assert new_post.id != older_post.id
+    assert new_post.status == ScheduledPost.Status.PLANNED
+    assert new_post.scheduled_for.astimezone(IST).date().isoformat() == "2027-01-02"
+
+    # AuditLog & API payload both record blocking_dates, next_eligible_date_ist, and final outcome
+    audit_log = AuditLog.objects.filter(workspace=ws, action=ACTION_V6_RECOVERY_EXECUTED).order_by("-created_at").first()
+    assert audit_log is not None
+    assert audit_log.metadata["creatives"][0]["blocking_dates"] == ["2027-01-01"]
+    assert audit_log.metadata["creatives"][0]["next_eligible_date_ist"] == "2027-01-02"
+    assert audit_log.metadata["creatives"][0]["outcome"] == OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+
+    client = APIClient()
+    client.force_authenticate(user=owner)
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=after_dry_run_ist):
+        status_resp = client.get(f"/api/v1/automation/autopilot-v6/?workspace={ws.id}")
+    assert status_resp.status_code == 200
+    last_rec = status_resp.json()["scheduling_diagnostics"]["last_recovery"]
+    assert last_rec["creatives"][0]["blocking_dates"] == ["2027-01-01"]
+    assert last_rec["creatives"][0]["next_eligible_date_ist"] == "2027-01-02"
+
+
+def test_historical_simulated_post_from_yesterday_allows_today_slot_for_distinct_reel(autopilot_ctx):
+    """A historical DRY_RUN_SIMULATED post (status=ready) from yesterday must not block today's open IST slot."""
+    ws = autopilot_ctx["ws"]
+    net = autopilot_ctx["net"]
+    owner = autopilot_ctx["owner"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    now_ist = datetime(2027, 1, 1, 9, 0, tzinfo=IST)
+    yesterday_dt_ist = datetime(2026, 12, 31, 19, 0, tzinfo=IST)
+
+    product = _create_verified_product(ws, net, asin="B09HISTDR1")
+    product.status = Product.Status.APPROVED
+    product.verified_at = yesterday_dt_ist
+    product.save(update_fields=["status", "verified_at"])
+
+    draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=product,
+        language="en",
+        short_caption="Historical simulated Reel test caption.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    old_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/yesterday_sim.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+    reel_slot = ws.publishing_slots.filter(content_kind="reel").order_by("time_ist").first()
+    old_post = ScheduledPost.objects.create(
+        workspace=ws,
+        product=product,
+        draft=draft,
+        media_asset=old_reel,
+        slot=reel_slot,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=yesterday_dt_ist,
+        prepare_after=yesterday_dt_ist - timedelta(minutes=30),
+        status=ScheduledPost.Status.READY,
+        is_dry_run=True,
+        skip_reason="DRY_RUN_SIMULATED: Completed dry-run yesterday.",
+        idempotency_key=f"campaign:{ws.id}:2026-12-31:{reel_slot.id}",
+    )
+
+    today_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/today_new_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=21.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "clean_groove_1"},
+    )
+
+    with (
+        patch("apps.automation.autopilot_v6.timezone.now", return_value=now_ist),
+        patch("apps.automation.queue.timezone.now", return_value=now_ist),
+    ):
+        rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-yesterday-dryrun")
+
+    assert rec["scheduled_count"] == 1
+    assert rec["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
+    assert rec["creatives"][0]["blocking_dates"] == []
+    assert rec["creatives"][0]["next_eligible_date_ist"] == "2027-01-01"
+
+    old_post.refresh_from_db()
+    assert old_post.media_asset_id == old_reel.id
+    assert old_post.status == ScheduledPost.Status.READY
+
+    new_post = ScheduledPost.objects.get(workspace=ws, media_asset=today_reel)
+    assert new_post.scheduled_for.astimezone(IST).date().isoformat() == "2027-01-01"
+    assert new_post.status == ScheduledPost.Status.PLANNED
+
+
+def test_stale_planned_posts_do_not_hijack_or_block_future_reel_recovery(autopilot_ctx):
+    """Stale PLANNED posts (yesterday or earlier today) are never hijacked for attachment and never halt 7-day search."""
+    ws = autopilot_ctx["ws"]
+    net = autopilot_ctx["net"]
+    owner = autopilot_ctx["owner"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    now_ist = datetime(2027, 1, 1, 1, 0, tzinfo=IST)
+    reel_slots = list(ws.publishing_slots.filter(content_kind="reel").order_by("time_ist"))
+    slot_primary = reel_slots[0]
+    slot_secondary = reel_slots[-1]
+
+    # Product A: stale PLANNED post from yesterday (2026-12-31) -> schedules onto today (2027-01-01)
+    p_a = _create_verified_product(ws, net, asin="B09STALEP1")
+    p_a.status = Product.Status.APPROVED
+    p_a.verified_at = now_ist - timedelta(days=1)
+    p_a.save(update_fields=["status", "verified_at"])
+    draft_a = ContentDraft.objects.create(
+        workspace=ws,
+        product=p_a,
+        language="en",
+        short_caption="Product A stale yesterday planned test.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    stale_yest_dt = datetime(2026, 12, 31, 19, 0, tzinfo=IST)
+    stale_yest_post = ScheduledPost.objects.create(
+        workspace=ws,
+        product=p_a,
+        draft=draft_a,
+        media_asset=None,
+        slot=slot_primary,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=stale_yest_dt,
+        prepare_after=stale_yest_dt - timedelta(minutes=30),
+        status=ScheduledPost.Status.PLANNED,
+        is_dry_run=True,
+        idempotency_key=f"campaign:{ws.id}:2026-12-31:{slot_primary.id}",
+    )
+    reel_a = MediaAsset.objects.create(
+        workspace=ws,
+        product=p_a,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/stale_a_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    # Product B: stale PLANNED post from earlier today (2027-01-01 00:33 IST) -> searches past today to 2027-01-02
+    p_b = _create_verified_product(ws, net, asin="B09STALEP2")
+    p_b.status = Product.Status.APPROVED
+    p_b.verified_at = now_ist - timedelta(hours=1)
+    p_b.save(update_fields=["status", "verified_at"])
+    draft_b = ContentDraft.objects.create(
+        workspace=ws,
+        product=p_b,
+        language="en",
+        short_caption="Product B stale earlier-today planned test.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    stale_today_dt = datetime(2027, 1, 1, 0, 33, tzinfo=IST)
+    stale_today_post = ScheduledPost.objects.create(
+        workspace=ws,
+        product=p_b,
+        draft=draft_b,
+        media_asset=None,
+        slot=slot_secondary,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=stale_today_dt,
+        prepare_after=stale_today_dt - timedelta(minutes=30),
+        status=ScheduledPost.Status.PLANNED,
+        is_dry_run=True,
+        idempotency_key=f"campaign:{ws.id}:2027-01-01:{slot_secondary.id}",
+    )
+    reel_b = MediaAsset.objects.create(
+        workspace=ws,
+        product=p_b,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/stale_b_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    with (
+        patch("apps.automation.autopilot_v6.timezone.now", return_value=now_ist),
+        patch("apps.automation.queue.timezone.now", return_value=now_ist),
+    ):
+        rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-stale-planned")
+
+    assert rec["evaluated_count"] == 2
+    assert rec["attached_posts"] == 0
+    assert rec["scheduled_count"] == 2
+
+    stale_yest_post.refresh_from_db()
+    stale_today_post.refresh_from_db()
+    assert stale_yest_post.media_asset_id is None
+    assert stale_today_post.media_asset_id is None
+
+    by_prod = {c["product_id"]: c for c in rec["creatives"]}
+    assert by_prod[str(p_a.id)]["outcome"] == OUTCOME_AUTOMATICALLY_SCHEDULED
+    assert by_prod[str(p_a.id)]["blocking_dates"] == []
+    assert by_prod[str(p_a.id)]["next_eligible_date_ist"] == "2027-01-01"
+
+    assert by_prod[str(p_b.id)]["outcome"] == OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+    assert by_prod[str(p_b.id)]["blocking_dates"] == ["2027-01-01"]
+    assert by_prod[str(p_b.id)]["next_eligible_date_ist"] == "2027-01-02"
+
+    post_a = ScheduledPost.objects.get(workspace=ws, media_asset=reel_a)
+    post_b = ScheduledPost.objects.get(workspace=ws, media_asset=reel_b)
+    assert post_a.scheduled_for.astimezone(IST).date().isoformat() == "2027-01-01"
+    assert post_b.scheduled_for.astimezone(IST).date().isoformat() == "2027-01-02"
+
+
 
 

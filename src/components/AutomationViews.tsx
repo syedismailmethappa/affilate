@@ -1721,16 +1721,24 @@ export function AutomationCenterView({
                   <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border border-slate-200/80 dark:border-slate-800/80 rounded-md bg-white dark:bg-[#0C1527] max-h-60 overflow-y-auto">
                     {displayItems.map((creative, idx) => {
                       const meta = getOutcomeMeta(creative.outcome);
-                      const nextDate = creative.candidate_next_date_ist || creative.date_ist;
+                      const nextDate =
+                        creative.next_eligible_date_ist ||
+                        creative.candidate_next_date_ist ||
+                        creative.date_ist;
                       const nextTime = creative.candidate_next_time_ist || creative.time_ist;
                       const dims =
                         creative.width && creative.height ? `${creative.width}×${creative.height}` : null;
                       const dur =
                         creative.duration_seconds != null ? `${Math.round(creative.duration_seconds)}s` : null;
+                      const blockedInfo =
+                        creative.blocking_dates && creative.blocking_dates.length > 0
+                          ? `Blocked ${creative.blocking_dates.join(', ')}`
+                          : null;
                       const metaParts = [
                         creative.content_kind.toUpperCase(),
                         dims,
                         dur,
+                        blockedInfo,
                         nextDate ? `Slot ${nextDate}${nextTime ? ` ${nextTime} IST` : ''}` : null,
                       ].filter(Boolean);
 

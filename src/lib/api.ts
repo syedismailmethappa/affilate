@@ -2330,6 +2330,8 @@ export interface AutopilotV6CreativeDiagnostic {
   reason: string;
   quality_gate_passed?: boolean;
   quality_errors?: string[];
+  blocking_dates?: string[];
+  next_eligible_date_ist?: string | null;
   candidate_next_date_ist?: string | null;
   candidate_next_time_ist?: string | null;
   scheduled_post_id?: string | null;

@@ -72,12 +72,14 @@ from .queue import (
     count_active_scheduled_posts,
     enqueue_job,
     find_duplicate_active_render_job,
+    get_cancelled_post_ids_for_workspace,
     get_workspace_publishing_safeguards,
     is_live_publishing_allowed,
     seed_default_schedule,
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+DRY_RUN_SIMULATED_PREFIX = "DRY_RUN_SIMULATED:"
 
 AUTOPILOT_V6_MODES = ("manual", "auto_dry_run", "autopilot_live")
 LIVE_AUTH_CONFIRM_PHRASE = "ENABLE LIVE AUTOPILOT"
@@ -1038,6 +1040,168 @@ def _build_unique_campaign_idempotency_key(
     return f"{base}:r{uuid.uuid4().hex[:8]}"
 
 
+def _completed_and_cancelled_post_ids(
+    workspace: Workspace,
+    post_ids: list[str],
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (completed_publish_job_post_ids, published_post_ids, cancelled_post_ids) for given ScheduledPosts."""
+    target_set = {str(pid) for pid in post_ids if pid}
+    if not target_set:
+        return set(), set(), set()
+
+    cancelled_ids = get_cancelled_post_ids_for_workspace(workspace, list(target_set))
+    published_post_ids = {
+        str(pid)
+        for pid in PublishedPost.objects.filter(
+            workspace=workspace,
+            scheduled_post_id__in=list(target_set),
+        ).values_list("scheduled_post_id", flat=True)
+        if pid
+    }
+
+    completed_publish_ids: set[str] = set()
+    completed_jobs = (
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type=AutomationJob.JobType.PUBLISH_POST,
+            status=AutomationJob.Status.COMPLETED,
+        )
+        .order_by("-updated_at")
+        .only("idempotency_key", "payload")[:250]
+    )
+    for cjob in completed_jobs:
+        payload = cjob.payload if isinstance(cjob.payload, dict) else {}
+        pid = payload.get("scheduled_post_id")
+        if not pid:
+            idem = str(cjob.idempotency_key or "")
+            if idem.startswith("publish_post:"):
+                pid = idem[len("publish_post:"):]
+        if pid and str(pid) in target_set:
+            completed_publish_ids.add(str(pid))
+
+    return completed_publish_ids, published_post_ids, cancelled_ids
+
+
+def _is_active_future_scheduled_post(
+    post: ScheduledPost,
+    *,
+    now_ist: datetime,
+    completed_publish_ids: set[str],
+    published_post_ids: set[str],
+    cancelled_ids: set[str],
+) -> bool:
+    """True only for genuinely pending/upcoming ScheduledPosts (not completed DRY_RUN, cancelled, or stale past)."""
+    if post.status not in (
+        ScheduledPost.Status.PLANNED,
+        ScheduledPost.Status.PREPARING,
+        ScheduledPost.Status.READY,
+        ScheduledPost.Status.PUBLISHING,
+    ):
+        return False
+
+    pid = str(post.id)
+    if pid in cancelled_ids or pid in published_post_ids or pid in completed_publish_ids:
+        return False
+
+    if bool(post.is_dry_run) and str(post.skip_reason or "").strip().startswith(DRY_RUN_SIMULATED_PREFIX):
+        return False
+
+    if not post.scheduled_for:
+        return False
+
+    sched_ist = post.scheduled_for.astimezone(IST)
+    if post.status == ScheduledPost.Status.PUBLISHING:
+        return sched_ist > (now_ist - timedelta(minutes=30))
+    return sched_ist > now_ist
+
+
+def _find_blocking_active_future_post(
+    workspace: Workspace,
+    product: Product,
+    content_kind: str,
+    *,
+    now_ist: datetime | None = None,
+) -> ScheduledPost | None:
+    """Return an active future ScheduledPost for (product, content_kind), ignoring completed DRY_RUN/stale rows."""
+    ref_ist = now_ist or _ist_now()
+    candidates = list(
+        ScheduledPost.objects.filter(
+            workspace=workspace,
+            product=product,
+            content_kind=content_kind,
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+                ScheduledPost.Status.PUBLISHING,
+            ],
+        ).order_by("scheduled_for")[:40]
+    )
+    if not candidates:
+        return None
+    completed_ids, published_ids, cancelled_ids = _completed_and_cancelled_post_ids(
+        workspace, [str(p.id) for p in candidates]
+    )
+    for cand in candidates:
+        if _is_active_future_scheduled_post(
+            cand,
+            now_ist=ref_ist,
+            completed_publish_ids=completed_ids,
+            published_post_ids=published_ids,
+            cancelled_ids=cancelled_ids,
+        ):
+            return cand
+    return None
+
+
+def _find_reusable_unattached_future_post(
+    workspace: Workspace,
+    product: Product,
+    content_kind: str,
+    *,
+    draft: ContentDraft | None = None,
+    now_ist: datetime | None = None,
+) -> ScheduledPost | None:
+    """Return an active future ScheduledPost lacking a media_asset (preferring exact draft match)."""
+    ref_ist = now_ist or _ist_now()
+    candidates = list(
+        ScheduledPost.objects.filter(
+            workspace=workspace,
+            product=product,
+            content_kind=content_kind,
+            media_asset__isnull=True,
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+            ],
+        ).order_by("scheduled_for")[:40]
+    )
+    if not candidates:
+        return None
+    completed_ids, published_ids, cancelled_ids = _completed_and_cancelled_post_ids(
+        workspace, [str(p.id) for p in candidates]
+    )
+    active_unattached = [
+        cand
+        for cand in candidates
+        if _is_active_future_scheduled_post(
+            cand,
+            now_ist=ref_ist,
+            completed_publish_ids=completed_ids,
+            published_post_ids=published_ids,
+            cancelled_ids=cancelled_ids,
+        )
+    ]
+    if not active_unattached:
+        return None
+    if draft is not None:
+        for cand in active_unattached:
+            if cand.draft_id == draft.id:
+                return cand
+    return active_unattached[0]
+
+
 def _search_open_future_slot_for_product(
     workspace: Workspace,
     product: Product,
@@ -1060,17 +1224,25 @@ def _search_open_future_slot_for_product(
         day_start = datetime.combine(target_date, time(0, 0), tzinfo=IST)
         day_end = day_start + timedelta(days=1)
 
-        # Rule 1: Never repeat the same product on the same IST date
-        if (
-            ScheduledPost.objects.filter(
+        # Rule 1: Never repeat the same product on the candidate IST calendar date
+        same_day_post_ids = [
+            str(pid)
+            for pid in ScheduledPost.objects.filter(
                 workspace=workspace,
                 product=product,
                 scheduled_for__gte=day_start,
                 scheduled_for__lt=day_end,
             )
             .exclude(status=ScheduledPost.Status.SKIPPED)
-            .exists()
-        ):
+            .values_list("id", flat=True)
+        ]
+        if same_day_post_ids:
+            cancelled_same_day = get_cancelled_post_ids_for_workspace(workspace, same_day_post_ids)
+            same_day_active_ids = [pid for pid in same_day_post_ids if pid not in cancelled_same_day]
+        else:
+            same_day_active_ids = []
+
+        if same_day_active_ids:
             day_checks.append(
                 {
                     "date_ist": date_str,
@@ -1174,6 +1346,7 @@ def _search_open_future_slot_for_product(
                     "reason": reason,
                 }
             )
+            blocking_dates = [c["date_ist"] for c in day_checks if c.get("status") == "blocked"]
             return {
                 "found": True,
                 "target_date": target_date,
@@ -1184,6 +1357,8 @@ def _search_open_future_slot_for_product(
                 "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
                 "reason": reason,
                 "day_checks": day_checks,
+                "blocking_dates": blocking_dates,
+                "next_eligible_date_ist": date_str,
             }
 
         day_outcome = (
@@ -1233,6 +1408,7 @@ def _search_open_future_slot_for_product(
         blocking_outcome = OUTCOME_RECOVERY_FAILED
         blocking_reason = f"No eligible {content_kind} slot available in the next {horizon} IST days."
 
+    blocking_dates = [c["date_ist"] for c in day_checks if c.get("status") == "blocked"]
     return {
         "found": False,
         "target_date": None,
@@ -1243,6 +1419,8 @@ def _search_open_future_slot_for_product(
         "outcome_label": SCHEDULING_OUTCOME_LABELS[blocking_outcome],
         "reason": blocking_reason,
         "day_checks": day_checks,
+        "blocking_dates": blocking_dates,
+        "next_eligible_date_ist": None,
     }
 
 
@@ -1377,37 +1555,21 @@ def _schedule_validated_creative_v6(
     """Attach creative to an active unattached post or assign the next eligible future IST slot."""
     cfg = get_autopilot_v6_config(workspace)
 
-    # 1. Reuse if an active ScheduledPost already references this draft or asset
+    now_ist = _ist_now()
+
+    # 1. Reuse if this exact asset already has a post, or attach to an unattached active future post
     existing = (
         ScheduledPost.objects.filter(workspace=workspace, media_asset=asset)
         .exclude(status=ScheduledPost.Status.SKIPPED)
         .first()
     )
     if not existing:
-        existing = (
-            ScheduledPost.objects.filter(
-                workspace=workspace,
-                draft=draft,
-                content_kind=content_kind,
-            )
-            .exclude(status=ScheduledPost.Status.SKIPPED)
-            .first()
-        )
-    if not existing:
-        existing = (
-            ScheduledPost.objects.filter(
-                workspace=workspace,
-                product=product,
-                content_kind=content_kind,
-                media_asset__isnull=True,
-                status__in=[
-                    ScheduledPost.Status.PLANNED,
-                    ScheduledPost.Status.PREPARING,
-                    ScheduledPost.Status.READY,
-                ],
-            )
-            .order_by("scheduled_for")
-            .first()
+        existing = _find_reusable_unattached_future_post(
+            workspace,
+            product,
+            content_kind,
+            draft=draft,
+            now_ist=now_ist,
         )
 
     if existing:
@@ -1422,10 +1584,12 @@ def _schedule_validated_creative_v6(
             updated_fields.append("updated_at")
             existing.save(update_fields=updated_fields)
 
+        existing_date = existing.scheduled_for.astimezone(IST).date().isoformat()
+        existing_time = existing.scheduled_for.astimezone(IST).strftime("%H:%M")
         dmeta = dict(draft.advantages_limitations or {})
         dmeta["scheduled_post_id"] = str(existing.id)
-        dmeta["campaign_date_ist"] = existing.scheduled_for.astimezone(IST).date().isoformat()
-        dmeta["campaign_time_ist"] = existing.scheduled_for.astimezone(IST).strftime("%H:%M")
+        dmeta["campaign_date_ist"] = existing_date
+        dmeta["campaign_time_ist"] = existing_time
         dmeta.pop("auto_schedule_deferred", None)
         dmeta.pop("auto_schedule_deferred_reason", None)
         draft.advantages_limitations = dmeta
@@ -1438,45 +1602,39 @@ def _schedule_validated_creative_v6(
                 job.payload = jpay
                 job.save(update_fields=["payload", "updated_at"])
 
+        existing_outcome = (
+            OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+            if existing.scheduled_for.astimezone(IST).date() > now_ist.date()
+            else OUTCOME_AUTOMATICALLY_SCHEDULED
+        )
         return {
             "scheduled": True,
             "created_post": False,
             "deferred": False,
-            "outcome": (
-                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
-                if existing.scheduled_for.astimezone(IST).date() > _ist_now().date()
-                else OUTCOME_AUTOMATICALLY_SCHEDULED
-            ),
-            "outcome_label": SCHEDULING_OUTCOME_LABELS[
-                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
-                if existing.scheduled_for.astimezone(IST).date() > _ist_now().date()
-                else OUTCOME_AUTOMATICALLY_SCHEDULED
-            ],
+            "outcome": existing_outcome,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[existing_outcome],
             "reason": (
                 f"Attached completed {content_kind} to existing scheduled slot on "
-                f"{existing.scheduled_for.astimezone(IST).date().isoformat()} "
-                f"{existing.scheduled_for.astimezone(IST).strftime('%H:%M')} IST."
+                f"{existing_date} {existing_time} IST."
             ),
             "scheduled_post_id": str(existing.id),
-            "date_ist": existing.scheduled_for.astimezone(IST).date().isoformat(),
-            "time_ist": existing.scheduled_for.astimezone(IST).strftime("%H:%M"),
+            "date_ist": existing_date,
+            "time_ist": existing_time,
+            "blocking_dates": [],
+            "next_eligible_date_ist": existing_date,
             "is_dry_run": existing.is_dry_run,
         }
 
-    # 2. Never create a duplicate ScheduledPost when an active one for (product, content_kind) is already queued
-    active_same_kind = ScheduledPost.objects.filter(
-        workspace=workspace,
-        product=product,
-        content_kind=content_kind,
-        status__in=[
-            ScheduledPost.Status.PLANNED,
-            ScheduledPost.Status.PREPARING,
-            ScheduledPost.Status.READY,
-            ScheduledPost.Status.PUBLISHING,
-        ],
-    ).first()
+    # 2. Prevent duplicates only when a genuinely active FUTURE post for (product, content_kind) is queued
+    active_same_kind = _find_blocking_active_future_post(
+        workspace,
+        product,
+        content_kind,
+        now_ist=now_ist,
+    )
     if active_same_kind:
         active_dt_ist = active_same_kind.scheduled_for.astimezone(IST)
+        active_date_str = active_dt_ist.date().isoformat()
         return {
             "scheduled": True,
             "created_post": False,
@@ -1486,11 +1644,13 @@ def _schedule_validated_creative_v6(
             "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY],
             "reason": (
                 f"Product already has an active {content_kind} post scheduled for "
-                f"{active_dt_ist.date().isoformat()} {active_dt_ist.strftime('%H:%M')} IST."
+                f"{active_date_str} {active_dt_ist.strftime('%H:%M')} IST."
             ),
             "scheduled_post_id": str(active_same_kind.id),
-            "date_ist": active_dt_ist.date().isoformat(),
+            "date_ist": active_date_str,
             "time_ist": active_dt_ist.strftime("%H:%M"),
+            "blocking_dates": [active_date_str],
+            "next_eligible_date_ist": None,
             "is_dry_run": active_same_kind.is_dry_run,
         }
 
@@ -1509,6 +1669,8 @@ def _schedule_validated_creative_v6(
             "outcome": OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE,
             "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE],
             "reason": reason,
+            "blocking_dates": [],
+            "next_eligible_date_ist": None,
         }
 
     slot_search = _search_open_future_slot_for_product(workspace, product, content_kind, max_days_ahead=7)
@@ -1519,6 +1681,7 @@ def _schedule_validated_creative_v6(
         dmeta["auto_schedule_deferred"] = True
         dmeta["auto_schedule_deferred_reason"] = reason
         dmeta["auto_schedule_outcome"] = block_outcome
+        dmeta["auto_schedule_blocking_dates"] = slot_search["blocking_dates"]
         draft.advantages_limitations = dmeta
         draft.save(update_fields=["advantages_limitations", "updated_at"])
         return {
@@ -1529,6 +1692,8 @@ def _schedule_validated_creative_v6(
             "outcome_label": SCHEDULING_OUTCOME_LABELS[block_outcome],
             "reason": reason,
             "day_checks": slot_search["day_checks"],
+            "blocking_dates": slot_search["blocking_dates"],
+            "next_eligible_date_ist": None,
         }
 
     target_date = slot_search["target_date"]
@@ -1623,6 +1788,8 @@ def _schedule_validated_creative_v6(
                 "outcome": outcome_key,
                 "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome_key],
                 "deferred_to_next_date": bool(slot_search["deferred_from_today"]),
+                "blocking_dates": slot_search["blocking_dates"],
+                "next_eligible_date_ist": date_str,
             },
         )
 
@@ -1642,6 +1809,8 @@ def _schedule_validated_creative_v6(
         "outcome_label": slot_search["outcome_label"],
         "reason": slot_search["reason"],
         "day_checks": slot_search["day_checks"],
+        "blocking_dates": slot_search["blocking_dates"],
+        "next_eligible_date_ist": date_str,
         "scheduled_post_id": str(post.id),
         "date_ist": date_str,
         "time_ist": slot.time_ist.strftime("%H:%M"),
@@ -1703,7 +1872,7 @@ def finalize_autopilot_v6_rendered_creative(
             resolved_draft.advantages_limitations = dmeta
             resolved_draft.save(update_fields=["advantages_limitations", "updated_at"])
 
-    # Resolve linked ScheduledPost if none was passed
+    # Resolve linked ScheduledPost only for this asset or an unattached active future slot
     target_post = scheduled_post
     if target_post is None:
         target_post = (
@@ -1711,15 +1880,13 @@ def finalize_autopilot_v6_rendered_creative(
             .exclude(status=ScheduledPost.Status.SKIPPED)
             .first()
         )
-    if target_post is None and resolved_draft:
-        target_post = (
-            ScheduledPost.objects.filter(
-                workspace=workspace,
-                draft=resolved_draft,
-                content_kind=content_kind,
-            )
-            .exclude(status=ScheduledPost.Status.SKIPPED)
-            .first()
+    if target_post is None:
+        target_post = _find_reusable_unattached_future_post(
+            workspace,
+            product,
+            content_kind,
+            draft=resolved_draft,
+            now_ist=_ist_now(),
         )
     if target_post is not None and target_post.status not in (
         ScheduledPost.Status.PUBLISHED,
@@ -1976,6 +2143,8 @@ def diagnose_unscheduled_completed_creatives_v6(
                     "reason": reason,
                     "quality_gate_passed": False,
                     "quality_errors": [reason],
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": None,
                     "candidate_next_date_ist": None,
                     "candidate_next_time_ist": None,
                 }
@@ -2015,6 +2184,8 @@ def diagnose_unscheduled_completed_creatives_v6(
                     "reason": reason,
                     "quality_gate_passed": False,
                     "quality_errors": [],
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": None,
                     "candidate_next_date_ist": None,
                     "candidate_next_time_ist": None,
                 }
@@ -2074,33 +2245,28 @@ def diagnose_unscheduled_completed_creatives_v6(
                     "reason": "; ".join(q_errors),
                     "quality_gate_passed": False,
                     "quality_errors": q_errors,
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": None,
                     "candidate_next_date_ist": None,
                     "candidate_next_time_ist": None,
                 }
             )
             continue
 
-        # Check active post of same kind awaiting attachment vs another active post already carrying media
-        unattached_post = (
-            ScheduledPost.objects.filter(
-                workspace=workspace,
-                product=product,
-                content_kind=kind,
-                media_asset__isnull=True,
-                status__in=[
-                    ScheduledPost.Status.PLANNED,
-                    ScheduledPost.Status.PREPARING,
-                    ScheduledPost.Status.READY,
-                ],
-            )
-            .order_by("scheduled_for")
-            .first()
+        # Check active future post of same kind awaiting attachment vs another active future post already carrying media
+        now_ist = _ist_now()
+        unattached_post = _find_reusable_unattached_future_post(
+            workspace,
+            product,
+            kind,
+            draft=resolved_draft,
+            now_ist=now_ist,
         )
         if unattached_post:
             p_dt = unattached_post.scheduled_for.astimezone(IST)
             outcome = (
                 OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
-                if p_dt.date() > _ist_now().date()
+                if p_dt.date() > now_ist.date()
                 else OUTCOME_AUTOMATICALLY_SCHEDULED
             )
             reason_counts[outcome] += 1
@@ -2123,25 +2289,23 @@ def diagnose_unscheduled_completed_creatives_v6(
                     ),
                     "quality_gate_passed": True,
                     "quality_errors": [],
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": p_dt.date().isoformat(),
                     "candidate_next_date_ist": p_dt.date().isoformat(),
                     "candidate_next_time_ist": p_dt.strftime("%H:%M"),
                 }
             )
             continue
 
-        active_same_kind = ScheduledPost.objects.filter(
-            workspace=workspace,
-            product=product,
-            content_kind=kind,
-            status__in=[
-                ScheduledPost.Status.PLANNED,
-                ScheduledPost.Status.PREPARING,
-                ScheduledPost.Status.READY,
-                ScheduledPost.Status.PUBLISHING,
-            ],
-        ).first()
+        active_same_kind = _find_blocking_active_future_post(
+            workspace,
+            product,
+            kind,
+            now_ist=now_ist,
+        )
         if active_same_kind:
             a_dt = active_same_kind.scheduled_for.astimezone(IST)
+            a_date_str = a_dt.date().isoformat()
             outcome = OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY
             reason_counts[outcome] += 1
             items.append(
@@ -2159,11 +2323,13 @@ def diagnose_unscheduled_completed_creatives_v6(
                     "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
                     "reason": (
                         f"Product already has an active {kind} post scheduled for "
-                        f"{a_dt.date().isoformat()} {a_dt.strftime('%H:%M')} IST."
+                        f"{a_date_str} {a_dt.strftime('%H:%M')} IST."
                     ),
                     "quality_gate_passed": True,
                     "quality_errors": [],
-                    "candidate_next_date_ist": a_dt.date().isoformat(),
+                    "blocking_dates": [a_date_str],
+                    "next_eligible_date_ist": None,
+                    "candidate_next_date_ist": a_date_str,
                     "candidate_next_time_ist": a_dt.strftime("%H:%M"),
                 }
             )
@@ -2190,6 +2356,8 @@ def diagnose_unscheduled_completed_creatives_v6(
                     "quality_gate_passed": True,
                     "quality_errors": [],
                     "checked_days": search["day_checks"],
+                    "blocking_dates": search["blocking_dates"],
+                    "next_eligible_date_ist": None,
                     "candidate_next_date_ist": None,
                     "candidate_next_time_ist": None,
                 }
@@ -2226,6 +2394,8 @@ def diagnose_unscheduled_completed_creatives_v6(
                 "quality_gate_passed": True,
                 "quality_errors": [],
                 "checked_days": search["day_checks"],
+                "blocking_dates": search["blocking_dates"],
+                "next_eligible_date_ist": next_date_str,
                 "candidate_next_date_ist": next_date_str,
                 "candidate_next_time_ist": next_time_str,
             }
@@ -2344,16 +2514,32 @@ def recover_and_schedule_autopilot_v6_creatives(
     creatives: list[dict[str, Any]] = []
     processed_asset_ids: set[str] = set()
 
-    # 1. Attach any valid completed MediaAssets to existing PLANNED ScheduledPosts lacking media_asset
-    unattached_posts = list(
+    now_ist = _ist_now()
+
+    # 1. Attach any valid completed MediaAssets to active future PLANNED ScheduledPosts lacking media_asset
+    unattached_candidates = list(
         ScheduledPost.objects.filter(
             workspace=workspace,
             status=ScheduledPost.Status.PLANNED,
             media_asset__isnull=True,
         )
         .select_related("workspace", "product", "draft")
-        .order_by("scheduled_for")[:20]
+        .order_by("scheduled_for")[:40]
     )
+    unattached_completed, unattached_published, unattached_cancelled = _completed_and_cancelled_post_ids(
+        workspace, [str(p.id) for p in unattached_candidates]
+    )
+    unattached_posts = [
+        p
+        for p in unattached_candidates
+        if _is_active_future_scheduled_post(
+            p,
+            now_ist=now_ist,
+            completed_publish_ids=unattached_completed,
+            published_post_ids=unattached_published,
+            cancelled_ids=unattached_cancelled,
+        )
+    ][:20]
     for post in unattached_posts:
         kind = post.content_kind or "image"
         reusable = find_reusable_completed_media_v6(workspace, post.product, kind)
@@ -2381,6 +2567,7 @@ def recover_and_schedule_autopilot_v6_creatives(
             else:
                 failed_count += 1
 
+            post_date_ist = res.get("date_ist") or post.scheduled_for.astimezone(IST).date().isoformat()
             reason_counts[outcome] = reason_counts.get(outcome, 0) + 1
             creatives.append(
                 {
@@ -2392,8 +2579,10 @@ def recover_and_schedule_autopilot_v6_creatives(
                     "outcome_label": SCHEDULING_OUTCOME_LABELS.get(outcome, outcome),
                     "reason": res.get("reason") or SCHEDULING_OUTCOME_LABELS.get(outcome, ""),
                     "scheduled_post_id": str(post.id),
-                    "date_ist": res.get("date_ist") or post.scheduled_for.astimezone(IST).date().isoformat(),
+                    "date_ist": post_date_ist,
                     "time_ist": res.get("time_ist") or post.scheduled_for.astimezone(IST).strftime("%H:%M"),
+                    "blocking_dates": res.get("blocking_dates") or [],
+                    "next_eligible_date_ist": res.get("next_eligible_date_ist") or (post_date_ist if res.get("ok") else None),
                     "quality_errors": (res.get("quality_gate") or {}).get("errors") or [],
                 }
             )
@@ -2412,6 +2601,8 @@ def recover_and_schedule_autopilot_v6_creatives(
                     "scheduled_post_id": str(post.id),
                     "date_ist": None,
                     "time_ist": None,
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": None,
                     "quality_errors": [],
                 }
             )
@@ -2447,6 +2638,8 @@ def recover_and_schedule_autopilot_v6_creatives(
                     "scheduled_post_id": None,
                     "date_ist": None,
                     "time_ist": None,
+                    "blocking_dates": [],
+                    "next_eligible_date_ist": None,
                     "quality_errors": ["Product not found in workspace."],
                 }
             )
@@ -2457,20 +2650,16 @@ def recover_and_schedule_autopilot_v6_creatives(
             continue
         seen_product_kinds.add(pk)
 
-        # Record diagnostic & skip creating duplicates if product already has an active upcoming post of same kind
-        active_same_kind = ScheduledPost.objects.filter(
-            workspace=workspace,
-            product=asset.product,
-            content_kind=kind,
-            status__in=[
-                ScheduledPost.Status.PLANNED,
-                ScheduledPost.Status.PREPARING,
-                ScheduledPost.Status.READY,
-                ScheduledPost.Status.PUBLISHING,
-            ],
-        ).first()
+        # Record diagnostic & skip creating duplicates only when an active FUTURE post of same kind is queued
+        active_same_kind = _find_blocking_active_future_post(
+            workspace,
+            asset.product,
+            kind,
+            now_ist=now_ist,
+        )
         if active_same_kind:
             active_dt = active_same_kind.scheduled_for.astimezone(IST)
+            active_date_str = active_dt.date().isoformat()
             reason_counts[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] += 1
             creatives.append(
                 {
@@ -2482,11 +2671,13 @@ def recover_and_schedule_autopilot_v6_creatives(
                     "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY],
                     "reason": (
                         f"Product already has an active {kind} post scheduled for "
-                        f"{active_dt.date().isoformat()} {active_dt.strftime('%H:%M')} IST."
+                        f"{active_date_str} {active_dt.strftime('%H:%M')} IST."
                     ),
                     "scheduled_post_id": str(active_same_kind.id),
-                    "date_ist": active_dt.date().isoformat(),
+                    "date_ist": active_date_str,
                     "time_ist": active_dt.strftime("%H:%M"),
+                    "blocking_dates": [active_date_str],
+                    "next_eligible_date_ist": None,
                     "quality_errors": [],
                 }
             )
@@ -2540,6 +2731,8 @@ def recover_and_schedule_autopilot_v6_creatives(
                     "scheduled_post_id": res.get("scheduled_post_id"),
                     "date_ist": res.get("date_ist"),
                     "time_ist": res.get("time_ist"),
+                    "blocking_dates": res.get("blocking_dates") or [],
+                    "next_eligible_date_ist": res.get("next_eligible_date_ist") or res.get("date_ist"),
                     "quality_errors": gate.get("errors") or [],
                 }
             )
