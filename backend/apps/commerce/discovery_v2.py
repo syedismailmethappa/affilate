@@ -357,13 +357,23 @@ def get_discovery_v2_sources(workspace) -> list[dict[str, Any]]:
     trends_health = get_google_trends_feed_health(workspace)
     trends_status = trends_health["status"]
     if trends_status == "healthy":
-        trends_detail = (
-            f"Official India RSS healthy ({trends_health['product_trends_count']} product trend(s), "
-            f"{trends_health['matched_catalog_count']} catalog match(es)). Trending search interest only — NOT verified product sales."
-        )
+        if trends_health.get("product_trends_count", 0) == 0:
+            trends_detail = (
+                f"Official India RSS healthy ({trends_health['raw_items_count']} parsed, "
+                f"0 product-related, 0 matched, 0 unmatched). Sync succeeded — nothing fabricated."
+            )
+        else:
+            trends_detail = (
+                f"Official India RSS healthy ({trends_health['raw_items_count']} parsed, "
+                f"{trends_health['product_trends_count']} product-related, "
+                f"{trends_health['matched_catalog_count']} matched, "
+                f"{trends_health.get('unmatched_trends_count', 0)} unmatched). "
+                "Trending search interest only — NOT verified product sales."
+            )
     elif trends_status == "stale":
         trends_detail = (
-            f"Cache stale — last synced {trends_health['last_success_at']}. "
+            f"Cache stale — last synced {trends_health['last_success_at']} "
+            f"({trends_health['raw_items_count']} parsed, {trends_health['product_trends_count']} product-related). "
             "Reports trending search interest only — NOT verified product sales."
         )
     elif trends_status == "error":

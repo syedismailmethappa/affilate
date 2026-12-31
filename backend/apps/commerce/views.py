@@ -817,13 +817,15 @@ class DiscoveryV2OverviewView(APIView):
             return err
         category_slug = (request.query_params.get("category") or "").strip()
         status_filter = (request.query_params.get("status") or "").strip()
-        return Response(
+        resp = Response(
             build_discovery_v2_overview(
                 workspace,
                 category_slug=category_slug,
                 status_filter=status_filter,
             )
         )
+        resp["Cache-Control"] = "no-store"
+        return resp
 
 
 class DiscoveryV2ConfigView(APIView):
@@ -1061,6 +1063,7 @@ class DiscoveryV2GoogleTrendsSyncView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        from .discovery_v2 import get_discovery_v2_sources
         from .google_trends_rss import (
             list_workspace_trend_opportunities,
             sync_google_trends_for_workspace,
@@ -1080,9 +1083,12 @@ class DiscoveryV2GoogleTrendsSyncView(APIView):
             force=force,
             send_telegram=True,
         )
-        return Response(
+        resp = Response(
             {
                 **result,
+                "sources": get_discovery_v2_sources(workspace),
                 "trend_opportunities": list_workspace_trend_opportunities(workspace),
             }
         )
+        resp["Cache-Control"] = "no-store"
+        return resp

@@ -1653,15 +1653,19 @@ export interface GoogleTrendsFeedHealth {
   source_name: string;
   source_url: string;
   status: 'healthy' | 'stale' | 'error' | 'not_synced';
+  sync_outcome?: 'ok_with_matches' | 'no_product_trends' | 'error' | 'not_synced';
   healthy: boolean;
+  empty_product_matches?: boolean;
   cache_fresh: boolean;
   cache_ttl_minutes: number;
   last_fetched_at: string | null;
   last_success_at: string | null;
   last_error: string | null;
   raw_items_count: number;
+  filtered_out_count?: number;
   product_trends_count: number;
   matched_catalog_count: number;
+  unmatched_trends_count?: number;
   new_opportunities_count: number;
   metric_note: string;
 }
@@ -1843,9 +1847,13 @@ export function syncDiscoveryV2GoogleTrends(
   error?: string;
   health: GoogleTrendsFeedHealth;
   raw_items_count?: number;
+  filtered_out_count?: number;
   product_trends_count?: number;
+  matched_catalog_count?: number;
+  unmatched_trends_count?: number;
   matched_trends?: Array<{ query: string; matched_product_ids: string[] }>;
   new_opportunities?: GoogleTrendsOpportunity[];
+  sources?: DiscoveryV2Source[];
   trend_opportunities?: GoogleTrendsOpportunity[];
   telegram_sent?: number;
 }> {

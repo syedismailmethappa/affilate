@@ -487,66 +487,113 @@ def _opportunity_id(workspace_id: str, normalized_query: str) -> str:
     return hashlib.sha256(f"{workspace_id}:{normalized_query}".encode("utf-8")).hexdigest()[:16]
 
 
+def _latest_sync_logs(workspace, limit: int = 25):
+    """Fetch recent sync AuditLogs portably (works identically on SQLite & PostgreSQL)."""
+    return list(
+        AuditLog.objects.filter(workspace=workspace, action=_AUDIT_ACTION_SYNC)
+        .order_by("-created_at")[:limit]
+    )
+
+
+def _is_sync_log_ok(log) -> bool:
+    meta = log.metadata if isinstance(log.metadata, dict) else {}
+    return meta.get("ok") is True
+
+
+def _extract_health_counts(meta: dict[str, Any]) -> dict[str, int]:
+    raw_items_count = int(meta.get("raw_items_count") or 0)
+    product_trends_count = int(meta.get("product_trends_count") or 0)
+    matched_catalog_count = int(meta.get("matched_catalog_count") or 0)
+    unmatched_trends_count = int(
+        meta["unmatched_trends_count"]
+        if "unmatched_trends_count" in meta and meta["unmatched_trends_count"] is not None
+        else max(0, product_trends_count - matched_catalog_count)
+    )
+    filtered_out_count = int(
+        meta["filtered_out_count"]
+        if "filtered_out_count" in meta and meta["filtered_out_count"] is not None
+        else max(0, raw_items_count - product_trends_count)
+    )
+    new_opportunities_count = int(meta.get("new_opportunities_count") or 0)
+    return {
+        "raw_items_count": raw_items_count,
+        "filtered_out_count": filtered_out_count,
+        "product_trends_count": product_trends_count,
+        "matched_catalog_count": matched_catalog_count,
+        "unmatched_trends_count": unmatched_trends_count,
+        "new_opportunities_count": new_opportunities_count,
+    }
+
+
 def get_google_trends_feed_health(
     workspace,
     *,
     cache_ttl_minutes: int = DEFAULT_CACHE_TTL_MINUTES,
 ) -> dict[str, Any]:
     """Return honest Google Trends India RSS feed health & cache status from AuditLog."""
-    last_sync = (
-        AuditLog.objects.filter(workspace=workspace, action=_AUDIT_ACTION_SYNC)
-        .order_by("-created_at")
-        .first()
-    )
-    last_ok = (
-        AuditLog.objects.filter(
-            workspace=workspace,
-            action=_AUDIT_ACTION_SYNC,
-            metadata__ok=True,
-        )
-        .order_by("-created_at")
-        .first()
-    )
+    logs = _latest_sync_logs(workspace, limit=25)
+    last_sync = logs[0] if logs else None
+    last_ok = next((log for log in logs if _is_sync_log_ok(log)), None)
+
     if not last_sync:
         return {
             "source_id": "google_trends_rss_in",
             "source_name": "Google Trends RSS (India)",
             "source_url": OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL,
             "status": "not_synced",
+            "sync_outcome": "not_synced",
             "healthy": False,
+            "empty_product_matches": False,
             "cache_fresh": False,
             "cache_ttl_minutes": cache_ttl_minutes,
             "last_fetched_at": None,
             "last_success_at": None,
             "last_error": None,
             "raw_items_count": 0,
+            "filtered_out_count": 0,
             "product_trends_count": 0,
             "matched_catalog_count": 0,
+            "unmatched_trends_count": 0,
             "new_opportunities_count": 0,
             "metric_note": "Reports trending search interest only — never verified product sales.",
         }
 
     meta = last_sync.metadata if isinstance(last_sync.metadata, dict) else {}
+    ok_meta = last_ok.metadata if (last_ok and isinstance(last_ok.metadata, dict)) else {}
     age_min = (timezone.now() - last_sync.created_at).total_seconds() / 60.0
-    is_ok = bool(meta.get("ok"))
+    is_ok = _is_sync_log_ok(last_sync)
     cache_fresh = bool(is_ok and age_min <= cache_ttl_minutes)
     status = "healthy" if cache_fresh else ("stale" if is_ok else "error")
+
+    counts = _extract_health_counts(meta if is_ok else (ok_meta or meta))
+    empty_product_matches = bool(is_ok and counts["product_trends_count"] == 0)
+    if not is_ok:
+        sync_outcome = "error"
+    elif counts["product_trends_count"] == 0:
+        sync_outcome = "no_product_trends"
+    else:
+        sync_outcome = "ok_with_matches"
+
+    last_success_at = (
+        ok_meta.get("synced_at") or last_ok.created_at.astimezone(IST).isoformat()
+        if last_ok
+        else None
+    )
 
     return {
         "source_id": "google_trends_rss_in",
         "source_name": "Google Trends RSS (India)",
         "source_url": meta.get("source_url") or OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL,
         "status": status,
+        "sync_outcome": sync_outcome,
         "healthy": is_ok,
+        "empty_product_matches": empty_product_matches,
         "cache_fresh": cache_fresh,
         "cache_ttl_minutes": cache_ttl_minutes,
-        "last_fetched_at": last_sync.created_at.astimezone(IST).isoformat(),
-        "last_success_at": last_ok.created_at.astimezone(IST).isoformat() if last_ok else None,
+        "last_fetched_at": meta.get("synced_at") or last_sync.created_at.astimezone(IST).isoformat(),
+        "last_success_at": last_success_at,
         "last_error": meta.get("error") if not is_ok else None,
-        "raw_items_count": int(meta.get("raw_items_count") or 0),
-        "product_trends_count": int(meta.get("product_trends_count") or 0),
-        "matched_catalog_count": int(meta.get("matched_catalog_count") or 0),
-        "new_opportunities_count": int(meta.get("new_opportunities_count") or 0),
+        **counts,
         "metric_note": "Reports trending search interest only — never verified product sales.",
     }
 
@@ -647,6 +694,11 @@ def sync_google_trends_for_workspace(
                 "cached": True,
                 "skipped": False,
                 "health": health,
+                "raw_items_count": health["raw_items_count"],
+                "filtered_out_count": health["filtered_out_count"],
+                "product_trends_count": health["product_trends_count"],
+                "matched_catalog_count": health["matched_catalog_count"],
+                "unmatched_trends_count": health["unmatched_trends_count"],
                 "matched_trends": [],
                 "new_opportunities": [],
                 "telegram_sent": 0,
@@ -655,6 +707,7 @@ def sync_google_trends_for_workspace(
     config = get_workspace_discovery_v2_config(workspace)
     enabled_cats = config.get("enabled_categories") or []
     fetched = fetch_google_trends_india_rss(feed_url=feed_url)
+    now_iso = timezone.now().astimezone(IST).isoformat()
 
     if not fetched.get("ok"):
         AuditLog.objects.create(
@@ -666,13 +719,17 @@ def sync_google_trends_for_workspace(
             summary=f"Google Trends India RSS sync failed ({slot_label}): {fetched.get('error')}",
             metadata={
                 "ok": False,
+                "sync_outcome": "error",
+                "synced_at": now_iso,
                 "slot_label": slot_label,
                 "source": source,
                 "source_url": fetched.get("source_url", OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL),
                 "error": fetched.get("error"),
                 "raw_items_count": 0,
+                "filtered_out_count": 0,
                 "product_trends_count": 0,
                 "matched_catalog_count": 0,
+                "unmatched_trends_count": 0,
                 "new_opportunities_count": 0,
             },
         )
@@ -681,6 +738,11 @@ def sync_google_trends_for_workspace(
             "cached": False,
             "error": fetched.get("error"),
             "health": get_google_trends_feed_health(workspace, cache_ttl_minutes=cache_ttl_minutes),
+            "raw_items_count": 0,
+            "filtered_out_count": 0,
+            "product_trends_count": 0,
+            "matched_catalog_count": 0,
+            "unmatched_trends_count": 0,
             "matched_trends": [],
             "new_opportunities": [],
             "telegram_sent": 0,
@@ -773,6 +835,15 @@ def sync_google_trends_for_workspace(
             if not tg_res.get("skipped") and tg_res.get("delivered_telegram"):
                 telegram_sent += 1
 
+    filtered_out_count = max(0, len(raw_items) - len(product_trends))
+    unmatched_trends_count = max(0, len(product_trends) - len(matched_trends))
+    sync_outcome = "no_product_trends" if len(product_trends) == 0 else "ok_with_matches"
+    summary_suffix = (
+        "No product-related trends found (sync succeeded; nothing fabricated)."
+        if sync_outcome == "no_product_trends"
+        else f"{len(new_opportunities)} new research opportunities."
+    )
+
     AuditLog.objects.create(
         workspace=workspace,
         actor=actor,
@@ -780,18 +851,24 @@ def sync_google_trends_for_workspace(
         resource_type="Workspace",
         resource_id=str(workspace.id),
         summary=(
-            f"Google Trends India RSS ({slot_label}): {len(raw_items)} trends parsed, "
-            f"{len(product_trends)} matched enabled categories, {len(matched_trends)} matched catalog, "
-            f"{len(new_opportunities)} new research opportunities."
+            f"Google Trends India RSS ({slot_label}): {len(raw_items)} parsed, "
+            f"{len(product_trends)} product-related ({filtered_out_count} filtered out), "
+            f"{len(matched_trends)} matched catalog, {unmatched_trends_count} unmatched — "
+            f"{summary_suffix}"
         ),
         metadata={
             "ok": True,
+            "sync_outcome": sync_outcome,
+            "empty_product_matches": sync_outcome == "no_product_trends",
+            "synced_at": now_iso,
             "slot_label": slot_label,
             "source": source,
             "source_url": fetched.get("source_url", OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL),
             "raw_items_count": len(raw_items),
+            "filtered_out_count": filtered_out_count,
             "product_trends_count": len(product_trends),
             "matched_catalog_count": len(matched_trends),
+            "unmatched_trends_count": unmatched_trends_count,
             "new_opportunities_count": len(new_opportunities),
             "evidence_type": "trending_search_interest",
             "sales_verified": False,
@@ -817,7 +894,10 @@ def sync_google_trends_for_workspace(
         "skipped": False,
         "health": get_google_trends_feed_health(workspace, cache_ttl_minutes=cache_ttl_minutes),
         "raw_items_count": len(raw_items),
+        "filtered_out_count": filtered_out_count,
         "product_trends_count": len(product_trends),
+        "matched_catalog_count": len(matched_trends),
+        "unmatched_trends_count": unmatched_trends_count,
         "matched_trends": matched_trends,
         "new_opportunities": new_opportunities,
         "telegram_sent": telegram_sent,
@@ -826,15 +906,8 @@ def sync_google_trends_for_workspace(
 
 def get_workspace_trend_evidence_map(workspace) -> dict[str, dict[str, Any]]:
     """Return latest Google Trends RSS search-interest evidence keyed by catalog product_id."""
-    last_ok = (
-        AuditLog.objects.filter(
-            workspace=workspace,
-            action=_AUDIT_ACTION_SYNC,
-            metadata__ok=True,
-        )
-        .order_by("-created_at")
-        .first()
-    )
+    logs = _latest_sync_logs(workspace, limit=25)
+    last_ok = next((log for log in logs if _is_sync_log_ok(log)), None)
     if not last_ok or not isinstance(last_ok.metadata, dict):
         return {}
     mapping = last_ok.metadata.get("matched_by_product")

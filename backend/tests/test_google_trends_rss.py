@@ -364,3 +364,126 @@ def test_scoring_overview_and_ist_slot_integration():
     assert resp_ok.status_code == 200
     assert resp_ok.data["ok"] is True
     assert len(resp_ok.data["trend_opportunities"]) == 1
+    assert resp_ok["Cache-Control"] == "no-store"
+
+
+@pytest.mark.django_db
+def test_successful_zero_product_trends_and_empty_feed_persist_health():
+    owner, _, ws, _ = _make_workspace("ws-trends-empty-ok")
+
+    non_product_8_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss">
+      <channel>
+        <title>Daily Search Trends</title>
+        <item><title>IND vs AUS live cricket score</title><ht:approx_traffic>500000+</ht:approx_traffic></item>
+        <item><title>Mumbai weather cyclone forecast</title><ht:approx_traffic>100000+</ht:approx_traffic></item>
+        <item><title>parliament election verdict</title><ht:approx_traffic>50000+</ht:approx_traffic></item>
+        <item><title>board exam result date</title><ht:approx_traffic>200000+</ht:approx_traffic></item>
+        <item><title>NIFTY sensex stock price today</title><ht:approx_traffic>50000+</ht:approx_traffic></item>
+        <item><title>Delhi earthquake update</title><ht:approx_traffic>20000+</ht:approx_traffic></item>
+        <item><title>football match innings score</title><ht:approx_traffic>10000+</ht:approx_traffic></item>
+        <item><title>national holiday list</title><ht:approx_traffic>10000+</ht:approx_traffic></item>
+      </channel>
+    </rss>
+    """.encode("utf-8")
+
+    parsed_8 = parse_google_trends_rss_xml(non_product_8_xml)
+    assert len(parsed_8) == 8
+
+    mock_fetch_8 = {
+        "ok": True,
+        "http_status": 200,
+        "source_url": OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL,
+        "items": parsed_8,
+        "raw_count": 8,
+    }
+    client = APIClient()
+    client.force_authenticate(user=owner)
+    with patch("apps.commerce.google_trends_rss.fetch_google_trends_india_rss", return_value=mock_fetch_8):
+        sync_resp = client.post(
+            "/api/v1/commerce/discovery/v2/google-trends/sync/",
+            {"workspace": str(ws.id), "force": True},
+            format="json",
+        )
+
+    assert sync_resp.status_code == 200
+    assert sync_resp["Cache-Control"] == "no-store"
+    assert sync_resp.data["ok"] is True
+    assert sync_resp.data["raw_items_count"] == 8
+    assert sync_resp.data["filtered_out_count"] == 8
+    assert sync_resp.data["product_trends_count"] == 0
+    assert sync_resp.data["matched_catalog_count"] == 0
+    assert sync_resp.data["unmatched_trends_count"] == 0
+    assert sync_resp.data["new_opportunities"] == []
+    assert sync_resp.data["trend_opportunities"] == []
+
+    h = sync_resp.data["health"]
+    assert h["status"] == "healthy"
+    assert h["healthy"] is True
+    assert h["sync_outcome"] == "no_product_trends"
+    assert h["empty_product_matches"] is True
+    assert h["last_success_at"] is not None
+    assert h["last_error"] is None
+    assert h["raw_items_count"] == 8
+    assert h["filtered_out_count"] == 8
+    assert h["product_trends_count"] == 0
+    assert h["matched_catalog_count"] == 0
+    assert h["unmatched_trends_count"] == 0
+    first_success_ts = h["last_success_at"]
+
+    # Fresh overview GET (simulating page refresh / separate worker process) preserves health
+    ov_resp = client.get(f"/api/v1/commerce/discovery/v2/overview/?workspace={ws.id}")
+    assert ov_resp.status_code == 200
+    assert ov_resp["Cache-Control"] == "no-store"
+    ov_h = ov_resp.data["google_trends_health"]
+    assert ov_h["status"] == "healthy"
+    assert ov_h["sync_outcome"] == "no_product_trends"
+    assert ov_h["last_success_at"] == first_success_ts
+    assert ov_h["raw_items_count"] == 8
+    trend_src = next(s for s in ov_resp.data["sources"] if s["id"] == "official_trend_sources")
+    assert trend_src["status"] == "healthy"
+    assert "8 parsed" in trend_src["detail"]
+    assert "0 product-related" in trend_src["detail"]
+
+    # Cache hit preserves counts without refetching
+    with patch("apps.commerce.google_trends_rss.fetch_google_trends_india_rss") as mock_refetch:
+        cached = sync_google_trends_for_workspace(ws, slot_label="manual", source="dashboard", actor=owner, force=False)
+    assert cached["cached"] is True
+    assert mock_refetch.call_count == 0
+    assert cached["raw_items_count"] == 8
+    assert cached["filtered_out_count"] == 8
+    assert cached["product_trends_count"] == 0
+
+    # A valid HTTP 200 RSS feed containing 0 <item> entries is still healthy (not_synced / error)
+    empty_xml = b'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Daily</title></channel></rss>'
+    mock_fetch_0 = {
+        "ok": True,
+        "http_status": 200,
+        "source_url": OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL,
+        "items": parse_google_trends_rss_xml(empty_xml),
+        "raw_count": 0,
+    }
+    with patch("apps.commerce.google_trends_rss.fetch_google_trends_india_rss", return_value=mock_fetch_0):
+        res_0 = sync_google_trends_for_workspace(ws, slot_label="12:00", source="scheduler", actor=owner, force=True)
+    assert res_0["ok"] is True
+    assert res_0["health"]["status"] == "healthy"
+    assert res_0["health"]["sync_outcome"] == "no_product_trends"
+    assert res_0["health"]["empty_product_matches"] is True
+    assert res_0["health"]["last_success_at"] is not None
+    assert res_0["health"]["raw_items_count"] == 0
+    assert res_0["new_opportunities"] == []
+    assert list_workspace_trend_opportunities(ws) == []
+
+    # Subsequent failure reports error while preserving last_success_at from the healthy empty sync
+    last_ok_ts = res_0["health"]["last_success_at"]
+    with patch(
+        "apps.commerce.google_trends_rss.fetch_google_trends_india_rss",
+        return_value={"ok": False, "error": "Timeout fetching Google Trends RSS.", "items": []},
+    ):
+        res_err = sync_google_trends_for_workspace(ws, slot_label="18:00", source="scheduler", actor=owner, force=True)
+    assert res_err["ok"] is False
+    assert res_err["health"]["status"] == "error"
+    assert res_err["health"]["sync_outcome"] == "error"
+    assert res_err["health"]["last_success_at"] == last_ok_ts
+    assert "Timeout" in (res_err["health"]["last_error"] or "")
+

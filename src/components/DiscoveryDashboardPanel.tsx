@@ -140,18 +140,22 @@ export function DiscoveryDashboardPanel({
     queryKey: ['discovery-v2-overview', apiBaseUrl, liveWorkspaceId, v2Category, statusTab],
     queryFn: () => fetchDiscoveryV2Overview(apiBaseUrl!, liveWorkspaceId!, v2Category, statusTab),
     enabled: isLive,
+    staleTime: 0,
+    refetchOnMount: 'always',
   });
 
-  const invalidateAll = () => {
-    queryClient.invalidateQueries({ queryKey: ['discovery-v2-overview'] });
-    queryClient.invalidateQueries({ queryKey: ['discovery-overview'] });
-    queryClient.invalidateQueries({ queryKey: ['workspace-products'] });
+  const invalidateAll = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['discovery-v2-overview'], refetchType: 'active' }),
+      queryClient.invalidateQueries({ queryKey: ['discovery-overview'], refetchType: 'active' }),
+      queryClient.invalidateQueries({ queryKey: ['workspace-products'], refetchType: 'active' }),
+    ]);
   };
 
   const researchMutation = useMutation({
     mutationFn: () => runDiscoveryV2ResearchNow(apiBaseUrl!, liveWorkspaceId!),
     onSuccess: (res) => {
-      invalidateAll();
+      void invalidateAll();
       const r = res.run;
       const msg = r.skipped
         ? r.reason || 'Research run skipped.'
@@ -164,15 +168,41 @@ export function DiscoveryDashboardPanel({
 
   const trendsSyncMutation = useMutation({
     mutationFn: (force: boolean) => syncDiscoveryV2GoogleTrends(apiBaseUrl!, liveWorkspaceId!, force),
-    onSuccess: (res) => {
-      invalidateAll();
+    onSuccess: async (res) => {
+      // Immediately patch all cached Discovery V2 overview views with authoritative sync health.
+      if (res.health) {
+        queryClient.setQueriesData<DiscoveryV2OverviewResponse>(
+          { queryKey: ['discovery-v2-overview', apiBaseUrl, liveWorkspaceId] },
+          (prev) => {
+            if (!prev) return prev;
+            const nextOpportunities = res.trend_opportunities
+              ? v2Category && v2Category !== 'all'
+                ? res.trend_opportunities.filter((opp) => opp.category_v2 === v2Category)
+                : res.trend_opportunities
+              : prev.trend_opportunities;
+            return {
+              ...prev,
+              google_trends_health: res.health,
+              sources: res.sources ?? prev.sources,
+              trend_opportunities: nextOpportunities,
+            };
+          }
+        );
+      }
+      await invalidateAll();
       if (!res.ok) {
         setPanelMsg({ tone: 'err', text: res.error || 'Google Trends India RSS sync failed.' });
         return;
       }
+      const parsed = res.raw_items_count ?? res.health.raw_items_count ?? 0;
+      const filtered = res.product_trends_count ?? res.health.product_trends_count ?? 0;
+      const matched = res.matched_catalog_count ?? res.health.matched_catalog_count ?? 0;
+      const unmatched = res.unmatched_trends_count ?? res.health.unmatched_trends_count ?? 0;
       const msg = res.cached
-        ? `Google Trends RSS cache is fresh (TTL ${res.health.cache_ttl_minutes} min).`
-        : `Google Trends India RSS synced: ${res.raw_items_count ?? 0} parsed, ${res.product_trends_count ?? 0} product trend(s), ${res.new_opportunities?.length ?? 0} new research opportunity(ies). Search interest only — not verified sales.`;
+        ? `Google Trends RSS cache is fresh (TTL ${res.health.cache_ttl_minutes} min): ${parsed} parsed, ${filtered} product-related, ${matched} matched, ${unmatched} unmatched.`
+        : filtered === 0
+          ? `Google Trends India RSS synced: ${parsed} parsed, 0 product-related trends matching enabled categories (0 matched, 0 unmatched). Nothing fabricated.`
+          : `Google Trends India RSS synced: ${parsed} parsed, ${filtered} product-related, ${matched} matched, ${unmatched} unmatched (${res.new_opportunities?.length ?? 0} new). Search interest only — not verified sales.`;
       setPanelMsg({ tone: 'ok', text: msg });
       onNotify?.('Google Trends RSS synced.');
     },
@@ -516,15 +546,27 @@ export function DiscoveryDashboardPanel({
                 {' · '}
                 Last synced:{' '}
                 <span className="text-slate-700 dark:text-slate-200">
-                  {formatIst(data.google_trends_health?.last_success_at)}
+                  {formatIst(data.google_trends_health?.last_success_at ?? data.google_trends_health?.last_fetched_at)}
                 </span>
                 {' · '}
                 Cache TTL: {data.google_trends_health?.cache_ttl_minutes ?? 90} min
-                {' · '}
-                Matched catalog: {data.google_trends_health?.matched_catalog_count ?? 0}
-                {' · '}
-                Research opportunities: {data.trend_opportunities?.length ?? 0}
               </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Parsed: <span className="text-slate-700 dark:text-slate-200 font-medium">{data.google_trends_health?.raw_items_count ?? 0}</span>
+                {' · '}
+                Filtered (product): <span className="text-slate-700 dark:text-slate-200 font-medium">{data.google_trends_health?.product_trends_count ?? 0}</span>
+                {' · '}
+                Matched: <span className="text-slate-700 dark:text-slate-200 font-medium">{data.google_trends_health?.matched_catalog_count ?? 0}</span>
+                {' · '}
+                Unmatched: <span className="text-slate-700 dark:text-slate-200 font-medium">{data.google_trends_health?.unmatched_trends_count ?? 0}</span>
+                {' · '}
+                Saved opportunities: <span className="text-slate-700 dark:text-slate-200 font-medium">{data.trend_opportunities?.length ?? 0}</span>
+              </p>
+              {data.google_trends_health?.sync_outcome === 'no_product_trends' && (
+                <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  Last sync succeeded ({data.google_trends_health.raw_items_count} trend(s) parsed, 0 matched your enabled product categories). No opportunities were fabricated.
+                </p>
+              )}
               <p className="text-[11px] text-amber-700 dark:text-amber-300">
                 Trending search interest only — NOT verified product sales. Unmatched keywords require a real product URL, manual affiliate link, verified identity, and authorized media before content generation.
               </p>
@@ -619,7 +661,9 @@ export function DiscoveryDashboardPanel({
             </div>
           ) : (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800/70 pt-3">
-              No unmatched Google Trends research opportunities recorded yet. Sync the feed or wait for the next 06:00 / 12:00 / 18:00 IST run.
+              {data.google_trends_health?.status === 'healthy' || data.google_trends_health?.status === 'stale'
+                ? 'Last successful sync returned 0 unmatched product-related research opportunities. No items were fabricated.'
+                : 'No unmatched Google Trends research opportunities recorded yet. Sync the feed or wait for the next 06:00 / 12:00 / 18:00 IST run.'}
             </p>
           )}
         </div>
