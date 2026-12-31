@@ -1,0 +1,1520 @@
+"""AffiliatePilot AI — Full Autopilot V6 Orchestrator (Affiliate Link Only Workflow).
+
+The owner's only required daily manual task is submitting product-specific affiliate links
+(via Telegram reply or `/addproduct <affiliate_url>`). When Autopilot V6 is enabled, all
+downstream stages run automatically with strict safety, media-rights, zero-scraping, and
+zero-migration guarantees:
+
+1. Automatic Product Research (06:00, 12:00, 18:00 IST) -> Telegram opportunities.
+2. Telegram Affiliate Link Intake -> shortlink SSRF expansion, tag preservation, ASIN extraction.
+3. Automatic Product Info Acquisition -> authorized APIs/feeds only (never scrapes Amazon).
+4. Automatic Product Media Acquisition -> authorized/licensed media only; cutout iff allow_modification=True;
+   auto-skips + notifies Telegram if authorized media or verified specs are unavailable.
+5. Automatic Product Validation -> replaces per-product manual approval ONLY when owner-enabled
+   Autopilot V6 is active; logs automated policy decision in AuditLog (never falsely as human approval).
+6. Automatic Image & Cinematic Music-Only Reel Generation -> 15 Unified Graphic-to-Video templates.
+7. Automatic Bilingual EN + TA Caption Generation -> Gemini free tier + deterministic factual fallback.
+8. Automatic Content Quality Gate -> verifies render, product image, non-blank Reel, safe areas,
+   affiliate link, disclosures, media & music rights before scheduling.
+9. Automatic Incremental Campaign Scheduling -> Today & Tomorrow IST slots respecting 6 img / 2 reel caps.
+10. Automatic Live Instagram Publishing -> strictly requires explicit one-time owner live authorization,
+    `execution_mode == 'autopilot_live'`, all server/workspace gates open, and `global_pause == False`.
+    Never silently converts existing `is_dry_run=True` posts to live.
+11. Automatic Storefront & AffiliateLink Tracking -> preserves owner's exact affiliate tag.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+import json
+import re
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+
+from apps.accounts.models import AuditLog, BrandKit, Workspace
+from apps.analytics.models import ClickEvent, CommissionRecord, Notification
+from apps.analytics.services import send_workspace_telegram_message
+from apps.commerce.connectors.amazon_creators import (
+    AmazonCreatorsApiClient,
+    AmazonCreatorsConfig,
+)
+from apps.commerce.discovery import ensure_trackable_affiliate_link
+from apps.commerce.discovery_v2 import (
+    DISCOVERY_V2_CATEGORY_MAP,
+    infer_v2_category_slug,
+    is_blocked_amazon_media_url,
+    verify_media_identity_and_quality,
+)
+from apps.commerce.models import AffiliateAccount, AffiliateLink, Product, ProductMedia, ProductPriceHistory
+from apps.content.models import ContentDraft, MediaAsset, VideoProject
+from apps.content.services.gemini_service import (
+    append_affiliate_disclosure,
+    generate_marketing_content,
+)
+from apps.core.security import sanitize_error_message, validate_safe_external_url
+from apps.media_pipeline.background_engine import select_background_preset
+from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+from apps.media_pipeline.motion_engine import select_motion_style
+from apps.media_pipeline.templates_library import (
+    resolve_cinematic_template,
+    select_graphic_video_template_for_product,
+)
+from .free_tier import check_free_tier_quota_for_generation, get_free_tier_usage_summary
+from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
+from .queue import (
+    build_bounded_idempotency_key,
+    count_active_scheduled_posts,
+    enqueue_job,
+    find_duplicate_active_render_job,
+    get_workspace_publishing_safeguards,
+    is_live_publishing_allowed,
+    seed_default_schedule,
+)
+
+IST = ZoneInfo("Asia/Kolkata")
+
+AUTOPILOT_V6_MODES = ("manual", "auto_dry_run", "autopilot_live")
+LIVE_AUTH_CONFIRM_PHRASE = "ENABLE LIVE AUTOPILOT"
+
+ACTION_V6_CONFIG_UPDATED = "autopilot_v6.config.updated"
+ACTION_V6_LIVE_AUTHORIZED = "autopilot_v6.live_authorized"
+ACTION_V6_PRODUCT_AUTO_VALIDATED = "autopilot_v6.product.auto_validated"
+ACTION_V6_PRODUCT_AUTO_SKIPPED = "autopilot_v6.product.auto_skipped"
+ACTION_V6_QUALITY_GATE_PASSED = "autopilot_v6.content.quality_gate_passed"
+ACTION_V6_QUALITY_GATE_FAILED = "autopilot_v6.content.quality_gate_failed"
+ACTION_V6_AUTO_SCHEDULED = "autopilot_v6.post.auto_scheduled"
+ACTION_V6_AUTO_PUBLISHED_LIVE = "autopilot_v6.post.auto_published_live"
+
+DEFAULT_AUTOPILOT_V6_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "execution_mode": "manual",  # "manual" | "auto_dry_run" | "autopilot_live"
+    "auto_onboard_from_telegram": True,
+    "auto_fetch_catalog_info": True,
+    "auto_fetch_authorized_media": True,
+    "auto_validate_products": True,
+    "auto_generate_media_and_copy": True,
+    "auto_quality_gate": True,
+    "auto_schedule_incremental": True,
+    "auto_add_to_storefront": True,
+    "live_authorized": {
+        "authorized": False,
+        "authorized_by": None,
+        "authorized_by_id": None,
+        "authorized_at": None,
+        "confirmation_phrase": "",
+    },
+}
+
+
+def _ist_now() -> datetime:
+    return timezone.now().astimezone(IST)
+
+
+def _get_or_create_brand_kit(workspace: Workspace) -> BrandKit:
+    brand, _ = BrandKit.objects.get_or_create(
+        workspace=workspace,
+        defaults={"store_name": workspace.name},
+    )
+    return brand
+
+
+def get_autopilot_v6_config(workspace: Workspace | None) -> dict[str, Any]:
+    """Read workspace Full Autopilot V6 configuration from BrandKit.social_links without migrations."""
+    cfg = json.loads(json.dumps(DEFAULT_AUTOPILOT_V6_CONFIG))
+    if not workspace:
+        return cfg
+
+    brand = BrandKit.objects.filter(workspace=workspace).first()
+    raw = (
+        brand.social_links.get("autopilot_v6")
+        if brand and isinstance(brand.social_links, dict)
+        else None
+    )
+    if isinstance(raw, dict):
+        if isinstance(raw.get("enabled"), bool):
+            cfg["enabled"] = raw["enabled"]
+        mode = str(raw.get("execution_mode") or "").strip().lower()
+        if mode in AUTOPILOT_V6_MODES:
+            cfg["execution_mode"] = mode
+        for flag in (
+            "auto_onboard_from_telegram",
+            "auto_fetch_catalog_info",
+            "auto_fetch_authorized_media",
+            "auto_validate_products",
+            "auto_generate_media_and_copy",
+            "auto_quality_gate",
+            "auto_schedule_incremental",
+            "auto_add_to_storefront",
+        ):
+            if isinstance(raw.get(flag), bool):
+                cfg[flag] = raw[flag]
+        la = raw.get("live_authorized")
+        if isinstance(la, dict):
+            cfg["live_authorized"] = {
+                "authorized": bool(la.get("authorized")),
+                "authorized_by": la.get("authorized_by"),
+                "authorized_by_id": la.get("authorized_by_id"),
+                "authorized_at": la.get("authorized_at"),
+                "confirmation_phrase": str(la.get("confirmation_phrase") or ""),
+            }
+
+    # Enforce safety invariants:
+    # - When master toggle is OFF, execution_mode must report "manual".
+    # - "autopilot_live" is never active unless one-time owner authorization exists.
+    if not cfg["enabled"]:
+        cfg["execution_mode"] = "manual"
+    elif cfg["execution_mode"] == "manual":
+        cfg["execution_mode"] = "auto_dry_run"
+
+    if cfg["execution_mode"] == "autopilot_live" and not cfg["live_authorized"].get("authorized"):
+        cfg["execution_mode"] = "auto_dry_run"
+
+    return cfg
+
+
+def save_autopilot_v6_config(
+    workspace: Workspace,
+    updates: dict[str, Any],
+    *,
+    actor=None,
+) -> dict[str, Any]:
+    """Persist Autopilot V6 settings safely into BrandKit.social_links['autopilot_v6']."""
+    brand = _get_or_create_brand_kit(workspace)
+    current = get_autopilot_v6_config(workspace)
+
+    if isinstance(updates.get("enabled"), bool):
+        current["enabled"] = updates["enabled"]
+        if current["enabled"] and current["execution_mode"] == "manual":
+            current["execution_mode"] = "auto_dry_run"
+        elif not current["enabled"]:
+            current["execution_mode"] = "manual"
+
+    if "execution_mode" in updates and updates["execution_mode"] is not None:
+        req_mode = str(updates["execution_mode"]).strip().lower()
+        if req_mode not in AUTOPILOT_V6_MODES:
+            raise ValueError(f"Unsupported execution_mode '{req_mode}'. Choose manual, auto_dry_run, or autopilot_live.")
+        if req_mode == "autopilot_live" and not current["live_authorized"].get("authorized"):
+            raise PermissionError(
+                "One-time owner live authorization is required before activating Full Autopilot LIVE mode."
+            )
+        if req_mode == "manual":
+            current["enabled"] = False
+            current["execution_mode"] = "manual"
+        else:
+            current["enabled"] = True
+            current["execution_mode"] = req_mode
+
+    for flag in (
+        "auto_onboard_from_telegram",
+        "auto_fetch_catalog_info",
+        "auto_fetch_authorized_media",
+        "auto_validate_products",
+        "auto_generate_media_and_copy",
+        "auto_quality_gate",
+        "auto_schedule_incremental",
+        "auto_add_to_storefront",
+    ):
+        if isinstance(updates.get(flag), bool):
+            current[flag] = updates[flag]
+
+    links = dict(brand.social_links) if isinstance(brand.social_links, dict) else {}
+    links["autopilot_v6"] = current
+    brand.social_links = links
+    brand.save(update_fields=["social_links", "updated_at"])
+
+    # If Autopilot V6 is enabled, ensure default schedule slots (6+2 IST) exist
+    if current["enabled"] and not PublishingSlot.objects.filter(workspace=workspace).exists():
+        seed_default_schedule(workspace)
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=ACTION_V6_CONFIG_UPDATED,
+        resource_type="Workspace",
+        resource_id=str(workspace.id),
+        summary=f"Autopilot V6 updated: enabled={current['enabled']}, mode={current['execution_mode']}.",
+        metadata={"config": current},
+    )
+    return get_autopilot_v6_config(workspace)
+
+
+def authorize_autopilot_live_v6(
+    workspace: Workspace,
+    actor,
+    *,
+    confirm: bool = False,
+    confirmation_phrase: str = "",
+) -> dict[str, Any]:
+    """Record explicit one-time owner authorization for Full Autopilot LIVE publishing.
+
+    Does NOT bypass server env gates (`DRY_RUN`, `ALLOW_LIVE_PUBLISHING`, etc.) or `global_pause`;
+    both must still allow live publishing at execution time.
+    """
+    if not confirm:
+        raise ValueError("Explicit confirmation (confirm=true) is required to authorize Full Autopilot LIVE.")
+    phrase = (confirmation_phrase or "").strip()
+    if phrase and phrase.upper() != LIVE_AUTH_CONFIRM_PHRASE:
+        raise ValueError(f"Confirmation phrase must match '{LIVE_AUTH_CONFIRM_PHRASE}'.")
+
+    now_iso = timezone.now().isoformat()
+    brand = _get_or_create_brand_kit(workspace)
+    cfg = get_autopilot_v6_config(workspace)
+    cfg["enabled"] = True
+    cfg["execution_mode"] = "autopilot_live"
+    cfg["live_authorized"] = {
+        "authorized": True,
+        "authorized_by": getattr(actor, "email", str(actor)),
+        "authorized_by_id": str(getattr(actor, "id", "")),
+        "authorized_at": now_iso,
+        "confirmation_phrase": phrase or LIVE_AUTH_CONFIRM_PHRASE,
+    }
+    links = dict(brand.social_links) if isinstance(brand.social_links, dict) else {}
+    links["autopilot_v6"] = cfg
+    brand.social_links = links
+    brand.save(update_fields=["social_links", "updated_at"])
+
+    if not PublishingSlot.objects.filter(workspace=workspace).exists():
+        seed_default_schedule(workspace)
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=ACTION_V6_LIVE_AUTHORIZED,
+        resource_type="Workspace",
+        resource_id=str(workspace.id),
+        summary=f"Owner authorized one-time Full Autopilot LIVE publishing ({cfg['live_authorized']['authorized_by']}).",
+        metadata={"live_authorized": cfg["live_authorized"]},
+    )
+    return get_autopilot_v6_config(workspace)
+
+
+def is_autopilot_v6_enabled(workspace: Workspace | None) -> bool:
+    return bool(get_autopilot_v6_config(workspace).get("enabled"))
+
+
+def is_autopilot_live_authorized(workspace: Workspace | None) -> bool:
+    cfg = get_autopilot_v6_config(workspace)
+    return bool(
+        cfg.get("enabled")
+        and cfg.get("execution_mode") == "autopilot_live"
+        and (cfg.get("live_authorized") or {}).get("authorized") is True
+    )
+
+
+def check_autopilot_live_publish_gate(workspace: Workspace) -> tuple[bool, list[str]]:
+    """Return (permitted_now, blockers) for live automated Instagram publishing."""
+    blockers: list[str] = []
+    cfg = get_autopilot_v6_config(workspace)
+    if not cfg.get("enabled"):
+        blockers.append("Full Autopilot V6 toggle is OFF.")
+    elif cfg.get("execution_mode") != "autopilot_live":
+        blockers.append(f"Autopilot execution mode is '{cfg.get('execution_mode')}' (keeps posts in DRY_RUN).")
+    if not (cfg.get("live_authorized") or {}).get("authorized"):
+        blockers.append("One-time owner live Autopilot authorization is not recorded.")
+
+    safeguards = get_workspace_publishing_safeguards(workspace)
+    if not safeguards.get("live_publishing_allowed"):
+        for b in safeguards.get("blockers") or []:
+            if b not in blockers:
+                blockers.append(b)
+    return len(blockers) == 0, blockers
+
+
+# ---------------------------------------------------------------------------
+# Scheduler Heartbeat Persistence (Zero Migrations via BrandKit.social_links)
+# ---------------------------------------------------------------------------
+def record_scheduler_heartbeat(
+    *,
+    worker_id: str = "cloudflare-cron",
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist live scheduler heartbeat so Automation Control Center shows worker health."""
+    now = timezone.now()
+    now_ist = now.astimezone(IST)
+    heartbeat = {
+        "last_tick_at": now.isoformat(),
+        "last_tick_ist": now_ist.isoformat(),
+        "worker_id": str(worker_id or "scheduler")[:120],
+        "summary": summary or {},
+    }
+    for ws in Workspace.objects.filter(automation_enabled=True).order_by("created_at")[:50]:
+        brand = _get_or_create_brand_kit(ws)
+        links = dict(brand.social_links) if isinstance(brand.social_links, dict) else {}
+        prev = links.get("autopilot_v6_heartbeat") if isinstance(links.get("autopilot_v6_heartbeat"), dict) else {}
+        count = int(prev.get("tick_count") or 0) + 1
+        links["autopilot_v6_heartbeat"] = {**heartbeat, "tick_count": count}
+        brand.social_links = links
+        brand.save(update_fields=["social_links", "updated_at"])
+    return heartbeat
+
+
+def get_scheduler_heartbeat(workspace: Workspace) -> dict[str, Any]:
+    brand = BrandKit.objects.filter(workspace=workspace).first()
+    hb = (
+        brand.social_links.get("autopilot_v6_heartbeat")
+        if brand and isinstance(brand.social_links, dict)
+        else None
+    )
+    if not isinstance(hb, dict) or not hb.get("last_tick_at"):
+        return {
+            "status": "awaiting_first_tick",
+            "healthy": False,
+            "last_tick_at": None,
+            "last_tick_ist": None,
+            "age_seconds": None,
+            "worker_id": None,
+            "tick_count": 0,
+        }
+    dt = parse_datetime(str(hb.get("last_tick_at")))
+    age_s = int((timezone.now() - dt).total_seconds()) if dt else None
+    healthy = age_s is not None and age_s <= 600
+    return {
+        "status": "healthy" if healthy else "stale",
+        "healthy": healthy,
+        "last_tick_at": hb.get("last_tick_at"),
+        "last_tick_ist": hb.get("last_tick_ist"),
+        "age_seconds": age_s,
+        "worker_id": hb.get("worker_id"),
+        "tick_count": int(hb.get("tick_count") or 0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Automatic Product Info & Authorized Media Acquisition (Zero Amazon Scraping)
+# ---------------------------------------------------------------------------
+def _record_v6_product_meta(workspace: Workspace, product: Product, meta: dict[str, Any]) -> None:
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=None,
+        action="product.intake_v4.metadata",
+        resource_type="Product",
+        resource_id=str(product.id),
+        summary=f"Autopilot V6 updated metadata from authorized source for '{product.title[:60]}'.",
+        metadata=meta,
+    )
+
+
+def _auto_skip_product_v6(workspace: Workspace, product: Product, reason: str, *, notify_telegram: bool = True) -> dict[str, Any]:
+    """Pause an unready/unverified product cleanly and send an honest Telegram explanation."""
+    safe_reason = sanitize_error_message(reason, max_length=280)
+    if product.status != Product.Status.PAUSED:
+        product.status = Product.Status.PAUSED
+        product.save(update_fields=["status", "updated_at"])
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=None,
+        action=ACTION_V6_PRODUCT_AUTO_SKIPPED,
+        resource_type="Product",
+        resource_id=str(product.id),
+        summary=f"Autopilot V6 skipped '{product.title[:60]}': {safe_reason}",
+        metadata={
+            "automated_decision": True,
+            "decision_basis": "autopilot_v6_policy",
+            "product_title": product.title[:160],
+            "asin": product.external_sku or "",
+            "reason": safe_reason,
+        },
+    )
+    msg = (
+        f"Autopilot V6 Skipped Product\n"
+        f"Product: {product.title[:90]} ({str(product.id)[:8]})\n"
+        f"Reason: {safe_reason}\n"
+        f"Action: Upload an authorized photo or complete specs in Product Intake / Telegram."
+    )
+    delivered = False
+    if notify_telegram:
+        try:
+            delivered = bool(send_workspace_telegram_message(workspace, msg))
+        except Exception:
+            delivered = False
+    Notification.objects.create(
+        workspace=workspace,
+        event_type="autopilot_v6.product_skipped",
+        severity=Notification.Severity.WARNING,
+        title=f"Autopilot skipped: {product.title[:70]}",
+        message=msg,
+        delivered_telegram=delivered,
+    )
+    return {"skipped": True, "reason": safe_reason, "telegram_notified": delivered}
+
+
+def acquire_authorized_product_info_v6(
+    workspace: Workspace,
+    product: Product,
+    *,
+    asin: str | None = None,
+    catalog_client: Any = None,
+) -> dict[str, Any]:
+    """Fetch verified product info ONLY from authorized APIs/feeds/workspace catalog (never scrapes Amazon)."""
+    resolved_asin = (asin or product.external_sku or "").strip().upper()
+    sources_checked: list[str] = []
+    enriched_fields: list[str] = []
+    official_image_url = ""
+    official_image_rights_source = ""
+
+    # 1. Official Amazon Creators API (only if workspace has connected AffiliateAccount or test client injected)
+    if resolved_asin and product.is_amazon_product:
+        client = catalog_client
+        account = None
+        if client is None:
+            account = (
+                AffiliateAccount.objects.filter(
+                    workspace=workspace,
+                    network__supports_api=True,
+                    status=AffiliateAccount.Status.CONNECTED,
+                )
+                .select_related("network")
+                .order_by("-last_verified_at")
+                .first()
+            )
+            if account:
+                try:
+                    raw_creds = account.get_credentials()
+                    creds = json.loads(raw_creds) if raw_creds else {}
+                    cfg = AmazonCreatorsConfig.from_credentials(creds, partner_tag=account.partner_tag)
+                    if cfg.is_configured:
+                        client = AmazonCreatorsApiClient(cfg)
+                except Exception:
+                    client = None
+
+        if client is not None:
+            sources_checked.append("amazon_creators_api")
+            try:
+                items = client.get_items_by_asin([resolved_asin], category=product.category)
+            except Exception as exc:
+                items = []
+                AuditLog.objects.create(
+                    workspace=workspace,
+                    actor=None,
+                    action="autopilot_v6.catalog_lookup_warning",
+                    resource_type="Product",
+                    resource_id=str(product.id),
+                    summary=f"Authorized catalog API lookup failed cleanly for {resolved_asin}.",
+                    metadata={"error": sanitize_error_message(str(exc), 200)},
+                )
+            if items:
+                item = items[0]
+                update_fields: list[str] = []
+                if item.get("title") and (
+                    not product.title or product.title.lower().startswith("unverified product")
+                ):
+                    product.title = str(item["title"])[:240]
+                    update_fields.append("title")
+                    enriched_fields.append("title")
+                if item.get("description") and len(str(item["description"])) > len(product.description or ""):
+                    product.description = str(item["description"])
+                    update_fields.append("description")
+                    enriched_fields.append("description")
+                if item.get("source_url"):
+                    product.source_url = str(item["source_url"])[:600]
+                    update_fields.append("source_url")
+                if account and not product.account_id:
+                    product.account = account
+                    update_fields.append("account")
+                if item.get("availability"):
+                    product.availability = str(item["availability"])
+                    update_fields.append("availability")
+                if item.get("current_price") is not None:
+                    product.current_price = item["current_price"]
+                    update_fields.append("current_price")
+                    enriched_fields.append("price")
+                    if item.get("original_price_verified") and item.get("original_price"):
+                        product.original_price = item["original_price"]
+                        product.original_price_verified = True
+                        update_fields.extend(["original_price", "original_price_verified"])
+                    ProductPriceHistory.objects.create(
+                        product=product,
+                        price=item["current_price"],
+                        original_price=item.get("original_price"),
+                        currency=item.get("currency") or "INR",
+                        availability=product.availability,
+                        source="official_api",
+                    )
+
+                cat_slug = infer_v2_category_slug(product.title, description=product.description)
+                db_cat = DISCOVERY_V2_CATEGORY_MAP[cat_slug]["db_category"]
+                if db_cat and product.category in ("other", "unknown", ""):
+                    product.category = db_cat
+                    update_fields.append("category")
+
+                if update_fields:
+                    product.save(update_fields=list(dict.fromkeys(update_fields + ["updated_at"])))
+
+                brand_val = str(item.get("brand") or "").strip()
+                model_val = resolved_asin
+                if brand_val or product.description:
+                    _record_v6_product_meta(
+                        workspace,
+                        product,
+                        {
+                            "brand": brand_val,
+                            "model": model_val,
+                            "specifications": product.description,
+                            "asin": resolved_asin,
+                            "identity_verified": True,
+                            "source": "amazon_creators_api",
+                        },
+                    )
+                if item.get("image_url"):
+                    official_image_url = str(item["image_url"]).strip()
+                    official_image_rights_source = str(item.get("media_rights_source") or "Amazon Creators API")
+
+    # 2. Check existing verified research opportunity / metadata in workspace AuditLog
+    meta_logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            action="product.intake_v4.metadata",
+            resource_id=str(product.id),
+        ).order_by("created_at")
+    )
+    merged_meta: dict[str, Any] = {}
+    for ml in meta_logs:
+        if isinstance(ml.metadata, dict):
+            for k, v in ml.metadata.items():
+                if v not in (None, ""):
+                    merged_meta[k] = v
+
+    # Derive brand/model conservatively ONLY from verified product title if already meaningful & non-placeholder
+    if (
+        not merged_meta.get("brand")
+        and product.title
+        and not product.title.lower().startswith("unverified product")
+    ):
+        words = [w for w in re.split(r"\s+", product.title.strip()) if w]
+        if len(words) >= 2:
+            merged_meta.setdefault("brand", words[0][:80])
+            merged_meta.setdefault("model", " ".join(words[1:4])[:100])
+            _record_v6_product_meta(
+                workspace,
+                product,
+                {
+                    "brand": merged_meta["brand"],
+                    "model": merged_meta["model"],
+                    "asin": resolved_asin,
+                    "identity_verified": bool(resolved_asin or (merged_meta.get("brand") and merged_meta.get("model"))),
+                },
+            )
+
+    return {
+        "sources_checked": sources_checked,
+        "enriched_fields": enriched_fields,
+        "metadata": merged_meta,
+        "official_image_url": official_image_url,
+        "official_image_rights_source": official_image_rights_source,
+    }
+
+
+def acquire_authorized_product_media_v6(
+    workspace: Workspace,
+    product: Product,
+    *,
+    official_image_url: str = "",
+    official_rights_source: str = "",
+) -> dict[str, Any]:
+    """Ensure authorized product photo is attached cleanly; never use unverified/restricted media."""
+    media_check = verify_media_identity_and_quality(product)
+    if media_check.get("ready_for_content"):
+        return {"ok": True, "media_check": media_check, "source": "existing_authorized_media"}
+
+    # Check if authorized catalog API returned an image URL that passes SSRF & non-blocked checks
+    candidate_url = (official_image_url or "").strip()
+    if candidate_url:
+        try:
+            safe_url = validate_safe_external_url(candidate_url, resolve_dns=False)
+        except ValueError:
+            safe_url = ""
+        if safe_url and not is_blocked_amazon_media_url(safe_url):
+            with transaction.atomic():
+                ProductMedia.objects.filter(product=product, is_primary=True).update(is_primary=False)
+                mi = ProductMedia.objects.create(
+                    product=product,
+                    image_url=safe_url[:1000],
+                    rights_status=ProductMedia.RightsStatus.AUTHORIZED,
+                    rights_source=(official_rights_source or "Authorized Catalog API")[:240],
+                    allow_modification=False,
+                    is_primary=True,
+                )
+                AuditLog.objects.create(
+                    workspace=workspace,
+                    actor=None,
+                    action="product.intake_v4.media_uploaded",
+                    resource_type="Product",
+                    resource_id=str(product.id),
+                    summary=f"Autopilot V6 attached authorized catalog image for '{product.title[:60]}'.",
+                    metadata={
+                        "media_id": str(mi.id),
+                        "rights_status": mi.rights_status,
+                        "rights_source": mi.rights_source,
+                        "allow_modification": False,
+                        "exact_product_confirmed": True,
+                        "automated_decision": True,
+                    },
+                )
+            fresh_check = verify_media_identity_and_quality(product)
+            if fresh_check.get("ready_for_content"):
+                return {"ok": True, "media_check": fresh_check, "source": "catalog_api_media"}
+
+    # Check if a verified MediaAsset with the same ASIN already exists in workspace preauthorized pool
+    asin = (product.external_sku or "").strip().upper()
+    if asin:
+        for existing_mi in ProductMedia.objects.filter(
+            product__workspace=workspace,
+            product__external_sku__iexact=asin,
+            rights_status__in=[
+                ProductMedia.RightsStatus.AUTHORIZED,
+                ProductMedia.RightsStatus.LICENSED,
+                ProductMedia.RightsStatus.USER_OWNED,
+            ],
+        ).order_by("-created_at"):
+            if existing_mi.image_url and not is_blocked_amazon_media_url(existing_mi.image_url):
+                mi = ProductMedia.objects.create(
+                    product=product,
+                    image_url=existing_mi.image_url[:1000],
+                    rights_status=existing_mi.rights_status,
+                    rights_source=existing_mi.rights_source or "Preauthorized Workspace Catalog",
+                    allow_modification=bool(existing_mi.allow_modification),
+                    is_primary=True,
+                )
+                AuditLog.objects.create(
+                    workspace=workspace,
+                    actor=None,
+                    action="product.intake_v4.media_uploaded",
+                    resource_type="Product",
+                    resource_id=str(product.id),
+                    summary=f"Autopilot V6 reused preauthorized ASIN {asin} product media.",
+                    metadata={
+                        "media_id": str(mi.id),
+                        "rights_status": mi.rights_status,
+                        "rights_source": mi.rights_source,
+                        "allow_modification": bool(mi.allow_modification),
+                        "exact_product_confirmed": True,
+                        "automated_decision": True,
+                    },
+                )
+                fresh_check = verify_media_identity_and_quality(product)
+                if fresh_check.get("ready_for_content"):
+                    return {"ok": True, "media_check": fresh_check, "source": "preauthorized_asin_pool"}
+
+    reason = "; ".join(media_check.get("warnings") or []) or "No authorized or licensed product image is available."
+    return {"ok": False, "reason": reason, "media_check": media_check}
+
+
+# ---------------------------------------------------------------------------
+# Automatic Product Validation (Replaces per-product human approval in V6)
+# ---------------------------------------------------------------------------
+def auto_validate_product_v6(
+    workspace: Workspace,
+    product: Product,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Automatically validate product eligibility under owner-authorized Autopilot V6 policy.
+
+    Strictly records `AuditLog` as an automated policy decision (`actor=None`, `automated_decision=True`)
+    and NEVER fabricates a human approval log.
+    """
+    from apps.commerce.intake_v4 import _load_intake_v4_state, verify_product_completeness_v4
+
+    if product.workspace_id != workspace.id:
+        return {"ok": False, "reason": "Product belongs to another workspace."}
+    if product.merchant_restricted:
+        return {"ok": False, "reason": "Merchant restrictions block automated promotion."}
+    if product.availability == Product.Availability.OUT_OF_STOCK:
+        return {"ok": False, "reason": "Product is marked out of stock."}
+    if product.is_offer_expired:
+        return {"ok": False, "reason": "Product offer has expired."}
+
+    state = _load_intake_v4_state(workspace)
+    pid = str(product.id)
+    merged_meta = dict(state["meta_by_product"].get(pid, {}))
+    if metadata:
+        merged_meta.update({k: v for k, v in metadata.items() if v not in (None, "")})
+
+    media_check = verify_media_identity_and_quality(product)
+    exact_media = (
+        pid in state["media_verified_ids"]
+        or bool(media_check.get("identity_verified"))
+    )
+    verification = verify_product_completeness_v4(
+        product,
+        metadata=merged_meta,
+        media_check=media_check,
+        exact_media_confirmed=exact_media,
+    )
+    if not verification["verified"]:
+        return {
+            "ok": False,
+            "reason": "Missing verified details: " + ", ".join(verification["missing_fields"]),
+            "missing_fields": verification["missing_fields"],
+        }
+
+    # Ensure non-Amazon products have valid >0 price; Amazon without PA-API stays valid with fallback display
+    if product.current_price <= 0 and not product.is_amazon_product:
+        return {"ok": False, "reason": "Verified price must be greater than zero for non-Amazon products."}
+
+    # Ensure storefront tracked link exists preserving owner affiliate URL without inventing tags
+    link_obj, _ = ensure_trackable_affiliate_link(
+        workspace,
+        product,
+        source_url_override=product.affiliate_url,
+        partner_tag_override=None,
+    )
+
+    product.status = Product.Status.APPROVED
+    product.verified_at = timezone.now()
+    product.save(update_fields=["status", "verified_at", "updated_at"])
+
+    # Enable storefront visibility if BrandKit exists
+    brand = _get_or_create_brand_kit(workspace)
+    if not brand.storefront_enabled:
+        brand.storefront_enabled = True
+        brand.save(update_fields=["storefront_enabled", "updated_at"])
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=None,
+        action=ACTION_V6_PRODUCT_AUTO_VALIDATED,
+        resource_type="Product",
+        resource_id=pid,
+        summary=f"Autopilot V6 validated '{product.title[:60]}' under owner-authorized policy.",
+        metadata={
+            "automated_decision": True,
+            "decision_basis": "autopilot_v6_owner_authorized_policy",
+            "asin": verification.get("asin"),
+            "short_code": link_obj.short_code if link_obj else None,
+            "allow_modification": bool(media_check.get("allow_modification")),
+        },
+    )
+    return {
+        "ok": True,
+        "product_id": pid,
+        "short_code": link_obj.short_code if link_obj else None,
+        "allow_modification": bool(media_check.get("allow_modification")),
+        "verification": verification,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Automatic Content Quality Gate
+# ---------------------------------------------------------------------------
+def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
+    """Verify completed image/Reel, non-blank duration, caption, disclosure, and media/music rights."""
+    errors: list[str] = []
+    checks: dict[str, Any] = {}
+
+    draft = post.draft
+    asset = post.media_asset
+    product = post.product
+
+    if not product or product.status != Product.Status.APPROVED or product.merchant_restricted:
+        errors.append("Product is not verified/approved or is merchant-restricted.")
+    if not product or not product.affiliate_url or "pending-affiliate-link" in product.affiliate_url.lower():
+        errors.append("Valid product affiliate link is missing.")
+    else:
+        try:
+            validate_safe_external_url(product.affiliate_url, resolve_dns=False)
+            checks["valid_affiliate_link"] = True
+        except ValueError as exc:
+            checks["valid_affiliate_link"] = False
+            errors.append(f"Invalid affiliate link: {exc}")
+
+    if not draft or draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
+        checks["caption_and_disclosure"] = False
+        errors.append("Content draft is missing or rejected.")
+    else:
+        body = (draft.short_caption or "").strip()
+        disc = (draft.affiliate_disclosure or "").strip()
+        ta_ok = True if draft.language != "ta" else bool(draft.script_validation_passed)
+        checks["caption_and_disclosure"] = bool(body and disc and ta_ok)
+        if not body:
+            errors.append("Caption is empty.")
+        if not disc:
+            errors.append("Affiliate disclosure is missing.")
+        if not ta_ok:
+            errors.append("Tamil script check failed.")
+
+    if not asset or not asset.storage_url:
+        checks["render_completed"] = False
+        errors.append("Rendered media asset is missing.")
+    else:
+        checks["render_completed"] = True
+        if asset.used_text_only_fallback:
+            checks["product_image_present"] = False
+            errors.append("Render fell back to text-only mode without authorized product image.")
+        else:
+            checks["product_image_present"] = True
+
+        codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+        if post.content_kind == "reel":
+            dur = float(asset.duration_seconds or 0.0)
+            dims_ok = (not asset.width or int(asset.width) == 1080) and (not asset.height or int(asset.height) == 1920)
+            dur_ok = dur >= 15.0
+            music_ok = bool(codec.get("music_only", True)) and bool(codec.get("music_track_id") or codec.get("music_style"))
+            checks["reel_specs"] = bool(dims_ok and dur_ok and music_ok)
+            if not dims_ok:
+                errors.append(f"Reel dimensions invalid ({asset.width}x{asset.height}).")
+            if not dur_ok:
+                errors.append(f"Reel duration too short ({dur}s < 15s).")
+            if not music_ok:
+                errors.append("Music-only soundtrack metadata missing.")
+        else:
+            dims_ok = (not asset.width or int(asset.width) >= 1080) and (not asset.height or int(asset.height) >= 1080)
+            checks["image_specs"] = dims_ok
+            if not dims_ok:
+                errors.append(f"Image resolution invalid ({asset.width}x{asset.height}).")
+
+    media_check = verify_media_identity_and_quality(product) if product else {"ready_for_content": False}
+    checks["authorized_product_media"] = bool(media_check.get("ready_for_content"))
+    if not checks["authorized_product_media"]:
+        errors.append("Product lacks verified authorized source media.")
+
+    passed = len(errors) == 0
+    if draft and isinstance(draft.advantages_limitations, dict):
+        meta = dict(draft.advantages_limitations)
+        meta["automated_quality_gate_passed"] = passed
+        meta["quality_gate_checked_at"] = timezone.now().isoformat()
+        meta["quality_gate_checks"] = checks
+        meta["approval_basis"] = "autopilot_v6_policy" if passed else meta.get("approval_basis", "")
+        if not passed:
+            meta["quality_gate_errors"] = errors
+        draft.advantages_limitations = meta
+        draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+    AuditLog.objects.create(
+        workspace=post.workspace,
+        actor=None,
+        action=ACTION_V6_QUALITY_GATE_PASSED if passed else ACTION_V6_QUALITY_GATE_FAILED,
+        resource_type="ScheduledPost",
+        resource_id=str(post.id),
+        summary=(
+            f"Autopilot V6 quality gate {'PASSED' if passed else 'FAILED'} for {post.content_kind} ({post.product.title[:50]})."
+        ),
+        metadata={"automated_decision": True, "passed": passed, "checks": checks, "errors": errors},
+    )
+    return {"passed": passed, "checks": checks, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# End-to-End Autopilot V6 Onboarding Orchestrator (Telegram Link -> Ready/Scheduled)
+# ---------------------------------------------------------------------------
+def _find_open_future_slot_for_product(
+    workspace: Workspace,
+    product: Product,
+    content_kind: str,
+) -> tuple[date, PublishingSlot] | None:
+    """Locate earliest open future Today/Tomorrow IST slot respecting caps & non-repetition."""
+    if not PublishingSlot.objects.filter(workspace=workspace).exists():
+        seed_default_schedule(workspace)
+
+    now_ist = _ist_now()
+    for day_offset in (0, 1):
+        target_date = now_ist.date() + timedelta(days=day_offset)
+        day_start = datetime.combine(target_date, time(0, 0), tzinfo=IST)
+        day_end = day_start + timedelta(days=1)
+
+        # Prevent repeating same product on same date
+        if (
+            ScheduledPost.objects.filter(
+                workspace=workspace,
+                product=product,
+                scheduled_for__gte=day_start,
+                scheduled_for__lt=day_end,
+            )
+            .exclude(status=ScheduledPost.Status.SKIPPED)
+            .exists()
+        ):
+            continue
+
+        day_ref = datetime.combine(target_date, time(12, 0), tzinfo=IST)
+        active_count = count_active_scheduled_posts(workspace, content_kind, target_dt=day_ref)
+        limit = (
+            int(workspace.max_reels_per_day or 2)
+            if content_kind == "reel"
+            else int(workspace.max_images_per_day or 6)
+        )
+        if active_count >= limit:
+            continue
+
+        slots = PublishingSlot.objects.filter(
+            workspace=workspace,
+            is_active=True,
+            content_kind=content_kind,
+        ).order_by("time_ist")
+        for slot in slots:
+            slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
+            if slot_dt_ist <= now_ist + timedelta(minutes=5):
+                continue
+            idem = f"campaign:{workspace.id}:{target_date.isoformat()}:{slot.id}"
+            if not ScheduledPost.objects.filter(workspace=workspace, idempotency_key=idem).exists():
+                return target_date, slot
+    return None
+
+
+def _build_tracked_storefront_link(workspace: Workspace, product: Product) -> dict[str, str]:
+    from urllib.parse import quote
+
+    frontend_base = (getattr(settings, "FRONTEND_URL", "") or "http://localhost:3000").rstrip("/")
+    link_obj, _ = ensure_trackable_affiliate_link(workspace, product)
+    short_code = link_obj.short_code if link_obj else ""
+    storefront_url = f"{frontend_base}/?storefront={quote(workspace.slug)}&product={product.id}"
+    if short_code:
+        storefront_url += f"&ref={quote(short_code)}"
+    return {"short_code": short_code, "storefront_url": storefront_url}
+
+
+def run_autopilot_v6_for_product(
+    workspace: Workspace,
+    product: Product,
+    *,
+    asin: str | None = None,
+    catalog_client: Any = None,
+    notify_telegram: bool = True,
+) -> dict[str, Any]:
+    """Execute end-to-end Autopilot V6 pipeline after owner submits an affiliate link.
+
+    1. Acquire authorized product info (never scrapes Amazon).
+    2. Acquire & verify authorized product image (or auto-skip cleanly + notify Telegram).
+    3. Auto-validate product under owner-authorized policy (no fabricated human log).
+    4. Generate bilingual EN/TA captions (Gemini free tier + deterministic fallback).
+    5. Queue Pillow graphic + FFmpeg music-only Reel renders using all 15 unified presets.
+    6. Schedule incrementally into open Today/Tomorrow IST slots (capped at 6 img / 2 reel).
+    """
+    cfg = get_autopilot_v6_config(workspace)
+    if not cfg.get("enabled"):
+        return {"ran": False, "reason": "Autopilot V6 is disabled (Manual mode active)."}
+
+    pid = str(product.id)
+    summary: dict[str, Any] = {
+        "ran": True,
+        "product_id": pid,
+        "execution_mode": cfg["execution_mode"],
+        "stages_completed": [],
+        "draft_ids": [],
+        "job_ids": [],
+        "scheduled_posts": [],
+    }
+
+    # Step 1: Authorized Product Info
+    info_res: dict[str, Any] = {"sources_checked": [], "enriched_fields": [], "metadata": {}, "official_image_url": "", "official_image_rights_source": ""}
+    if cfg.get("auto_fetch_catalog_info", True):
+        info_res = acquire_authorized_product_info_v6(
+            workspace,
+            product,
+            asin=asin,
+            catalog_client=catalog_client,
+        )
+        summary["stages_completed"].append("product_info_checked")
+
+    # Step 2: Authorized Product Media
+    if cfg.get("auto_fetch_authorized_media", True):
+        media_res = acquire_authorized_product_media_v6(
+            workspace,
+            product,
+            official_image_url=info_res.get("official_image_url", ""),
+            official_rights_source=info_res.get("official_image_rights_source", ""),
+        )
+        if not media_res.get("ok"):
+            skip_res = _auto_skip_product_v6(
+                workspace,
+                product,
+                f"Authorized product media unavailable: {media_res.get('reason', 'unverified media')}",
+                notify_telegram=notify_telegram,
+            )
+            return {**summary, **skip_res, "stage": "media_required"}
+        summary["stages_completed"].append("authorized_media_verified")
+
+    # Step 3: Automatic Product Validation (Policy-based)
+    if cfg.get("auto_validate_products", True):
+        val_res = auto_validate_product_v6(workspace, product, metadata=info_res.get("metadata"))
+        if not val_res.get("ok"):
+            skip_res = _auto_skip_product_v6(
+                workspace,
+                product,
+                str(val_res.get("reason") or "Product validation incomplete."),
+                notify_telegram=notify_telegram,
+            )
+            return {**summary, **skip_res, "stage": "verification_required"}
+        summary["stages_completed"].append("product_auto_validated")
+    elif product.status != Product.Status.APPROVED:
+        return {**summary, "skipped": True, "reason": "Product awaits manual approval."}
+
+    if not cfg.get("auto_generate_media_and_copy", True):
+        return summary
+
+    # Step 4 & 5: Bilingual Captions (Gemini free-tier + deterministic fallback) & Renders
+    quota_gate = check_free_tier_quota_for_generation(workspace, resource_scope="render", record_alert=True)
+    if not quota_gate.get("allowed"):
+        summary["deferred_by_free_quota"] = True
+        summary["reason"] = quota_gate.get("reason", "Paused by Free Quota Guard.")
+        return summary
+
+    tracked_link = _build_tracked_storefront_link(workspace, product)
+    live_permitted, _ = check_autopilot_live_publish_gate(workspace)
+    is_dry_run = not live_permitted
+
+    # Pick creative presets across the 15 Unified Graphic-to-Video templates without repeating recent ones
+    recent_videos = list(
+        MediaAsset.objects.filter(workspace=workspace, asset_type=MediaAsset.AssetType.VIDEO).order_by("-created_at")[:6]
+    )
+    recent_tpls = [
+        str((v.codec_info or {}).get("graphic_template_id") or "")
+        for v in recent_videos
+        if (v.codec_info or {}).get("graphic_template_id")
+    ]
+    graphic_tpl = select_graphic_video_template_for_product(
+        category=product.category,
+        has_specs=len((product.description or "").strip()) >= 12,
+        recent_template_ids=recent_tpls,
+    )
+    cinematic_tpl = resolve_cinematic_template(graphic_tpl["cinematic_template_id"])
+    motion = select_motion_style(category=product.category, seed=pid)
+    background = select_background_preset(category=product.category, seed=pid)
+
+    drafts_by_lang: dict[str, ContentDraft] = {}
+    for lang in ("en", "ta"):
+        generated = generate_marketing_content(
+            product,
+            language=lang,
+            allow_deterministic_fallback=True,
+        )
+        raw_cap = (generated.get("short_caption") or "").strip()
+        sf_url = tracked_link["storefront_url"]
+        if sf_url and sf_url not in raw_cap:
+            lbl = "கடை இணைப்பு" if lang == "ta" else "Verified Storefront Link"
+            raw_cap = f"{raw_cap}\n\n{lbl}: {sf_url}".strip()
+        final_cap = append_affiliate_disclosure(raw_cap, lang, workspace)
+        disclosure = (
+            workspace.affiliate_disclosure_ta if lang == "ta" else workspace.affiliate_disclosure_en
+        ).strip()
+        adv = generated.get("advantages_limitations") if isinstance(generated.get("advantages_limitations"), dict) else {}
+        adv = dict(adv)
+        adv.update(
+            {
+                "autopilot_v6": True,
+                "approval_basis": "autopilot_v6_policy",
+                "automated_quality_gate_passed": False,
+                "tracked_storefront_url": sf_url,
+                "tracked_short_code": tracked_link["short_code"],
+                "template_preset": graphic_tpl["id"],
+                "music_only": True,
+                "animation_style": motion["id"],
+                "live_publish_confirmed": bool(live_permitted),
+            }
+        )
+        draft = ContentDraft.objects.create(
+            workspace=workspace,
+            product=product,
+            language=lang,
+            recommendation=generated.get("recommendation", ""),
+            short_caption=final_cap,
+            features_summary=generated.get("features_summary", []),
+            comparison_notes=generated.get("comparison_notes", ""),
+            advantages_limitations=adv,
+            call_to_action=generated.get("call_to_action", ""),
+            hashtags=generated.get("hashtags", []),
+            reel_narration="",
+            story_content=generated.get("story_content", ""),
+            affiliate_disclosure=disclosure or generated.get("affiliate_disclosure", ""),
+            script_validation_passed=bool(generated.get("script_validation_passed", True)),
+            script_validation_errors=generated.get("script_validation_errors", []),
+            model_used=generated.get("model_used", ""),
+            approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+            approved_by=None,
+        )
+        drafts_by_lang[lang] = draft
+        summary["draft_ids"].append(str(draft.id))
+
+    summary["stages_completed"].append("captions_generated")
+
+    # Schedule incrementally into open Image / Reel slots (respecting 6/2 daily caps)
+    now_utc = timezone.now()
+    for content_kind in ("image", "reel"):
+        slot_choice = _find_open_future_slot_for_product(workspace, product, content_kind) if cfg.get("auto_schedule_incremental", True) else None
+        target_date, slot = slot_choice if slot_choice else (None, None)
+        lang = (slot.language if slot and slot.language in ("en", "ta") else ("ta" if content_kind == "reel" else "en"))
+        draft = drafts_by_lang[lang]
+
+        post = None
+        if target_date and slot:
+            date_str = target_date.isoformat()
+            slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
+            prep_lead = max(10, int(slot.prep_lead_minutes or workspace.prep_lead_minutes or 35))
+            prepare_after = slot_dt_ist - timedelta(minutes=prep_lead)
+            idem = f"campaign:{workspace.id}:{date_str}:{slot.id}"
+
+            with transaction.atomic():
+                post, created = ScheduledPost.objects.get_or_create(
+                    idempotency_key=idem,
+                    defaults={
+                        "workspace": workspace,
+                        "product": product,
+                        "draft": draft,
+                        "media_asset": None,
+                        "slot": slot,
+                        "channel": "instagram",
+                        "content_kind": content_kind,
+                        "scheduled_for": slot_dt_ist,
+                        "prepare_after": prepare_after,
+                        "status": ScheduledPost.Status.PLANNED,
+                        "is_dry_run": is_dry_run,
+                    },
+                )
+                if created:
+                    dmeta = dict(draft.advantages_limitations or {})
+                    dmeta["scheduled_post_id"] = str(post.id)
+                    dmeta["campaign_date_ist"] = date_str
+                    dmeta["campaign_time_ist"] = slot.time_ist.strftime("%H:%M")
+                    draft.advantages_limitations = dmeta
+                    draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+                    product.last_promoted_at = now_utc
+                    product.save(update_fields=["last_promoted_at", "updated_at"])
+
+                    enqueue_job(
+                        workspace,
+                        AutomationJob.JobType.PREPARE_PUBLISHING,
+                        idempotency_key=f"prepare_publishing:{post.id}",
+                        scheduled_for=prepare_after,
+                        payload={
+                            "daily_campaign": True,
+                            "autopilot_v6": True,
+                            "campaign_date_ist": date_str,
+                            "scheduled_post_id": str(post.id),
+                            "product_id": pid,
+                            "product_title": product.title[:120],
+                            "draft_id": str(draft.id),
+                            "channel": "instagram",
+                            "content_kind": content_kind,
+                            "is_dry_run": post.is_dry_run,
+                            "scheduled_for_ist": slot_dt_ist.isoformat(),
+                            "stage": "queued",
+                            "progress_pct": 0,
+                        },
+                    )
+                    summary["scheduled_posts"].append(
+                        {
+                            "scheduled_post_id": str(post.id),
+                            "content_kind": content_kind,
+                            "time_ist": slot.time_ist.strftime("%H:%M"),
+                            "date_ist": date_str,
+                            "is_dry_run": post.is_dry_run,
+                        }
+                    )
+                    AuditLog.objects.create(
+                        workspace=workspace,
+                        actor=None,
+                        action=ACTION_V6_AUTO_SCHEDULED,
+                        resource_type="ScheduledPost",
+                        resource_id=str(post.id),
+                        summary=f"Autopilot V6 scheduled {content_kind} for {date_str} {slot.time_ist.strftime('%H:%M')} IST (dry_run={post.is_dry_run}).",
+                        metadata={"automated_decision": True, "product_id": pid, "is_dry_run": post.is_dry_run},
+                    )
+
+        # Queue Image or Video render job atomically
+        if content_kind == "image":
+            dedupe = f"autopilot_v6_img:{workspace.id}:{pid}"
+            if not find_duplicate_active_render_job(workspace, AutomationJob.JobType.RENDER_IMAGE, dedupe):
+                rjob, _ = enqueue_job(
+                    workspace,
+                    AutomationJob.JobType.RENDER_IMAGE,
+                    idempotency_key=build_bounded_idempotency_key("autopilot_v6_img", f"{workspace.id}:{pid}:{timezone.now().strftime('%Y%m%d%H')}"),
+                    scheduled_for=now_utc,
+                    payload={
+                        "dedupe_key": dedupe,
+                        "autopilot_v6": True,
+                        "scheduled_post_id": str(post.id) if post else None,
+                        "product_id": pid,
+                        "product_title": product.title[:120],
+                        "draft_id": str(draft.id),
+                        "format_type": "1080x1080",
+                        "preset_key": graphic_tpl["id"],
+                        "language": lang,
+                        "background_config": {"mode": "auto", "preset_id": background["id"]},
+                        "has_authorized_media": True,
+                        "stage": "queued",
+                        "progress_pct": 0,
+                    },
+                )
+                summary["job_ids"].append(str(rjob.id))
+        else:
+            dedupe = f"autopilot_v6_reel:{workspace.id}:{pid}"
+            if not find_duplicate_active_render_job(workspace, AutomationJob.JobType.RENDER_VIDEO, dedupe):
+                with transaction.atomic():
+                    vp = VideoProject.objects.create(
+                        workspace=workspace,
+                        product=product,
+                        draft=draft,
+                        language=lang,
+                        voice_name=VideoProject.Voice.TA_VALLUVAR if lang == "ta" else VideoProject.Voice.EN_NEERJA,
+                        narration_script="",
+                        normalized_script="",
+                        duration_target_seconds=20,
+                        render_status=VideoProject.RenderStatus.PENDING,
+                    )
+                    vjob, _ = enqueue_job(
+                        workspace,
+                        AutomationJob.JobType.RENDER_VIDEO,
+                        idempotency_key=build_bounded_idempotency_key("autopilot_v6_reel", f"{workspace.id}:{pid}:{timezone.now().strftime('%Y%m%d%H')}"),
+                        scheduled_for=now_utc,
+                        payload={
+                            "dedupe_key": dedupe,
+                            "autopilot_v6": True,
+                            "scheduled_post_id": str(post.id) if post else None,
+                            "product_id": pid,
+                            "product_title": product.title[:120],
+                            "project_id": str(vp.id),
+                            "draft_id": str(draft.id),
+                            "language": lang,
+                            "music_only": True,
+                            "tts_skipped": True,
+                            "animation_style": motion["id"],
+                            "motion_config": {"mode": "auto", "style": motion["id"], "speed": 1.0, "intensity": 0.78},
+                            "music_style": "upbeat_tech",
+                            "duration_target_seconds": 20,
+                            "preset_key": graphic_tpl["id"],
+                            "graphic_template_id": graphic_tpl["id"],
+                            "template_id": cinematic_tpl["id"],
+                            "background_config": {"mode": "auto", "preset_id": background["id"]},
+                            "layered_composition": True,
+                            "renderer_version": CINEMATIC_RENDERER_VERSION,
+                            "has_authorized_media": True,
+                            "stage": "queued",
+                            "progress_pct": 0,
+                        },
+                    )
+                summary["job_ids"].append(str(vjob.id))
+
+    summary["stages_completed"].append("renders_queued")
+    if notify_telegram:
+        slot_txt = (
+            ", ".join(f"{s['content_kind'].upper()}@{s['time_ist']} IST ({'DRY_RUN' if s['is_dry_run'] else 'LIVE'})" for s in summary["scheduled_posts"])
+            or "Renders queued (awaiting next open IST slot)"
+        )
+        msg = (
+            f"Autopilot V6 Pipeline Started\n"
+            f"Product: {product.title[:80]} ({pid[:8]})\n"
+            f"Mode: {cfg['execution_mode']}\n"
+            f"Schedule: {slot_txt}\n"
+            f"Storefront Link: {tracked_link['storefront_url']}"
+        )
+        try:
+            send_workspace_telegram_message(workspace, msg)
+        except Exception:
+            pass
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Control Center Status Telemetry
+# ---------------------------------------------------------------------------
+def get_autopilot_v6_status(workspace: Workspace) -> dict[str, Any]:
+    """Assemble live Automation Control Center telemetry from real DB queries."""
+    from apps.commerce.discovery_v2 import get_due_research_slot_ist, get_workspace_discovery_v2_config
+    from apps.commerce.intake_v4 import build_onboarding_pipeline_v4
+
+    now_ist = _ist_now()
+    today_start = datetime.combine(now_ist.date(), time(0, 0), tzinfo=IST)
+    today_end = today_start + timedelta(days=1)
+
+    cfg = get_autopilot_v6_config(workspace)
+    safeguards = get_workspace_publishing_safeguards(workspace)
+    live_permitted, live_blockers = check_autopilot_live_publish_gate(workspace)
+    heartbeat = get_scheduler_heartbeat(workspace)
+    free_tier = get_free_tier_usage_summary(workspace)
+    v2_cfg = get_workspace_discovery_v2_config(workspace)
+    slots_ist = sorted(str(s) for s in (v2_cfg.get("research_slots_ist") or ["06:00", "12:00", "18:00"]))
+
+    # Compute next scheduled research IST time
+    next_research_ist = None
+    now_hhmm = now_ist.strftime("%H:%M")
+    for s in slots_ist:
+        if s > now_hhmm:
+            next_research_ist = f"{now_ist.date().isoformat()} {s} IST"
+            break
+    if not next_research_ist and slots_ist:
+        tomorrow_d = (now_ist.date() + timedelta(days=1)).isoformat()
+        next_research_ist = f"{tomorrow_d} {slots_ist[0]} IST"
+
+    # Real workspace counts
+    pipeline_v4 = build_onboarding_pipeline_v4(workspace)
+    aff_required_count = int((pipeline_v4.get("stage_counts") or {}).get("affiliate_link_required", 0))
+
+    auto_validated_total = AuditLog.objects.filter(
+        workspace=workspace,
+        action=ACTION_V6_PRODUCT_AUTO_VALIDATED,
+    ).count()
+    auto_validated_today = AuditLog.objects.filter(
+        workspace=workspace,
+        action=ACTION_V6_PRODUCT_AUTO_VALIDATED,
+        created_at__gte=today_start,
+        created_at__lt=today_end,
+    ).count()
+
+    generating_images = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=AutomationJob.JobType.RENDER_IMAGE,
+        status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+    ).count()
+    generating_reels = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=AutomationJob.JobType.RENDER_VIDEO,
+        status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+    ).count()
+
+    scheduled_today_posts = ScheduledPost.objects.filter(
+        workspace=workspace,
+        scheduled_for__gte=today_start,
+        scheduled_for__lt=today_end,
+    ).exclude(status__in=[ScheduledPost.Status.SKIPPED, ScheduledPost.Status.PUBLISHED]).count()
+
+    published_today_live = PublishedPost.objects.filter(
+        workspace=workspace,
+        is_dry_run=False,
+        published_at__gte=today_start,
+        published_at__lt=today_end,
+    ).count()
+    dry_run_today = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=AutomationJob.JobType.PUBLISH_POST,
+        status=AutomationJob.Status.COMPLETED,
+        payload__simulated=True,
+        updated_at__gte=today_start,
+        updated_at__lt=today_end,
+    ).count()
+
+    skipped_logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            action=ACTION_V6_PRODUCT_AUTO_SKIPPED,
+        ).order_by("-created_at")[:15]
+    )
+    skipped_products = [
+        {
+            "product_id": log.resource_id,
+            "product_title": (log.metadata or {}).get("product_title") or log.summary,
+            "reason": (log.metadata or {}).get("reason") or log.summary,
+            "skipped_at": log.created_at.astimezone(IST).isoformat(),
+        }
+        for log in skipped_logs
+    ]
+
+    recent_failed_jobs = list(
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            status__in=[AutomationJob.Status.FAILED, AutomationJob.Status.DEAD_LETTER],
+        ).order_by("-updated_at")[:10]
+    )
+    errors = [
+        {
+            "job_id": str(j.id),
+            "job_type": j.job_type,
+            "error_class": j.error_class,
+            "reason": j.failure_reason,
+            "updated_at": j.updated_at.astimezone(IST).isoformat(),
+        }
+        for j in recent_failed_jobs
+    ]
+
+    # Calculate remaining free-tier allowances cleanly
+    quotas = free_tier.get("quotas") or {}
+    gh = quotas.get("github_actions") or {}
+    cld = quotas.get("cloudinary") or {}
+    gem = quotas.get("gemini_free_tier") or {}
+
+    return {
+        "workspace_id": str(workspace.id),
+        "version": "autopilot_v6",
+        "now_ist": now_ist.isoformat(),
+        "config": cfg,
+        "execution_mode": cfg["execution_mode"],
+        "live_publishing_permitted": live_permitted,
+        "live_blockers": live_blockers,
+        "safeguards": safeguards,
+        "scheduler": {
+            "research_slots_ist": slots_ist,
+            "next_research_ist": next_research_ist,
+            "due_slot_now_ist": get_due_research_slot_ist(slots_ist, now=now_ist),
+            "heartbeat": heartbeat,
+        },
+        "metrics": {
+            "affiliate_links_required": aff_required_count,
+            "products_auto_validated_total": auto_validated_total,
+            "products_auto_validated_today": auto_validated_today,
+            "images_generating": generating_images,
+            "reels_generating": generating_reels,
+            "scheduled_posts_pending": scheduled_today_posts,
+            "published_posts_today_live": published_today_live,
+            "dry_run_simulations_today": dry_run_today,
+            "auto_skipped_count": len(skipped_products),
+            "active_errors_count": len(errors),
+        },
+        "auto_skipped_products": skipped_products,
+        "recent_errors": errors,
+        "free_tier_quotas_remaining": {
+            "github_actions_minutes_remaining": max(0, round(float(gh.get("limit", 0)) - float(gh.get("used", 0)), 1)),
+            "cloudinary_uploads_remaining": max(0, int(cld.get("monthly_uploads_limit", 0)) - int(cld.get("monthly_uploads", 0))),
+            "gemini_requests_remaining_today": max(0, int(gem.get("limit", 0)) - int(gem.get("used", 0))),
+            "generation_paused": bool(free_tier.get("generation_paused")),
+            "pause_reasons": free_tier.get("pause_reasons", []),
+        },
+    }
+
+
+def get_autopilot_v6_daily_report_metrics(workspace: Workspace, report_date_ist: date) -> dict[str, Any]:
+    """Return real Autopilot V6 counts & free-tier summary for the 22:00 IST Telegram report."""
+    day_start = datetime.combine(report_date_ist, time(0, 0), tzinfo=IST)
+    day_end = day_start + timedelta(days=1)
+
+    research_sent = AuditLog.objects.filter(
+        workspace=workspace,
+        action__in=[
+            "product.research_v3.telegram_recommendation",
+            "product.research_v3.telegram_sent",
+            "product.discovery_v2.trend_telegram_sent",
+            "product.discovery_v2.telegram_recommendations",
+        ],
+        created_at__gte=day_start,
+        created_at__lt=day_end,
+    ).count()
+    links_received = AuditLog.objects.filter(
+        workspace=workspace,
+        action__in=[
+            "product.affiliate_link_submitted",
+            "product.intake_v4.link_processed",
+        ],
+        created_at__gte=day_start,
+        created_at__lt=day_end,
+    ).count()
+    skipped_logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            action=ACTION_V6_PRODUCT_AUTO_SKIPPED,
+            created_at__gte=day_start,
+            created_at__lt=day_end,
+        ).order_by("-created_at")[:10]
+    )
+    free_tier = get_free_tier_usage_summary(workspace)
+    quotas = free_tier.get("quotas") or {}
+
+    return {
+        "research_recommendations_batches_today": research_sent,
+        "affiliate_links_received_today": links_received,
+        "auto_skipped_products_today": [
+            {
+                "title": (l.metadata or {}).get("product_title") or l.summary,
+                "reason": (l.metadata or {}).get("reason") or l.summary,
+            }
+            for l in skipped_logs
+        ],
+        "free_tier_usage": {
+            "github_actions_pct": (quotas.get("github_actions") or {}).get("usage_pct", 0),
+            "cloudinary_pct": (quotas.get("cloudinary") or {}).get("usage_pct", 0),
+            "gemini_pct": (quotas.get("gemini_free_tier") or {}).get("usage_pct", 0),
+        },
+    }

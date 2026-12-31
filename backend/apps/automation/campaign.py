@@ -455,8 +455,17 @@ def _generate_campaign_draft(
     template_preset: str,
     reel_meta: dict[str, Any] | None = None,
 ) -> ContentDraft:
-    """Generate Gemini EN/TA copy and save ContentDraft strictly as AWAITING_REVIEW."""
-    generated = generate_marketing_content(product, language=language)
+    """Generate Gemini EN/TA copy (with deterministic V6 fallback when Autopilot V6 is active)."""
+    try:
+        generated = generate_marketing_content(product, language=language)
+    except RuntimeError:
+        from .autopilot_v6 import is_autopilot_v6_enabled
+
+        if not is_autopilot_v6_enabled(workspace):
+            raise
+        from apps.content.services.gemini_service import generate_deterministic_marketing_content
+
+        generated = generate_deterministic_marketing_content(product, language=language)
 
     raw_caption = (generated.get("short_caption") or "").strip()
     storefront_url = tracked_link["storefront_url"]
@@ -625,7 +634,13 @@ def prepare_daily_campaign(
     )
 
     safeguards = get_workspace_publishing_safeguards(workspace)
-    live_allowed = bool(safeguards["live_publishing_allowed"])
+    from .autopilot_v6 import check_autopilot_live_publish_gate, is_autopilot_v6_enabled
+
+    if is_autopilot_v6_enabled(workspace):
+        v6_live_ok, _ = check_autopilot_live_publish_gate(workspace)
+        live_allowed = bool(v6_live_ok)
+    else:
+        live_allowed = bool(safeguards["live_publishing_allowed"])
 
     used_presets: list[str] = []
     used_tracks: list[str] = []
@@ -1073,6 +1088,10 @@ def build_daily_report_payload(workspace: Workspace, report_date_ist: date) -> d
         for pub in live_posts
     ]
 
+    from .autopilot_v6 import get_autopilot_v6_daily_report_metrics
+
+    v6_metrics = get_autopilot_v6_daily_report_metrics(workspace, report_date_ist)
+
     return {
         "date_ist": report_date_ist.isoformat(),
         "live_published_count": len(live_posts),
@@ -1087,6 +1106,7 @@ def build_daily_report_payload(workspace: Workspace, report_date_ist: date) -> d
         "pending_commissions_inr": f"{pending_inr:.2f}",
         "confirmed_commissions_inr": f"{confirmed_inr:.2f}",
         "live_permalinks": permalinks,
+        "autopilot_v6": v6_metrics,
     }
 
 
@@ -1125,6 +1145,22 @@ def send_daily_campaign_report(
         f"• Merchant clicks: {summary['reported_clicks_merchant']} · Conversions: {summary['reported_conversions']}",
         f"• Commissions (INR): ₹{summary['confirmed_commissions_inr']} confirmed · ₹{summary['pending_commissions_inr']} pending",
     ]
+    v6 = summary.get("autopilot_v6") or {}
+    if v6:
+        ft = v6.get("free_tier_usage") or {}
+        lines.append(
+            f"• Research recs sent: {v6.get('research_recommendations_batches_today', 0)} · "
+            f"Affiliate links received: {v6.get('affiliate_links_received_today', 0)}"
+        )
+        lines.append(
+            f"• Free-tier quota usage: GH Actions {ft.get('github_actions_pct', 0)}% · "
+            f"Cloudinary {ft.get('cloudinary_pct', 0)}% · Gemini {ft.get('gemini_pct', 0)}%"
+        )
+        skipped_v6 = v6.get("auto_skipped_products_today") or []
+        if skipped_v6:
+            lines.append(f"• Auto-skipped products ({len(skipped_v6)}):")
+            for item in skipped_v6[:5]:
+                lines.append(f"  - {str(item.get('title') or '')[:42]}: {str(item.get('reason') or '')[:80]}")
     if summary["live_permalinks"]:
         lines.append("Instagram Live Permalinks:")
         for item in summary["live_permalinks"][:10]:
@@ -1230,9 +1266,18 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
         except Exception as exc:
             research_results.append({"workspace_id": str(ws.id), "error": str(exc)[:240]})
 
-        # 1. Advance preparation: always ensure tomorrow IST has its campaign prepared once it reaches 18:00 IST
-        #    (and ensure today IST has any remaining unscheduled future slots if needed).
+        # 1. Advance & incremental preparation:
+        #    When Autopilot V6 is enabled, also incrementally schedule remaining open future Today IST slots;
+        #    always prepare Tomorrow IST once it reaches 18:00 IST.
         try:
+            from .autopilot_v6 import is_autopilot_v6_enabled
+
+            if is_autopilot_v6_enabled(ws):
+                res_today = prepare_daily_campaign(
+                    ws, target_date_ist=today_date, source=worker_id
+                )
+                if res_today.get("planned_count") or res_today.get("errors"):
+                    prep_results.append(res_today)
             if now_ist.hour >= 18:
                 res_tomorrow = prepare_daily_campaign(
                     ws, target_date_ist=tomorrow_date, source=worker_id

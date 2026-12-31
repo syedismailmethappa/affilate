@@ -476,7 +476,18 @@ def validate_scheduled_post_for_execution(
         elif draft.product_id != post.product_id:
             errors.append("ContentDraft does not match the scheduled product.")
         elif draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
-            errors.append(f"ContentDraft is '{draft.approval_status}'; owner/admin approval is required.")
+            from .autopilot_v6 import is_autopilot_v6_enabled
+
+            draft_meta = draft.advantages_limitations if isinstance(draft.advantages_limitations, dict) else {}
+            v6_gate_ok = (
+                is_autopilot_v6_enabled(post.workspace)
+                and draft.approval_status != ContentDraft.ApprovalStatus.REJECTED
+                and draft_meta.get("automated_quality_gate_passed") is True
+            )
+            if v6_gate_ok:
+                draft_ok = True
+            else:
+                errors.append(f"ContentDraft is '{draft.approval_status}'; owner/admin approval is required.")
         else:
             draft_ok = True
 
@@ -676,13 +687,25 @@ def _recheck_live_publish_safeguards(post: ScheduledPost) -> None:
         raise PermissionError("Live Meta publishing blocked: duplicate PublishedPost already exists.")
 
     if _is_campaign_post(post):
-        if not post.draft or post.draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
-            raise PermissionError("Live Meta publishing blocked: campaign draft lacks owner/admin approval.")
+        if not post.draft:
+            raise PermissionError("Live Meta publishing blocked: campaign draft is missing.")
         draft_meta = post.draft.advantages_limitations if isinstance(post.draft.advantages_limitations, dict) else {}
-        if draft_meta.get("live_publish_confirmed") is not True:
-            raise PermissionError(
-                "Live Meta publishing blocked: campaign draft approval did not explicitly confirm live publishing."
-            )
+        if post.draft.approval_status == ContentDraft.ApprovalStatus.APPROVED:
+            if draft_meta.get("live_publish_confirmed") is not True:
+                raise PermissionError(
+                    "Live Meta publishing blocked: campaign draft approval did not explicitly confirm live publishing."
+                )
+        else:
+            from .autopilot_v6 import check_autopilot_live_publish_gate
+
+            v6_live_ok, v6_blockers = check_autopilot_live_publish_gate(post.workspace)
+            if (
+                post.draft.approval_status == ContentDraft.ApprovalStatus.REJECTED
+                or not v6_live_ok
+                or draft_meta.get("automated_quality_gate_passed") is not True
+            ):
+                blocker_msg = "; ".join(v6_blockers) if v6_blockers else "owner/admin approval is required."
+                raise PermissionError(f"Live Meta publishing blocked: {blocker_msg}")
 
     live_ok, reason = is_live_publishing_allowed(post.workspace)
     if not live_ok:
@@ -1138,7 +1161,8 @@ def execute_prepare_publishing_job(job: AutomationJob, worker_id: str) -> dict[s
         post.media_asset = candidate_asset
         post.save(update_fields=["media_asset", "updated_at"])
 
-    # Daily campaign posts must NEVER publish or fail if human review hasn't approved them yet.
+    # Daily campaign posts must NEVER publish or fail if human review hasn't approved them yet
+    # unless Autopilot V6 is enabled and Content Quality Gate passes.
     if _is_campaign_post(post, job):
         draft = post.draft
         if not draft or draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
@@ -1149,36 +1173,69 @@ def execute_prepare_publishing_job(job: AutomationJob, worker_id: str) -> dict[s
                 "Skipped campaign post: content was not approved (linked ContentDraft was rejected or missing).",
             )
         if draft.approval_status != ContentDraft.ApprovalStatus.APPROVED:
-            if timezone.now() >= post.scheduled_for:
-                return _skip_unapproved_campaign_post(
-                    post,
+            from .autopilot_v6 import evaluate_content_quality_gate_v6, is_autopilot_v6_enabled
+
+            if is_autopilot_v6_enabled(post.workspace):
+                if not post.media_asset_id and timezone.now() < post.scheduled_for:
+                    post.status = ScheduledPost.Status.PLANNED
+                    post.save(update_fields=["status", "updated_at"])
+                    seconds_left = max(30, min(int((post.scheduled_for - timezone.now()).total_seconds()), 300))
+                    defer_publishing_job(
+                        job,
+                        delay_seconds=seconds_left,
+                        payload_updates={"awaiting_render_since": timezone.now().isoformat()},
+                        stage="awaiting_render",
+                    )
+                    return {
+                        "job_id": str(job.id),
+                        "job_type": job.job_type,
+                        "scheduled_post_id": str(post.id),
+                        "ok": True,
+                        "status": "queued",
+                        "deferred": True,
+                        "awaiting_render": True,
+                        "dry_run": effective_dry_run,
+                    }
+                gate_res = evaluate_content_quality_gate_v6(post)
+                if not gate_res["passed"]:
+                    return _skip_unapproved_campaign_post(
+                        post,
+                        job,
+                        worker_id,
+                        f"Skipped Autopilot V6 post (quality gate): {'; '.join(gate_res['errors'])}",
+                    )
+                post.draft.refresh_from_db()
+            else:
+                if timezone.now() >= post.scheduled_for:
+                    return _skip_unapproved_campaign_post(
+                        post,
+                        job,
+                        worker_id,
+                        "Skipped campaign post: content was not approved before the scheduled IST slot.",
+                    )
+                # Slot is still ahead — revert status from PREPARING back to PLANNED and wait cleanly.
+                post.status = ScheduledPost.Status.PLANNED
+                post.save(update_fields=["status", "updated_at"])
+                seconds_left = max(30, min(int((post.scheduled_for - timezone.now()).total_seconds()), 300))
+                defer_publishing_job(
                     job,
-                    worker_id,
-                    "Skipped campaign post: content was not approved before the scheduled IST slot.",
+                    delay_seconds=seconds_left,
+                    payload_updates={
+                        "media_asset_id": str(post.media_asset_id) if post.media_asset_id else None,
+                        "awaiting_approval_since": timezone.now().isoformat(),
+                    },
+                    stage="awaiting_human_approval",
                 )
-            # Slot is still ahead — revert status from PREPARING back to PLANNED and wait cleanly.
-            post.status = ScheduledPost.Status.PLANNED
-            post.save(update_fields=["status", "updated_at"])
-            seconds_left = max(30, min(int((post.scheduled_for - timezone.now()).total_seconds()), 300))
-            defer_publishing_job(
-                job,
-                delay_seconds=seconds_left,
-                payload_updates={
-                    "media_asset_id": str(post.media_asset_id) if post.media_asset_id else None,
-                    "awaiting_approval_since": timezone.now().isoformat(),
-                },
-                stage="awaiting_human_approval",
-            )
-            return {
-                "job_id": str(job.id),
-                "job_type": job.job_type,
-                "scheduled_post_id": str(post.id),
-                "ok": True,
-                "status": "queued",
-                "deferred": True,
-                "awaiting_human_approval": True,
-                "dry_run": effective_dry_run,
-            }
+                return {
+                    "job_id": str(job.id),
+                    "job_type": job.job_type,
+                    "scheduled_post_id": str(post.id),
+                    "ok": True,
+                    "status": "queued",
+                    "deferred": True,
+                    "awaiting_human_approval": True,
+                    "dry_run": effective_dry_run,
+                }
 
     validation = validate_scheduled_post_for_execution(post, require_media=True)
     if not validation["valid"]:
@@ -1370,13 +1427,41 @@ def execute_publish_post_job(
     if _is_campaign_post(post, job) and (
         not post.draft or post.draft.approval_status != ContentDraft.ApprovalStatus.APPROVED
     ):
-        status_label = post.draft.approval_status if post.draft else "missing"
-        return _skip_unapproved_campaign_post(
-            post,
-            job,
-            worker_id,
-            f"Skipped campaign post: content was not approved before the scheduled IST slot (draft status: {status_label}).",
+        from .autopilot_v6 import (
+            check_autopilot_live_publish_gate,
+            evaluate_content_quality_gate_v6,
+            is_autopilot_v6_enabled,
         )
+
+        v6_ok = False
+        v6_reason = ""
+        if (
+            post.draft
+            and post.draft.approval_status != ContentDraft.ApprovalStatus.REJECTED
+            and is_autopilot_v6_enabled(post.workspace)
+        ):
+            gate_res = evaluate_content_quality_gate_v6(post)
+            post.draft.refresh_from_db()
+            if gate_res["passed"]:
+                if effective_dry_run:
+                    v6_ok = True
+                else:
+                    live_ok, blockers = check_autopilot_live_publish_gate(post.workspace)
+                    v6_ok = bool(live_ok)
+                    if not v6_ok:
+                        v6_reason = "; ".join(blockers)
+            else:
+                v6_reason = "; ".join(gate_res["errors"])
+
+        if not v6_ok:
+            status_label = post.draft.approval_status if post.draft else "missing"
+            return _skip_unapproved_campaign_post(
+                post,
+                job,
+                worker_id,
+                v6_reason
+                or f"Skipped campaign post: content was not approved before the scheduled IST slot (draft status: {status_label}).",
+            )
 
     validation = validate_scheduled_post_for_execution(post, require_media=True)
     if not validation["valid"]:
@@ -1706,16 +1791,25 @@ def execute_publish_post_job(
                 "meta_error": None,
             },
         )
+        is_v6_auto_pub = bool(
+            post.draft and post.draft.approval_status != ContentDraft.ApprovalStatus.APPROVED
+        )
         AuditLog.objects.create(
             workspace=post.workspace,
-            action="automation.publish.live_completed",
+            actor=None,
+            action="autopilot_v6.post.auto_published_live" if is_v6_auto_pub else "automation.publish.live_completed",
             resource_type="PublishedPost",
             resource_id=str(pub.id),
-            summary=f"Published {post.content_kind} live to {post.channel} (platform_id={pub.platform_post_id}).",
+            summary=(
+                f"Autopilot V6 published {post.content_kind} live to {post.channel} (platform_id={pub.platform_post_id})."
+                if is_v6_auto_pub
+                else f"Published {post.content_kind} live to {post.channel} (platform_id={pub.platform_post_id})."
+            ),
             metadata={
                 "job_id": str(job.id),
                 "scheduled_post_id": str(post.id),
                 "creation_id": meta_res.get("creation_id"),
+                "automated_decision": is_v6_auto_pub,
             },
         )
 

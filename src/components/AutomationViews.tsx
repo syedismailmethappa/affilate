@@ -50,13 +50,18 @@ import {
   WorkspaceConfig,
 } from '../types';
 import {
+  AutopilotV6Mode,
+  AutopilotV6StatusResponse,
   approveWorkspaceDraft,
+  authorizeAutopilotV6Live,
   bulkReviewDrafts,
   cancelAutomationJob,
   cancelScheduledPost,
+  configureAutopilotV6,
   createPublishingSlot,
   deletePublishingSlot,
   fetchAutomationJobs,
+  fetchAutopilotV6Status,
   fetchDailyCampaign,
   fetchFreeTierStatus,
   fetchMediaAssets,
@@ -68,6 +73,7 @@ import {
   rejectWorkspaceDraft,
   requestDraftChanges,
   retryAutomationJob,
+  runAutopilotV6Cycle,
   runDailyPreparation,
   runScheduledPostDryRun,
   seedDefaultPublishingSlots,
@@ -407,7 +413,7 @@ export function ContentCalendarView({
       await refreshSlotsAndCampaign();
       setSlotFeedback({
         tone: 'ok',
-        text: 'Restored default IST slots (6 Images: 08, 10, 14, 16, 18, 21; 2 Reels: 12, 20).',
+        text: 'Restored default IST slots (6 Images: 08, 10, 13, 15, 17, 20; 2 Reels: 12, 19).',
       });
     } catch (err) {
       setSlotFeedback({
@@ -450,7 +456,7 @@ export function ContentCalendarView({
         title="Content Calendar"
         subtitle={
           isLive
-            ? `Configurable Asia/Kolkata (IST) posting slots enforcing ${maxImagesPerDay} images (08, 10, 14, 16, 18, 21) and ${maxReelsPerDay} music-only Reels (12, 20) daily.`
+            ? `Configurable Asia/Kolkata (IST) posting slots enforcing ${maxImagesPerDay} images (08, 10, 13, 15, 17, 20) and ${maxReelsPerDay} music-only Reels (12, 19) daily.`
             : 'Asia/Kolkata schedule enforcing 6 image posts and 2 music-only Reels daily. Drag slots between days to reschedule.'
         }
         action={
@@ -1021,6 +1027,10 @@ export function AutomationCenterView({
   const [campaignBusy, setCampaignBusy] = useState<string | null>(null);
   const [campaignFeedback, setCampaignFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [liveAuthModalOpen, setLiveAuthModalOpen] = useState(false);
+  const [liveAuthPhrase, setLiveAuthPhrase] = useState('');
+
   const liveWorkspaceQuery = useQuery({
     queryKey: ['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId],
     queryFn: () => fetchWorkspaceDetail(workspace.apiBaseUrl, liveWorkspaceId!),
@@ -1045,13 +1055,21 @@ export function AutomationCenterView({
     enabled: isLive,
   });
 
+  const autopilotV6Query = useQuery<AutopilotV6StatusResponse>({
+    queryKey: ['autopilot-v6-status', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchAutopilotV6Status(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const freeTier: FreeTierQuotaStatus | null =
     freeTierQuery.data ?? liveCampaignQuery.data?.free_tier ?? null;
+  const autopilotV6 = autopilotV6Query.data ?? null;
 
   const wsRecord = liveWorkspaceQuery.data ?? null;
   const safeguards =
     liveCampaignQuery.data?.safeguards ?? wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
   const role = wsRecord?.role ?? workspace.role ?? null;
+  const isOwner = role === 'owner';
   const isAdminOrOwner = role === 'owner' || role === 'admin';
   const effectivePause = wsRecord ? wsRecord.global_pause : workspace.globalPause;
 
@@ -1182,6 +1200,74 @@ export function AutomationCenterView({
   const activePlan =
     campaignData && (campaignDayTab === 'today' ? campaignData.today : campaignData.tomorrow);
 
+  const handleConfigureAutopilotV6 = async (patch: Record<string, unknown>) => {
+    if (!isLive || !liveWorkspaceId) return;
+    setAutopilotBusy(true);
+    setControlError(null);
+    try {
+      const updated = await configureAutopilotV6(workspace.apiBaseUrl, liveWorkspaceId, patch);
+      queryClient.setQueryData(['autopilot-v6-status', workspace.apiBaseUrl, liveWorkspaceId], updated);
+      await queryClient.invalidateQueries({ queryKey: ['daily-campaign'] });
+      onNotify?.(
+        updated.config.enabled
+          ? `Full Autopilot V6 updated (${updated.execution_mode}).`
+          : 'Full Autopilot V6 paused (manual workflow active).'
+      );
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Unable to update Autopilot V6 settings.');
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const handleAuthorizeLiveAutopilot = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setAutopilotBusy(true);
+    setControlError(null);
+    try {
+      const updated = await authorizeAutopilotV6Live(
+        workspace.apiBaseUrl,
+        liveWorkspaceId,
+        liveAuthPhrase.trim()
+      );
+      queryClient.setQueryData(['autopilot-v6-status', workspace.apiBaseUrl, liveWorkspaceId], updated);
+      setLiveAuthModalOpen(false);
+      setLiveAuthPhrase('');
+      onNotify?.('Owner live authorization recorded for Full Autopilot V6.');
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Live authorization failed.');
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
+  const handleRunAutopilotV6Cycle = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setAutopilotBusy(true);
+    setCampaignFeedback(null);
+    try {
+      const res = await runAutopilotV6Cycle(workspace.apiBaseUrl, liveWorkspaceId);
+      queryClient.setQueryData(['autopilot-v6-status', workspace.apiBaseUrl, liveWorkspaceId], res.status);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['daily-campaign'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+      ]);
+      const todayCount = Number((res.today as { planned_count?: number }).planned_count ?? 0);
+      const tomorrowCount = Number((res.tomorrow as { planned_count?: number }).planned_count ?? 0);
+      const msg = `Autopilot V6 scheduled ${todayCount} open Today slot(s) and ${tomorrowCount} Tomorrow slot(s).`;
+      setCampaignFeedback({ tone: 'ok', text: msg });
+      onNotify?.(msg);
+    } catch (err) {
+      setCampaignFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to run Autopilot V6 scheduling cycle.',
+      });
+    } finally {
+      setAutopilotBusy(false);
+    }
+  };
+
   const handleRefreshFreeTierProbe = async () => {
     if (!isLive || !liveWorkspaceId) return;
     setCampaignBusy('probe-free');
@@ -1294,6 +1380,249 @@ export function AutomationCenterView({
             Dismiss
           </button>
         </div>
+      )}
+
+      {/* Full Autopilot V6 — Affiliate Link Only Control Center */}
+      {isLive && autopilotV6 && (
+        <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Cpu className="w-4 h-4 text-emerald-500" />
+                <h2 className="text-sm font-semibold">Full Autopilot V6 — Affiliate Link Only Workflow</h2>
+                <span
+                  className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                    autopilotV6.config.enabled
+                      ? autopilotV6.execution_mode === 'autopilot_live' && autopilotV6.live_publishing_permitted
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                        : 'border-blue-500/40 bg-blue-500/10 text-blue-600 dark:text-blue-300'
+                      : 'border-slate-300 dark:border-slate-700 text-slate-500'
+                  }`}
+                >
+                  {autopilotV6.config.enabled ? autopilotV6.execution_mode : 'manual'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Submit an Amazon affiliate link via Telegram; research, catalog fetch, media acquisition, auto-validation, bilingual copy, 15-preset rendering, quality gating, and IST scheduling run automatically.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              {isAdminOrOwner && (
+                <button
+                  type="button"
+                  disabled={autopilotBusy}
+                  onClick={() =>
+                    handleConfigureAutopilotV6({
+                      enabled: !autopilotV6.config.enabled,
+                      execution_mode: !autopilotV6.config.enabled
+                        ? autopilotV6.config.execution_mode === 'manual'
+                          ? 'auto_dry_run'
+                          : autopilotV6.config.execution_mode
+                        : autopilotV6.config.execution_mode,
+                    })
+                  }
+                  className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg text-white disabled:opacity-50 ${
+                    autopilotV6.config.enabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-slate-700 hover:bg-slate-600'
+                  }`}
+                >
+                  {autopilotV6.config.enabled ? 'Full Autopilot: ON' : 'Full Autopilot: OFF'}
+                </button>
+              )}
+              {autopilotV6.config.enabled && (
+                <button
+                  type="button"
+                  disabled={autopilotBusy}
+                  onClick={handleRunAutopilotV6Cycle}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50"
+                >
+                  {autopilotBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                  Schedule Open Slots Now
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="p-3 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">Execution Mode</span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {autopilotV6.config.live_authorized.authorized ? 'Owner Live Authorized' : 'Live Auth Required'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(['manual', 'auto_dry_run', 'autopilot_live'] as AutopilotV6Mode[]).map((modeKey) => {
+                  const disabled =
+                    autopilotBusy || !isAdminOrOwner || (modeKey === 'autopilot_live' && !isOwner);
+                  const active = autopilotV6.config.execution_mode === modeKey;
+                  return (
+                    <button
+                      key={modeKey}
+                      type="button"
+                      disabled={disabled}
+                      onClick={() =>
+                        handleConfigureAutopilotV6({
+                          execution_mode: modeKey,
+                          enabled: modeKey === 'manual' ? false : true,
+                        })
+                      }
+                      className={`px-2 py-1.5 rounded text-[11px] font-medium border transition ${
+                        active
+                          ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                      } disabled:opacity-45`}
+                    >
+                      {modeKey === 'manual' ? 'Manual' : modeKey === 'auto_dry_run' ? 'Auto Dry-Run' : 'Autopilot Live'}
+                    </button>
+                  );
+                })}
+              </div>
+              {isOwner && !autopilotV6.config.live_authorized.authorized && (
+                <button
+                  type="button"
+                  onClick={() => setLiveAuthModalOpen(true)}
+                  className="w-full py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-medium hover:bg-amber-500/15"
+                >
+                  One-Time Owner Live Authorization
+                </button>
+              )}
+              {autopilotV6.live_blockers.length > 0 && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-300">
+                  Live blockers: {autopilotV6.live_blockers.join(' · ')}
+                </p>
+              )}
+            </div>
+
+            <div className="p-3 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">Scheduler Heartbeat</span>
+                <span
+                  className={`font-mono text-[11px] ${
+                    autopilotV6.scheduler.heartbeat.healthy ? 'text-emerald-500' : 'text-amber-500'
+                  }`}
+                >
+                  {autopilotV6.scheduler.heartbeat.healthy ? 'Healthy' : 'Stale / Pending'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Next research: <span className="font-mono">{autopilotV6.scheduler.next_research_ist || '06:00 IST'}</span>
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Slots (IST): {autopilotV6.scheduler.research_slots_ist.join(', ')}
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Last tick:{' '}
+                <span className="font-mono">
+                  {autopilotV6.scheduler.heartbeat.last_tick_at
+                    ? new Date(autopilotV6.scheduler.heartbeat.last_tick_at).toLocaleString()
+                    : 'Not recorded yet'}
+                </span>
+              </p>
+            </div>
+
+            <div className="p-3 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] grid grid-cols-2 gap-2 text-[11px]">
+              <div>
+                <p className="text-slate-500">Links Required</p>
+                <p className="font-mono text-sm font-semibold">{autopilotV6.metrics.affiliate_links_required}</p>
+              </div>
+              <div>
+                <p className="text-slate-500">Auto-Validated</p>
+                <p className="font-mono text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                  {autopilotV6.metrics.products_auto_validated_today} today ({autopilotV6.metrics.products_auto_validated_total} total)
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Rendering Now</p>
+                <p className="font-mono text-sm font-semibold">
+                  {autopilotV6.metrics.images_generating} img · {autopilotV6.metrics.reels_generating} reel
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Today Posts</p>
+                <p className="font-mono text-sm font-semibold">
+                  {autopilotV6.metrics.published_posts_today_live} live · {autopilotV6.metrics.scheduled_posts_pending} queued
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {liveAuthModalOpen && isOwner && (
+            <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-3 text-xs">
+              <div className="space-y-1">
+                <p className="font-semibold text-amber-800 dark:text-amber-200">
+                  Confirm One-Time Owner Authorization for Live Autopilot Publishing
+                </p>
+                <p className="text-amber-700 dark:text-amber-300">
+                  Type <code className="font-mono font-semibold">ENABLE LIVE AUTOPILOT</code> below. Live publishing remains gated behind Emergency Pause, Quality Gate, and connected Instagram tokens. Existing DRY_RUN posts remain untouched.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={liveAuthPhrase}
+                  onChange={(e) => setLiveAuthPhrase(e.target.value)}
+                  placeholder="ENABLE LIVE AUTOPILOT"
+                  className="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-white dark:bg-[#060D1A] font-mono text-xs min-w-[240px]"
+                />
+                <button
+                  type="button"
+                  disabled={autopilotBusy || liveAuthPhrase.trim() !== 'ENABLE LIVE AUTOPILOT'}
+                  onClick={handleAuthorizeLiveAutopilot}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50"
+                >
+                  Authorize Live Autopilot
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLiveAuthModalOpen(false);
+                    setLiveAuthPhrase('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(autopilotV6.auto_skipped_products.length > 0 || autopilotV6.recent_errors.length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {autopilotV6.auto_skipped_products.length > 0 && (
+                <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/5 space-y-1.5">
+                  <p className="font-semibold text-amber-700 dark:text-amber-300">
+                    Auto-Skipped Products ({autopilotV6.auto_skipped_products.length})
+                  </p>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {autopilotV6.auto_skipped_products.slice(0, 6).map((item, i) => (
+                      <div key={`${item.product_id}-${i}`} className="text-[11px] flex justify-between gap-2">
+                        <span className="font-medium truncate">{item.product_title}</span>
+                        <span className="text-slate-500 shrink-0">{item.reason}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {autopilotV6.recent_errors.length > 0 && (
+                <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/5 space-y-1.5">
+                  <p className="font-semibold text-rose-700 dark:text-rose-300">
+                    Recent Errors / Blockers ({autopilotV6.recent_errors.length})
+                  </p>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {autopilotV6.recent_errors.slice(0, 6).map((errItem) => (
+                      <div key={errItem.job_id} className="text-[11px]">
+                        <span className="font-mono text-rose-500">{errItem.job_type}:</span> {errItem.reason}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Strict Free Mode & Infrastructure Quota Monitor */}

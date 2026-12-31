@@ -343,6 +343,7 @@ def _attach_rendered_asset_to_draft_and_post(
     from apps.automation.models import ScheduledPost
     from apps.content.models import ContentDraft
 
+    attached_post_id: str | None = None
     with transaction.atomic():
         if draft_id:
             draft = ContentDraft.objects.select_for_update().filter(id=draft_id, workspace=workspace).first()
@@ -357,6 +358,25 @@ def _attach_rendered_asset_to_draft_and_post(
             if post and post.status not in (ScheduledPost.Status.PUBLISHED, ScheduledPost.Status.SKIPPED):
                 post.media_asset = asset
                 post.save(update_fields=["media_asset", "updated_at"])
+                attached_post_id = str(post.id)
+
+    if attached_post_id:
+        try:
+            from apps.automation.autopilot_v6 import (
+                evaluate_content_quality_gate_v6,
+                is_autopilot_v6_enabled,
+            )
+
+            if is_autopilot_v6_enabled(workspace):
+                refreshed = (
+                    ScheduledPost.objects.select_related("workspace", "product", "draft", "media_asset")
+                    .filter(id=attached_post_id, workspace=workspace)
+                    .first()
+                )
+                if refreshed:
+                    evaluate_content_quality_gate_v6(refreshed)
+        except Exception as exc:
+            logger.warning("worker.autopilot_v6_quality_gate_skipped detail=%s", exc)
 
 
 def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:

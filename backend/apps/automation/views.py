@@ -1,3 +1,4 @@
+from datetime import timedelta
 from django.utils import timezone
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
@@ -478,6 +479,17 @@ class WorkerTickView(APIView):
             else:
                 deferred_candidates.append({**cand, "reason": reason})
 
+        from .autopilot_v6 import record_scheduler_heartbeat
+
+        heartbeat_summary = {
+            "recovered_stale_jobs": recovered,
+            "research_runs": len(daily_automation.get("discovery_v2_research") or []),
+            "prepared_campaigns": len(daily_automation.get("prepared_campaigns") or []),
+            "executed_publishing_jobs": len(executed_publishing),
+            "dispatched_render_jobs": len(dispatched),
+        }
+        heartbeat_info = record_scheduler_heartbeat(worker_id=worker_id, summary=heartbeat_summary)
+
         return Response(
             {
                 "recovered_stale_jobs": recovered,
@@ -486,6 +498,7 @@ class WorkerTickView(APIView):
                 "claimed_job": AutomationJobSerializer(claimed).data if claimed else None,
                 "dispatched_render_jobs": dispatched,
                 "dispatch_candidates": deferred_candidates,
+                "scheduler_heartbeat": heartbeat_info,
             }
         )
 
@@ -763,3 +776,146 @@ class FreeTierStatusView(APIView):
             metadata=updated,
         )
         return Response(get_free_tier_usage_summary(ws))
+
+
+def _resolve_autopilot_v6_workspace(request, raw_ws_id: str | None, *, min_role: str = "viewer"):
+    from apps.accounts.models import Workspace
+    from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+    cleaned = str(raw_ws_id or "").strip()
+    if not cleaned:
+        return None, None, Response({"detail": "workspace is required."}, status=status.HTTP_400_BAD_REQUEST)
+    ws = Workspace.objects.filter(
+        id=cleaned,
+        memberships__user=request.user,
+        memberships__is_active=True,
+    ).first()
+    if not ws:
+        return None, None, Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+    role = get_workspace_role(request.user, str(ws.id))
+    if not role or ROLE_RANK.get(role, 0) < ROLE_RANK.get(min_role, 1):
+        return (
+            None,
+            role,
+            Response({"detail": f"{min_role.title()} role is required."}, status=status.HTTP_403_FORBIDDEN),
+        )
+    return ws, role, None
+
+
+class AutopilotV6StatusView(APIView):
+    """Workspace-scoped Full Autopilot V6 telemetry and policy status."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .autopilot_v6 import get_autopilot_v6_status
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        return Response(get_autopilot_v6_status(ws))
+
+
+class AutopilotV6ConfigureView(APIView):
+    """Admin/Owner endpoint to toggle Full Autopilot V6, execution mode, and automation stage flags."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .autopilot_v6 import get_autopilot_v6_status, save_autopilot_v6_config
+
+        ws, role, err = _resolve_autopilot_v6_workspace(
+            request, request.data.get("workspace"), min_role="admin"
+        )
+        if err:
+            return err
+        # Only workspace owner may switch into live autopilot mode
+        if str(request.data.get("execution_mode") or "").strip().lower() == "autopilot_live" and role != "owner":
+            return Response(
+                {"detail": "Only the workspace owner may switch Autopilot V6 into autopilot_live mode."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        save_autopilot_v6_config(ws, request.data, actor=request.user)
+        return Response(get_autopilot_v6_status(ws))
+
+    def patch(self, request):
+        return self.post(request)
+
+
+class AutopilotV6AuthorizeLiveView(APIView):
+    """Owner-only explicit one-time confirmation authorizing Autopilot V6 live Instagram publishing."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .autopilot_v6 import (
+            LIVE_AUTH_CONFIRM_PHRASE,
+            authorize_autopilot_live_v6,
+            get_autopilot_v6_status,
+        )
+
+        ws, role, err = _resolve_autopilot_v6_workspace(
+            request, request.data.get("workspace"), min_role="owner"
+        )
+        if err:
+            return err
+        if role != "owner":
+            return Response(
+                {"detail": "Owner role is strictly required to authorize live autopilot publishing."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if request.data.get("confirm") is not True:
+            return Response(
+                {"detail": "Explicit confirm=true is required to authorize live publishing."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        phrase = str(request.data.get("confirmation_phrase") or "").strip()
+        try:
+            authorize_autopilot_live_v6(ws, actor=request.user, confirmation_phrase=phrase)
+        except ValueError as exc:
+            return Response(
+                {"detail": f"{exc} Required phrase: {LIVE_AUTH_CONFIRM_PHRASE}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(get_autopilot_v6_status(ws))
+
+
+class AutopilotV6RunCycleView(APIView):
+    """Editor+ endpoint to trigger an incremental Autopilot V6 scheduling & research refresh cycle."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .autopilot_v6 import get_autopilot_v6_status, is_autopilot_v6_enabled
+        from .campaign import get_ist_now, prepare_daily_campaign
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        if not is_autopilot_v6_enabled(ws):
+            return Response(
+                {"detail": "Full Autopilot V6 is currently disabled for this workspace."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        now_ist = get_ist_now()
+        today_res = prepare_daily_campaign(
+            ws, target_date_ist=now_ist.date(), actor=request.user, source="autopilot_v6_manual"
+        )
+        tomorrow_res = prepare_daily_campaign(
+            ws,
+            target_date_ist=now_ist.date() + timedelta(days=1),
+            actor=request.user,
+            source="autopilot_v6_manual",
+        )
+        return Response(
+            {
+                "today": today_res,
+                "tomorrow": tomorrow_res,
+                "status": get_autopilot_v6_status(ws),
+            }
+        )
+

@@ -149,8 +149,8 @@ def test_seed_default_schedule_creates_6_images_2_reels_and_preserves_custom_sch
     rep_times = [
         s.time_ist.strftime("%H:%M") for s in slots if s.content_kind == PublishingSlot.ContentKind.REPORT
     ]
-    assert img_times == ["08:00", "10:00", "14:00", "16:00", "18:00", "21:00"]
-    assert reel_times == ["12:00", "20:00"]
+    assert img_times == ["08:00", "10:00", "13:00", "15:00", "17:00", "20:00"]
+    assert reel_times == ["12:00", "19:00"]
     assert rep_times == []
 
     # Custom schedules must be preserved when sync_defaults=False.

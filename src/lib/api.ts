@@ -2285,5 +2285,128 @@ export function prepareIntakeV4Content(
     }
   );
 }
+export type AutopilotV6Mode = 'manual' | 'auto_dry_run' | 'autopilot_live';
 
+export interface AutopilotV6Config {
+  enabled: boolean;
+  execution_mode: AutopilotV6Mode;
+  auto_onboard_from_telegram: boolean;
+  auto_fetch_catalog_info: boolean;
+  auto_fetch_authorized_media: boolean;
+  auto_validate_products: boolean;
+  auto_generate_media_and_copy: boolean;
+  auto_quality_gate: boolean;
+  auto_schedule_incremental: boolean;
+  auto_add_to_storefront: boolean;
+  live_authorized: {
+    authorized: boolean;
+    authorized_by: string | null;
+    authorized_by_id: string | null;
+    authorized_at: string | null;
+    confirmation_phrase: string;
+  };
+}
 
+export interface AutopilotV6StatusResponse {
+  workspace_id: string;
+  version: string;
+  now_ist: string;
+  config: AutopilotV6Config;
+  execution_mode: AutopilotV6Mode;
+  live_publishing_permitted: boolean;
+  live_blockers: string[];
+  safeguards?: Record<string, unknown>;
+  scheduler: {
+    research_slots_ist: string[];
+    next_research_ist: string | null;
+    due_slot_now_ist: string | null;
+    heartbeat: {
+      healthy: boolean;
+      last_tick_at: string | null;
+      worker_id: string | null;
+      summary: Record<string, unknown>;
+    };
+  };
+  metrics: {
+    affiliate_links_required: number;
+    products_auto_validated_total: number;
+    products_auto_validated_today: number;
+    images_generating: number;
+    reels_generating: number;
+    scheduled_posts_pending: number;
+    published_posts_today_live: number;
+    dry_run_simulations_today: number;
+    auto_skipped_count: number;
+    active_errors_count: number;
+  };
+  auto_skipped_products: Array<{
+    product_id: string;
+    product_title: string;
+    reason: string;
+    skipped_at: string;
+  }>;
+  recent_errors: Array<{
+    job_id: string;
+    job_type: string;
+    error_class: string;
+    reason: string;
+    updated_at: string;
+  }>;
+  free_tier_quotas_remaining: {
+    github_actions_minutes_remaining: number;
+    cloudinary_uploads_remaining: number;
+    gemini_requests_remaining_today: number;
+    generation_paused: boolean;
+    pause_reasons: string[];
+  };
+}
+
+export function fetchAutopilotV6Status(
+  baseUrl: string,
+  workspaceId: string
+): Promise<AutopilotV6StatusResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<AutopilotV6StatusResponse>(baseUrl, `/automation/autopilot-v6/?${qs}`, {
+    method: 'GET',
+  });
+}
+
+export function configureAutopilotV6(
+  baseUrl: string,
+  workspaceId: string,
+  patch: Partial<Omit<AutopilotV6Config, 'live_authorized'>>
+): Promise<AutopilotV6StatusResponse> {
+  return apiRequest<AutopilotV6StatusResponse>(baseUrl, '/automation/autopilot-v6/configure/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, ...patch }),
+  });
+}
+
+export function authorizeAutopilotV6Live(
+  baseUrl: string,
+  workspaceId: string,
+  confirmationPhrase: string
+): Promise<AutopilotV6StatusResponse> {
+  return apiRequest<AutopilotV6StatusResponse>(baseUrl, '/automation/autopilot-v6/authorize-live/', {
+    method: 'POST',
+    body: JSON.stringify({
+      workspace: workspaceId,
+      confirm: true,
+      confirmation_phrase: confirmationPhrase,
+    }),
+  });
+}
+
+export function runAutopilotV6Cycle(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{
+  today: Record<string, unknown>;
+  tomorrow: Record<string, unknown>;
+  status: AutopilotV6StatusResponse;
+}> {
+  return apiRequest(baseUrl, '/automation/autopilot-v6/run-cycle/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}

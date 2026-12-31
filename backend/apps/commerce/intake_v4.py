@@ -1792,6 +1792,37 @@ def handle_telegram_v4_command(
             )
             if not res.get("ok"):
                 return {"handled": True, "ok": False, "reply": f"Link rejected: {res.get('error')}"}
+            try:
+                from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
+
+                if is_autopilot_v6_enabled(workspace):
+                    target_p = Product.objects.filter(id=res["product_id"], workspace=workspace).first()
+                    if target_p:
+                        v6 = run_autopilot_v6_for_product(
+                            workspace,
+                            target_p,
+                            asin=res.get("asin"),
+                            notify_telegram=False,
+                        )
+                        if v6.get("skipped"):
+                            return {
+                                "handled": True,
+                                "ok": True,
+                                "command": "reply_link",
+                                "product_id": res["product_id"],
+                                "autopilot_v6": v6,
+                                "reply": f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}).\nAutopilot V6 Skipped: {v6.get('reason')}",
+                            }
+                        return {
+                            "handled": True,
+                            "ok": True,
+                            "command": "reply_link",
+                            "product_id": res["product_id"],
+                            "autopilot_v6": v6,
+                            "reply": f"Autopilot V6 started for '{res['title'][:60]}' ({res['short_id']}) [{v6.get('execution_mode')}]: {len(v6.get('job_ids', []))} render(s) queued.",
+                        }
+            except Exception:
+                pass
             missing = res.get("verification", {}).get("missing_fields", [])
             suffix = f"\nMissing: {', '.join(missing)}" if missing else "\nReady for approval."
             return {
@@ -1899,6 +1930,37 @@ def handle_telegram_v4_command(
             )
         if not res.get("ok"):
             return {"handled": True, "ok": False, "command": cmd, "reply": f"Link rejected: {res.get('error')}"}
+        try:
+            from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
+
+            if is_autopilot_v6_enabled(workspace):
+                target_p = Product.objects.filter(id=res["product_id"], workspace=workspace).first()
+                if target_p:
+                    v6 = run_autopilot_v6_for_product(
+                        workspace,
+                        target_p,
+                        asin=res.get("asin"),
+                        notify_telegram=False,
+                    )
+                    if v6.get("skipped"):
+                        return {
+                            "handled": True,
+                            "ok": True,
+                            "command": cmd,
+                            "product_id": res["product_id"],
+                            "autopilot_v6": v6,
+                            "reply": f"{'Created' if res['created_draft'] else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).\nAutopilot V6 Skipped: {v6.get('reason')}",
+                        }
+                    return {
+                        "handled": True,
+                        "ok": True,
+                        "command": cmd,
+                        "product_id": res["product_id"],
+                        "autopilot_v6": v6,
+                        "reply": f"Autopilot V6 running for '{res['title'][:60]}' ({res['short_id']}) [{v6.get('execution_mode')}]: {len(v6.get('job_ids', []))} render(s) queued.",
+                    }
+        except Exception:
+            pass
         missing = res.get("verification", {}).get("missing_fields", [])
         miss_txt = f"\nMissing: {', '.join(missing)}" if missing else "\nAll verification fields complete."
         return {

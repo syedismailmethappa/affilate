@@ -54,11 +54,11 @@ DEFAULT_IST_SCHEDULE = [
     (time(8, 0), "Morning product spotlight", PublishingSlot.ContentKind.IMAGE, "en"),
     (time(10, 0), "Mid-morning featured deal", PublishingSlot.ContentKind.IMAGE, "ta"),
     (time(12, 0), "Midday Product Showcase Reel", PublishingSlot.ContentKind.REEL, "ta"),
-    (time(14, 0), "Afternoon curated pick", PublishingSlot.ContentKind.IMAGE, "en"),
-    (time(16, 0), "Afternoon value offer", PublishingSlot.ContentKind.IMAGE, "ta"),
-    (time(18, 0), "Evening product recommendation", PublishingSlot.ContentKind.IMAGE, "en"),
-    (time(20, 0), "Prime Time Showcase Reel", PublishingSlot.ContentKind.REEL, "en"),
-    (time(21, 0), "Night highlight post", PublishingSlot.ContentKind.IMAGE, "ta"),
+    (time(13, 0), "Afternoon curated pick", PublishingSlot.ContentKind.IMAGE, "en"),
+    (time(15, 0), "Afternoon value offer", PublishingSlot.ContentKind.IMAGE, "ta"),
+    (time(17, 0), "Evening product recommendation", PublishingSlot.ContentKind.IMAGE, "en"),
+    (time(19, 0), "Prime Time Showcase Reel", PublishingSlot.ContentKind.REEL, "en"),
+    (time(20, 0), "Night highlight post", PublishingSlot.ContentKind.IMAGE, "ta"),
 ]
 
 
