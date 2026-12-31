@@ -464,9 +464,23 @@ export interface AutomationJobRecord {
   updated_at: string;
 }
 
+export interface MetaErrorDiagnostic {
+  stage?: string;
+  http_status?: number | null;
+  message?: string;
+  code?: number | string | null;
+  error_subcode?: number | string | null;
+  type?: string | null;
+  fbtrace_id?: string | null;
+  error_user_title?: string | null;
+  error_user_msg?: string | null;
+  recorded_at?: string;
+}
+
 export interface ScheduledPostExecutionSummary {
   mode:
     | 'live_published'
+    | 'processing_container'
     | 'simulated_dry_run'
     | 'dry_run_pending'
     | 'live_pending'
@@ -481,6 +495,12 @@ export interface ScheduledPostExecutionSummary {
   last_job_type?: string | null;
   last_job_status?: string | null;
   last_job_error?: string;
+  job_stage?: string | null;
+  meta_creation_id?: string | null;
+  meta_container_status?: string | null;
+  meta_container_poll_count?: number | null;
+  meta_container_defer_count?: number | null;
+  meta_error?: MetaErrorDiagnostic | null;
   requires_reconciliation?: boolean;
   telegram_notified?: boolean;
   checks?: Record<string, unknown> | null;

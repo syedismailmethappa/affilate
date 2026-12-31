@@ -133,6 +133,12 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             or (not is_post_skipped and not is_job_cancelled)
         )
 
+        is_processing_container = bool(
+            job
+            and job.status == AutomationJob.Status.QUEUED
+            and payload.get("stage") == "awaiting_container_ready"
+        )
+
         if published_live:
             mode = "live_published"
         elif is_cancelled:
@@ -141,12 +147,16 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             mode = "reconciliation_required"
         elif obj.status == ScheduledPost.Status.FAILED or (job and job.status == AutomationJob.Status.FAILED):
             mode = "failed"
+        elif is_processing_container:
+            mode = "processing_container"
         elif simulated:
             mode = "simulated_dry_run"
         elif obj.is_dry_run:
             mode = "dry_run_pending"
         else:
             mode = "live_pending"
+
+        meta_error = payload.get("meta_error") if isinstance(payload.get("meta_error"), dict) else None
 
         return {
             "mode": mode,
@@ -158,6 +168,12 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "last_job_type": job.job_type if job else None,
             "last_job_status": job.status if job else None,
             "last_job_error": job.failure_reason if job else "",
+            "job_stage": payload.get("stage") or None,
+            "meta_creation_id": payload.get("meta_creation_id") or None,
+            "meta_container_status": payload.get("meta_container_status") or None,
+            "meta_container_poll_count": payload.get("meta_container_poll_count"),
+            "meta_container_defer_count": payload.get("meta_container_defer_count"),
+            "meta_error": meta_error,
             "requires_reconciliation": bool(job.requires_reconciliation) if job else False,
             "telegram_notified": bool(payload.get("telegram_notified", False)),
             "checks": payload.get("checks") if isinstance(payload.get("checks"), dict) else None,

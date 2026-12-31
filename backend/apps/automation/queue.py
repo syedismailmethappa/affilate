@@ -307,6 +307,51 @@ def record_job_failure(
     return job
 
 
+def defer_publishing_job(
+    job: AutomationJob,
+    *,
+    delay_seconds: int = 30,
+    payload_updates: dict[str, Any] | None = None,
+    stage: str = "awaiting_container_ready",
+) -> AutomationJob:
+    """Safely defer a RUNNING publishing job to a future scheduler tick while keeping container state intact."""
+    now = timezone.now()
+    safe_delay = max(5, min(int(delay_seconds), 600))
+    with transaction.atomic():
+        locked = AutomationJob.objects.select_for_update().get(id=job.id)
+        payload = dict(locked.payload or {})
+        if isinstance(payload_updates, dict):
+            payload.update(payload_updates)
+        payload["stage"] = str(stage)[:64]
+        payload["deferred_at"] = now.isoformat()
+        payload["next_poll_after"] = (now + timedelta(seconds=safe_delay)).isoformat()
+
+        locked.status = AutomationJob.Status.QUEUED
+        locked.scheduled_for = now + timedelta(seconds=safe_delay)
+        locked.worker_id = ""
+        locked.lease_expires_at = None
+        locked.heartbeat_at = now
+        locked.error_class = ""
+        locked.failure_reason = ""
+        locked.requires_reconciliation = False
+        locked.payload = payload
+        locked.save(
+            update_fields=[
+                "status",
+                "scheduled_for",
+                "worker_id",
+                "lease_expires_at",
+                "heartbeat_at",
+                "error_class",
+                "failure_reason",
+                "requires_reconciliation",
+                "payload",
+                "updated_at",
+            ]
+        )
+        return locked
+
+
 def recover_stale_jobs() -> int:
     """Recover running jobs whose worker lease has expired without silently retrying uncertain publishes."""
     now = timezone.now()

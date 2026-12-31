@@ -1745,12 +1745,26 @@ export function PublishingQueueView({
                       const exec = post.execution_summary;
                       const isSimulated = exec?.mode === 'simulated_dry_run';
                       const isLivePub = exec?.mode === 'live_published';
+                      const isProcessingContainer = exec?.mode === 'processing_container';
                       const isCancelled =
                         exec?.mode === 'cancelled' ||
                         post.status === 'skipped' ||
                         exec?.last_job_status === 'cancelled';
                       const isRecon = exec?.mode === 'reconciliation_required';
                       const isFailed = exec?.mode === 'failed' || post.status === 'failed';
+                      const metaErr = exec?.meta_error;
+                      const metaErrTags = metaErr
+                        ? [
+                            metaErr.stage ? `stage: ${metaErr.stage}` : null,
+                            metaErr.http_status != null ? `HTTP ${metaErr.http_status}` : null,
+                            metaErr.code != null ? `code ${metaErr.code}` : null,
+                            metaErr.error_subcode != null ? `subcode ${metaErr.error_subcode}` : null,
+                            metaErr.type || null,
+                            metaErr.fbtrace_id ? `fbtrace_id: ${metaErr.fbtrace_id}` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')
+                        : '';
                       const isBusy = dryRunBusyId === post.id;
                       const isCancelling = cancelBusyId === post.id;
                       return (
@@ -1781,10 +1795,35 @@ export function PublishingQueueView({
                                 <p className="text-[11px] font-tamil text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
                                   {post.draft_caption || 'No caption'}
                                 </p>
-                                {(exec?.last_job_error || (isFailed && post.skip_reason)) && (
-                                  <p className="text-[10px] text-rose-600 dark:text-rose-400 truncate max-w-[280px] mt-0.5">
-                                    {exec?.last_job_error || post.skip_reason}
+                                {exec?.meta_creation_id && (
+                                  <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate max-w-[320px]">
+                                    Container: {exec.meta_creation_id}
+                                    {exec.meta_container_status ? ` · ${exec.meta_container_status}` : ''}
+                                    {typeof exec.meta_container_poll_count === 'number' && exec.meta_container_poll_count > 0
+                                      ? ` (${exec.meta_container_poll_count} checks)`
+                                      : ''}
                                   </p>
+                                )}
+                                {metaErr ? (
+                                  <div className="mt-1 rounded border border-rose-500/25 bg-rose-500/5 px-2 py-1 max-w-[340px]">
+                                    {metaErrTags && (
+                                      <p className="text-[10px] font-mono text-rose-700 dark:text-rose-300 break-words">
+                                        {metaErrTags}
+                                      </p>
+                                    )}
+                                    <p className="text-[10px] text-rose-600 dark:text-rose-400 break-words">
+                                      {metaErr.message || exec?.last_job_error || post.skip_reason}
+                                      {metaErr.error_user_msg && metaErr.error_user_msg !== metaErr.message
+                                        ? ` — ${metaErr.error_user_msg}`
+                                        : ''}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  (exec?.last_job_error || (isFailed && post.skip_reason)) && (
+                                    <p className="text-[10px] text-rose-600 dark:text-rose-400 truncate max-w-[280px] mt-0.5">
+                                      {exec?.last_job_error || post.skip_reason}
+                                    </p>
+                                  )
                                 )}
                               </div>
                             </div>
@@ -1802,37 +1841,43 @@ export function PublishingQueueView({
                                     ? 'text-emerald-600 dark:text-emerald-400'
                                     : isCancelled
                                       ? 'text-slate-500 dark:text-slate-400'
-                                      : isSimulated
-                                        ? 'text-blue-600 dark:text-blue-400'
-                                        : isRecon
-                                          ? 'text-amber-600 dark:text-amber-400'
-                                          : isFailed
-                                            ? 'text-rose-600 dark:text-rose-400'
-                                            : 'text-slate-700 dark:text-slate-300'
+                                      : isProcessingContainer
+                                        ? 'text-violet-600 dark:text-violet-400'
+                                        : isSimulated
+                                          ? 'text-blue-600 dark:text-blue-400'
+                                          : isRecon
+                                            ? 'text-amber-600 dark:text-amber-400'
+                                            : isFailed
+                                              ? 'text-rose-600 dark:text-rose-400'
+                                              : 'text-slate-700 dark:text-slate-300'
                                 }`}
                               >
                                 {isLivePub
                                   ? 'Live published'
                                   : isCancelled
                                     ? 'Cancelled'
-                                    : isSimulated
-                                      ? 'Simulated (DRY_RUN)'
-                                      : isRecon
-                                        ? 'Needs reconciliation'
-                                        : isFailed
-                                          ? 'Failed validation'
-                                          : `${post.status.charAt(0).toUpperCase()}${post.status.slice(1)}`}
+                                    : isProcessingContainer
+                                      ? 'Processing on Meta'
+                                      : isSimulated
+                                        ? 'Simulated (DRY_RUN)'
+                                        : isRecon
+                                          ? 'Needs reconciliation'
+                                          : isFailed
+                                            ? 'Failed'
+                                            : `${post.status.charAt(0).toUpperCase()}${post.status.slice(1)}`}
                               </span>
                               <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
                                 {isLivePub
                                   ? 'Meta post verified'
                                   : isCancelled
                                     ? 'Quota released'
-                                    : isSimulated
-                                      ? `No Meta API call${exec?.telegram_notified ? ' · TG sent' : ''}`
-                                      : post.is_dry_run
-                                        ? 'DRY_RUN safeguard'
-                                        : 'Live scheduled'}
+                                    : isProcessingContainer
+                                      ? `${exec?.meta_container_status || 'IN_PROGRESS'}${exec?.meta_container_defer_count ? ` · retry ${exec.meta_container_defer_count}` : ''}`
+                                      : isSimulated
+                                        ? `No Meta API call${exec?.telegram_notified ? ' · TG sent' : ''}`
+                                        : post.is_dry_run
+                                          ? 'DRY_RUN safeguard'
+                                          : 'Live scheduled'}
                               </p>
                             </div>
                           </td>

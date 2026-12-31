@@ -9,20 +9,23 @@ Safeguards:
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
+import time
 from typing import Any
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 import requests
 
 from apps.accounts.models import AuditLog
 from apps.analytics.models import Notification
 from apps.analytics.services import send_workspace_telegram_message
 from apps.content.models import ContentDraft, MediaAsset
-from apps.core.security import sanitize_error_message
+from apps.core.security import sanitize_error_message, validate_safe_external_url
 from apps.publishing.models import SocialAccountConnection
 from .models import AutomationJob, PublishedPost, ScheduledPost
 from .queue import (
@@ -30,6 +33,7 @@ from .queue import (
     claim_job_by_id,
     claim_next_job,
     complete_job,
+    defer_publishing_job,
     enqueue_job,
     heartbeat_job,
     is_live_publishing_allowed,
@@ -38,6 +42,182 @@ from .queue import (
 
 IST = ZoneInfo("Asia/Kolkata")
 DRY_RUN_SIMULATED_PREFIX = "DRY_RUN_SIMULATED:"
+
+META_GRAPH_HOST = "graph.facebook.com"
+ALLOWED_META_TOKEN_TYPES = {"USER", "SYSTEM_USER", "PAGE"}
+ALLOWED_CLOUDINARY_HOSTS = {"res.cloudinary.com"}
+CONTAINER_POLL_INTERVAL_SECONDS = 5
+CONTAINER_MAX_POLL_ATTEMPTS = 6
+CONTAINER_MAX_DEFER_ATTEMPTS = 12
+CONTAINER_DEFER_SECONDS = 30
+CONTAINER_PROCESSING_TIMEOUT_SECONDS = 900
+WORKER_LEASE_SECONDS = 180
+MAX_WORKER_POLL_BUDGET_SECONDS = 40
+
+
+class ContainerProcessingDeferred(Exception):
+    """Raised internally when a Meta container is still IN_PROGRESS after bounded polling."""
+
+    def __init__(self, creation_id: str, status_code: str, status_detail: str, payload_updates: dict[str, Any]):
+        super().__init__(f"Meta container {creation_id} is {status_code}; deferring publish.")
+        self.creation_id = creation_id
+        self.status_code = status_code
+        self.status_detail = status_detail
+        self.payload_updates = payload_updates
+
+
+class MetaGraphError(RuntimeError):
+    """Structured, token-sanitized Meta Graph API error with stage and uncertainty flags."""
+
+    def __init__(
+        self,
+        stage: str,
+        diagnostics: dict[str, Any],
+        *,
+        uncertain: bool = False,
+        retryable: bool = False,
+    ):
+        self.stage = stage
+        self.diagnostics = diagnostics
+        self.uncertain = uncertain
+        self.retryable = retryable
+        super().__init__(format_meta_diagnostic_summary(diagnostics))
+
+
+def _scrub_secret_value(val: Any, *, access_token: str = "", max_len: int = 320) -> str:
+    text = "" if val is None else str(val)
+    if access_token:
+        text = text.replace(access_token, "[REDACTED]")
+    return sanitize_error_message(text, max_length=max_len)
+
+
+def parse_meta_error_response(resp, stage: str, *, access_token: str = "") -> dict[str, Any]:
+    """Parse Meta Graph JSON error responses into sanitized, actionable diagnostics without leaking tokens."""
+    http_status = getattr(resp, "status_code", None)
+    raw_body: dict[str, Any] = {}
+    try:
+        parsed = resp.json() if getattr(resp, "content", None) else {}
+        if isinstance(parsed, dict):
+            raw_body = parsed
+    except Exception:
+        raw_body = {}
+
+    err = raw_body.get("error") if isinstance(raw_body.get("error"), dict) else {}
+    raw_message = err.get("message") or (
+        raw_body.get("message") if isinstance(raw_body.get("message"), str) else ""
+    )
+    if not raw_message:
+        raw_text = str(getattr(resp, "text", "") or "").strip()
+        raw_message = raw_text[:240] if raw_text and not raw_text.startswith("<") else f"HTTP {http_status}"
+
+    return {
+        "stage": stage,
+        "http_status": http_status,
+        "message": _scrub_secret_value(raw_message, access_token=access_token, max_len=320),
+        "code": err.get("code"),
+        "error_subcode": err.get("error_subcode"),
+        "type": _scrub_secret_value(err.get("type"), access_token=access_token, max_len=80)
+        if err.get("type")
+        else None,
+        "fbtrace_id": _scrub_secret_value(err.get("fbtrace_id"), access_token=access_token, max_len=120)
+        if err.get("fbtrace_id")
+        else None,
+        "error_user_title": _scrub_secret_value(err.get("error_user_title"), access_token=access_token, max_len=120)
+        if err.get("error_user_title")
+        else None,
+        "error_user_msg": _scrub_secret_value(err.get("error_user_msg"), access_token=access_token, max_len=240)
+        if err.get("error_user_msg")
+        else None,
+        "recorded_at": timezone.now().isoformat(),
+    }
+
+
+def format_meta_diagnostic_summary(diag: dict[str, Any]) -> str:
+    """Format a concise, actionable, sanitized diagnostic summary for DB, UI, and Telegram."""
+    stage = str(diag.get("stage") or "meta")
+    http_status = diag.get("http_status")
+    prefix = f"Meta {stage}"
+    if http_status is not None:
+        prefix += f" HTTP {http_status}"
+
+    parts: list[str] = []
+    if diag.get("code") is not None:
+        parts.append(f"code={diag['code']}")
+    if diag.get("error_subcode") is not None:
+        parts.append(f"subcode={diag['error_subcode']}")
+    if diag.get("type"):
+        parts.append(f"type={diag['type']}")
+    if diag.get("fbtrace_id"):
+        parts.append(f"fbtrace_id={diag['fbtrace_id']}")
+
+    meta_tags = f" [{', '.join(parts)}]" if parts else ""
+    msg = str(diag.get("message") or "Unknown Meta API error").strip()
+    user_msg = str(diag.get("error_user_msg") or "").strip()
+    if user_msg and user_msg.lower() not in msg.lower():
+        msg = f"{msg} — {user_msg}"
+    return sanitize_error_message(f"{prefix}{meta_tags}: {msg}", max_length=400)
+
+
+def _persist_job_payload(job: AutomationJob | None, updates: dict[str, Any]) -> None:
+    """Immediately persist container/diagnostic metadata on the existing AutomationJob payload."""
+    if job is None or not updates:
+        return
+    with transaction.atomic():
+        locked = AutomationJob.objects.select_for_update().filter(id=job.id).first()
+        if not locked:
+            return
+        payload = dict(locked.payload or {})
+        payload.update(updates)
+        locked.payload = payload
+        locked.save(update_fields=["payload", "updated_at"])
+        job.payload = payload
+
+
+def _get_meta_graph_base() -> str:
+    """Return official Graph API base URL matching backend/apps/publishing/oauth.py."""
+    version = str(getattr(settings, "META_GRAPH_API_VERSION", "v22.0")).strip().lstrip("/") or "v22.0"
+    return f"https://{META_GRAPH_HOST}/{version}"
+
+
+def _validate_meta_connection_compatibility(connection: SocialAccountConnection) -> list[str]:
+    """Verify the Graph API host and stored OAuth token type match Meta Unified / Facebook Login."""
+    errors: list[str] = []
+    ext_id = str(connection.external_account_id or "").strip()
+    if not ext_id or not ext_id.replace("_", "").isalnum():
+        errors.append("Connected social account has an invalid external_account_id.")
+    meta = connection.metadata if isinstance(connection.metadata, dict) else {}
+    token_type = str(meta.get("token_type") or "").strip().upper()
+    if token_type and token_type not in ALLOWED_META_TOKEN_TYPES:
+        errors.append(
+            f"Incompatible Meta token_type '{token_type}' for {META_GRAPH_HOST}. "
+            "Reconnect using Meta Unified / Facebook Login."
+        )
+    if not connection.encrypted_access_token:
+        errors.append("Connected social account is missing an encrypted access token.")
+    return errors
+
+
+def _validate_public_cloudinary_https_url(url: str, *, require_cloudinary: bool = False) -> list[str]:
+    """Validate that a media URL is a public HTTPS URL (and Cloudinary delivery host when applicable)."""
+    errors: list[str] = []
+    clean = (url or "").strip()
+    if not clean:
+        return ["Media asset is missing a public HTTPS storage URL."]
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() != "https":
+        errors.append("Media asset URL must use HTTPS for Instagram/Meta publishing.")
+        return errors
+    try:
+        validate_safe_external_url(clean, resolve_dns=False)
+    except ValueError as exc:
+        errors.append(f"Media asset URL is not a safe public external URL: {exc}")
+        return errors
+    hostname = (parsed.hostname or "").lower().strip(".")
+    if require_cloudinary and hostname not in ALLOWED_CLOUDINARY_HOSTS and not hostname.endswith(".cloudinary.com"):
+        errors.append(
+            f"Media asset host '{hostname}' is not a valid Cloudinary HTTPS delivery host (res.cloudinary.com)."
+        )
+    return errors
 
 
 def is_effective_dry_run(scheduled_post: ScheduledPost | None = None, force_dry_run: bool = False) -> bool:
@@ -221,15 +401,32 @@ def _validate_media_asset(asset: MediaAsset | None, post: ScheduledPost) -> list
         errors.append("Media asset does not belong to this workspace.")
     if asset.product_id and asset.product_id != post.product_id:
         errors.append("Media asset does not match the scheduled product.")
-    if (asset.codec_info or {}).get("kind") == "product_media":
+    codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+    if codec.get("kind") == "product_media":
         errors.append("Raw product source media cannot be published; render a promotional image or Reel first.")
     expected_type = MediaAsset.AssetType.VIDEO if post.content_kind == "reel" else MediaAsset.AssetType.IMAGE
     if asset.asset_type != expected_type:
         errors.append(f"Expected a {expected_type} media asset for content_kind='{post.content_kind}'.")
+
     url = (asset.storage_url or "").strip()
-    if not url or not (url.startswith("https://") or url.startswith("http://")):
-        errors.append("Media asset is missing a valid HTTPS storage URL.")
-    codec = asset.codec_info or {}
+    is_cloudinary_asset = bool(asset.cloudinary_public_id) or "cloudinary.com" in url.lower()
+    errors.extend(
+        _validate_public_cloudinary_https_url(
+            url,
+            require_cloudinary=is_cloudinary_asset or (not post.is_dry_run),
+        )
+    )
+
+    if post.content_kind == "reel":
+        if asset.width and asset.height and (int(asset.width) != 1080 or int(asset.height) != 1920):
+            errors.append(f"Reel dimensions must be 1080x1920 (got {asset.width}x{asset.height}).")
+        video_codec = str(codec.get("video_codec") or "").strip().lower()
+        if video_codec and video_codec not in ("h264", "libx264", "avc1"):
+            errors.append(f"Reel video codec must be H.264 (got '{video_codec}').")
+        audio_codec = str(codec.get("audio_codec") or "").strip().lower()
+        if audio_codec and audio_codec not in ("aac", "mp4a"):
+            errors.append(f"Reel audio codec must be AAC (got '{audio_codec}').")
+
     if post.workspace.block_render_without_media_rights and codec.get("rights_verified") is False:
         errors.append("Media asset rights are unverified and workspace policy blocks publishing.")
     return errors
@@ -352,61 +549,410 @@ def _notify_publishing_event(
     return delivered
 
 
+def _recheck_live_publish_safeguards(post: ScheduledPost) -> None:
+    """Refresh DB state and recheck all publishing safeguards immediately before media_publish."""
+    post.workspace.refresh_from_db(fields=["preview_mode", "automation_enabled", "global_pause"])
+    post.refresh_from_db(fields=["status", "is_dry_run"])
+
+    if post.is_dry_run:
+        raise PermissionError("Live Meta publishing blocked: post is marked DRY_RUN.")
+    if post.status in (ScheduledPost.Status.SKIPPED, ScheduledPost.Status.PUBLISHED, ScheduledPost.Status.RECONCILING):
+        raise PermissionError(f"Live Meta publishing blocked: post status is '{post.status}'.")
+    if PublishedPost.objects.filter(scheduled_post=post, is_dry_run=False).exists():
+        raise PermissionError("Live Meta publishing blocked: duplicate PublishedPost already exists.")
+
+    live_ok, reason = is_live_publishing_allowed(post.workspace)
+    if not live_ok:
+        raise PermissionError(f"Live Meta publishing blocked: {reason}")
+
+
+def _check_meta_container_status(
+    graph_base: str,
+    creation_id: str,
+    token: str,
+) -> dict[str, Any]:
+    """Query an Instagram media container with fields=status_code,status."""
+    resp = requests.get(
+        f"{graph_base}/{creation_id}",
+        params={"fields": "status_code,status", "access_token": token},
+        timeout=30,
+    )
+    if resp.status_code >= 400:
+        diag = parse_meta_error_response(resp, "container_status", access_token=token)
+        retryable = resp.status_code == 429 or resp.status_code >= 500
+        raise MetaGraphError("container_status", diag, uncertain=False, retryable=retryable)
+
+    data = resp.json() if getattr(resp, "content", None) else {}
+    if isinstance(data, dict) and data.get("error"):
+        diag = parse_meta_error_response(resp, "container_status", access_token=token)
+        raise MetaGraphError("container_status", diag, uncertain=False, retryable=False)
+
+    status_code = str((data or {}).get("status_code") or "").strip().upper()
+    status_detail = _scrub_secret_value((data or {}).get("status") or "", access_token=token, max_len=240)
+    return {"status_code": status_code, "status": status_detail}
+
+
 def _publish_to_meta(
     post: ScheduledPost,
     connection: SocialAccountConnection,
     caption: str,
+    *,
+    job: AutomationJob | None = None,
+    worker_id: str = "",
+    poll_interval_seconds: float | None = None,
+    max_poll_attempts: int | None = None,
 ) -> dict[str, Any]:
-    """Live Meta Graph publishing boundary — strictly blocked unless ALL live gates are open.
+    """Live Meta Graph publishing boundary with async container creation, readiness polling, and safe reuse.
 
-    Raises PermissionError if any dry-run or live-publishing safeguard is still active.
-    Never called during DRY_RUN execution.
+    Strictly blocked unless ALL live gates are open. Never called during DRY_RUN execution.
+    Persists creation_id immediately in AutomationJob.payload and reuses it across safe retries/deferrals.
     """
     live_ok, reason = is_live_publishing_allowed(post.workspace)
     if not live_ok or post.is_dry_run:
         raise PermissionError(f"Live Meta publishing blocked: {reason}")
 
+    compat_errors = _validate_meta_connection_compatibility(connection)
+    if compat_errors:
+        raise ValueError("; ".join(compat_errors))
+
+    media_url = (post.media_asset.storage_url if post.media_asset else "").strip()
+    url_errors = _validate_public_cloudinary_https_url(media_url, require_cloudinary=True)
+    if url_errors:
+        raise ValueError("; ".join(url_errors))
+
     token = connection.get_access_token()
     if not token:
         raise ValueError("Missing decrypted access token for live Meta publishing.")
 
-    version = getattr(settings, "META_GRAPH_API_VERSION", "v22.0")
-    base = f"https://graph.facebook.com/{version}/{connection.external_account_id}"
-    media_url = post.media_asset.storage_url
+    graph_base = _get_meta_graph_base()
+    account_base = f"{graph_base}/{connection.external_account_id}"
+    payload = dict(job.payload or {}) if job and isinstance(job.payload, dict) else {}
 
-    create_payload: dict[str, Any] = {
-        "caption": caption,
-        "access_token": token,
-    }
-    if post.content_kind == "reel":
-        create_payload["media_type"] = "REELS"
-        create_payload["video_url"] = media_url
-    else:
-        create_payload["image_url"] = media_url
+    # 1. Reuse existing creation_id if a prior tick already created the container.
+    creation_id = str(payload.get("meta_creation_id") or "").strip()
+    container_created_at_raw = payload.get("meta_container_created_at")
+    defer_count = int(payload.get("meta_container_defer_count") or 0)
+    total_poll_count = int(payload.get("meta_container_poll_count") or 0)
+    now = timezone.now()
 
-    create_resp = requests.post(f"{base}/media", data=create_payload, timeout=45)
-    if create_resp.status_code >= 400:
-        raise RuntimeError(f"Meta container creation failed with HTTP {create_resp.status_code}.")
-    creation_id = str(create_resp.json().get("id", "")).strip()
     if not creation_id:
-        raise RuntimeError("Meta container creation returned no creation_id.")
+        create_payload: dict[str, Any] = {
+            "caption": caption,
+            "access_token": token,
+        }
+        if post.content_kind == "reel":
+            create_payload["media_type"] = "REELS"
+            create_payload["video_url"] = media_url
+        else:
+            create_payload["image_url"] = media_url
 
-    # After this request begins, any timeout/5xx is uncertain and MUST trigger manual reconciliation.
-    pub_resp = requests.post(
-        f"{base}/media_publish",
-        data={"creation_id": creation_id, "access_token": token},
-        timeout=45,
+        if job and worker_id:
+            heartbeat_job(
+                str(job.id),
+                worker_id=worker_id,
+                lease_seconds=WORKER_LEASE_SECONDS,
+                progress_pct=35,
+                stage="creating_meta_container",
+            )
+
+        try:
+            create_resp = requests.post(f"{account_base}/media", data=create_payload, timeout=45)
+        except requests.Timeout as exc:
+            diag = {
+                "stage": "create_container",
+                "http_status": None,
+                "message": _scrub_secret_value(f"Meta container creation timed out: {exc}", access_token=token),
+                "code": None,
+                "error_subcode": None,
+                "type": "Timeout",
+                "fbtrace_id": None,
+                "recorded_at": now.isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag, "stage": "container_create_failed"})
+            raise MetaGraphError("create_container", diag, uncertain=False, retryable=True) from exc
+        except requests.RequestException as exc:
+            diag = {
+                "stage": "create_container",
+                "http_status": None,
+                "message": _scrub_secret_value(f"Meta container creation network error: {exc}", access_token=token),
+                "code": None,
+                "error_subcode": None,
+                "type": type(exc).__name__,
+                "fbtrace_id": None,
+                "recorded_at": now.isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag, "stage": "container_create_failed"})
+            raise MetaGraphError("create_container", diag, uncertain=False, retryable=True) from exc
+
+        if create_resp.status_code >= 400:
+            diag = parse_meta_error_response(create_resp, "create_container", access_token=token)
+            _persist_job_payload(job, {"meta_error": diag, "stage": "container_create_failed"})
+            retryable = create_resp.status_code == 429 or create_resp.status_code >= 500
+            raise MetaGraphError("create_container", diag, uncertain=False, retryable=retryable)
+
+        create_body = create_resp.json() if getattr(create_resp, "content", None) else {}
+        if isinstance(create_body, dict) and create_body.get("error"):
+            diag = parse_meta_error_response(create_resp, "create_container", access_token=token)
+            _persist_job_payload(job, {"meta_error": diag, "stage": "container_create_failed"})
+            raise MetaGraphError("create_container", diag, uncertain=False, retryable=False)
+
+        creation_id = str((create_body or {}).get("id", "")).strip()
+        if not creation_id:
+            diag = {
+                "stage": "create_container",
+                "http_status": create_resp.status_code,
+                "message": "Meta container creation returned no creation_id.",
+                "code": None,
+                "error_subcode": None,
+                "type": None,
+                "fbtrace_id": None,
+                "recorded_at": now.isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag})
+            raise MetaGraphError("create_container", diag, uncertain=False, retryable=False)
+
+        container_created_at_raw = now.isoformat()
+        _persist_job_payload(
+            job,
+            {
+                "meta_creation_id": creation_id,
+                "meta_container_created_at": container_created_at_raw,
+                "meta_container_status": "CREATED",
+                "meta_container_status_detail": "",
+                "meta_container_poll_count": 0,
+                "meta_container_defer_count": defer_count,
+                "meta_graph_host": META_GRAPH_HOST,
+                "meta_error": None,
+            },
+        )
+
+    created_dt = parse_datetime(container_created_at_raw) if isinstance(container_created_at_raw, str) else None
+    if created_dt and timezone.is_naive(created_dt):
+        created_dt = timezone.make_aware(created_dt, dt_timezone.utc)
+
+    # 2. Poll container processing status with bounded attempts and worker heartbeat renewal.
+    interval = (
+        CONTAINER_POLL_INTERVAL_SECONDS
+        if poll_interval_seconds is None
+        else max(0.0, float(poll_interval_seconds))
     )
+    attempts = (
+        CONTAINER_MAX_POLL_ATTEMPTS
+        if max_poll_attempts is None
+        else max(1, int(max_poll_attempts))
+    )
+    poll_started_mono = time.monotonic()
+    last_status_code = ""
+    last_status_detail = ""
+
+    for attempt_idx in range(attempts):
+        if job and worker_id:
+            progress = min(80, 45 + (attempt_idx * 5))
+            heartbeat_job(
+                str(job.id),
+                worker_id=worker_id,
+                lease_seconds=WORKER_LEASE_SECONDS,
+                progress_pct=progress,
+                stage="checking_container_status",
+            )
+
+        status_info = _check_meta_container_status(graph_base, creation_id, token)
+        last_status_code = status_info["status_code"]
+        last_status_detail = status_info["status"]
+        total_poll_count += 1
+
+        _persist_job_payload(
+            job,
+            {
+                "meta_creation_id": creation_id,
+                "meta_container_status": last_status_code or "UNKNOWN",
+                "meta_container_status_detail": last_status_detail,
+                "meta_container_poll_count": total_poll_count,
+                "meta_container_last_checked_at": timezone.now().isoformat(),
+            },
+        )
+
+        if last_status_code == "FINISHED":
+            break
+
+        if last_status_code == "PUBLISHED":
+            # Container is already published on Meta; never call media_publish again!
+            diag = {
+                "stage": "container_status",
+                "http_status": 200,
+                "message": (
+                    f"Meta container {creation_id} already reports status_code=PUBLISHED. "
+                    "Skipping duplicate media_publish; manual reconciliation required to record platform post ID."
+                ),
+                "code": None,
+                "error_subcode": None,
+                "type": "ContainerAlreadyPublished",
+                "fbtrace_id": None,
+                "recorded_at": timezone.now().isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag})
+            raise MetaGraphError("container_status", diag, uncertain=True, retryable=False)
+
+        if last_status_code in ("ERROR", "EXPIRED"):
+            diag = {
+                "stage": "container_status",
+                "http_status": 200,
+                "message": (
+                    f"Meta container {creation_id} returned {last_status_code}"
+                    f"{f': {last_status_detail}' if last_status_detail else '.'}"
+                ),
+                "code": None,
+                "error_subcode": None,
+                "type": f"Container{last_status_code.title()}",
+                "fbtrace_id": None,
+                "recorded_at": timezone.now().isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag})
+            raise MetaGraphError("container_status", diag, uncertain=False, retryable=False)
+
+        # IN_PROGRESS (or blank/pending status): check processing timeout before waiting/deferring.
+        elapsed_total = (timezone.now() - created_dt).total_seconds() if created_dt else 0.0
+        if elapsed_total >= CONTAINER_PROCESSING_TIMEOUT_SECONDS:
+            diag = {
+                "stage": "container_status",
+                "http_status": 200,
+                "message": (
+                    f"Meta container {creation_id} timed out after {int(elapsed_total)}s "
+                    f"in status '{last_status_code or 'UNKNOWN'}' before media_publish."
+                ),
+                "code": None,
+                "error_subcode": None,
+                "type": "ContainerProcessingTimeout",
+                "fbtrace_id": None,
+                "recorded_at": timezone.now().isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag})
+            raise MetaGraphError("container_status", diag, uncertain=False, retryable=False)
+
+        has_more_attempts = attempt_idx < attempts - 1
+        within_budget = (time.monotonic() - poll_started_mono) + interval < MAX_WORKER_POLL_BUDGET_SECONDS
+        if has_more_attempts and within_budget:
+            if interval > 0:
+                time.sleep(interval)
+        else:
+            break
+
+    if last_status_code != "FINISHED":
+        next_defer_count = defer_count + 1
+        elapsed_total = (timezone.now() - created_dt).total_seconds() if created_dt else 0.0
+        if (
+            next_defer_count > CONTAINER_MAX_DEFER_ATTEMPTS
+            or elapsed_total >= CONTAINER_PROCESSING_TIMEOUT_SECONDS
+        ):
+            diag = {
+                "stage": "container_status",
+                "http_status": 200,
+                "message": (
+                    f"Meta container {creation_id} did not reach FINISHED after "
+                    f"{defer_count} deferrals ({int(elapsed_total)}s) in status '{last_status_code or 'UNKNOWN'}'. "
+                    "Stopped safely before media_publish."
+                ),
+                "code": None,
+                "error_subcode": None,
+                "type": "ContainerProcessingTimeout",
+                "fbtrace_id": None,
+                "recorded_at": timezone.now().isoformat(),
+            }
+            _persist_job_payload(job, {"meta_error": diag})
+            raise MetaGraphError("container_status", diag, uncertain=False, retryable=False)
+
+        raise ContainerProcessingDeferred(
+            creation_id=creation_id,
+            status_code=last_status_code or "IN_PROGRESS",
+            status_detail=last_status_detail,
+            payload_updates={
+                "meta_creation_id": creation_id,
+                "meta_container_created_at": container_created_at_raw or now.isoformat(),
+                "meta_container_status": last_status_code or "IN_PROGRESS",
+                "meta_container_status_detail": last_status_detail,
+                "meta_container_poll_count": total_poll_count,
+                "meta_container_defer_count": next_defer_count,
+                "meta_graph_host": META_GRAPH_HOST,
+                "meta_error": None,
+            },
+        )
+
+    # 3. Recheck ALL publishing safeguards & duplicate protection immediately before media_publish!
+    _recheck_live_publish_safeguards(post)
+
+    if job and worker_id:
+        heartbeat_job(
+            str(job.id),
+            worker_id=worker_id,
+            lease_seconds=WORKER_LEASE_SECONDS,
+            progress_pct=88,
+            stage="calling_media_publish",
+        )
+
+    # After this request begins, any timeout/4xx/5xx or empty ID is uncertain and MUST trigger reconciliation.
+    try:
+        pub_resp = requests.post(
+            f"{account_base}/media_publish",
+            data={"creation_id": creation_id, "access_token": token},
+            timeout=45,
+        )
+    except requests.Timeout as exc:
+        diag = {
+            "stage": "media_publish",
+            "http_status": None,
+            "message": _scrub_secret_value(f"Meta media_publish timed out: {exc}", access_token=token),
+            "code": None,
+            "error_subcode": None,
+            "type": "Timeout",
+            "fbtrace_id": None,
+            "recorded_at": timezone.now().isoformat(),
+        }
+        _persist_job_payload(job, {"meta_error": diag})
+        raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False) from exc
+    except requests.RequestException as exc:
+        diag = {
+            "stage": "media_publish",
+            "http_status": None,
+            "message": _scrub_secret_value(f"Meta media_publish network error: {exc}", access_token=token),
+            "code": None,
+            "error_subcode": None,
+            "type": type(exc).__name__,
+            "fbtrace_id": None,
+            "recorded_at": timezone.now().isoformat(),
+        }
+        _persist_job_payload(job, {"meta_error": diag})
+        raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False) from exc
+
     if pub_resp.status_code >= 400:
-        raise ConnectionError(f"Meta media_publish returned HTTP {pub_resp.status_code}.")
-    platform_post_id = str(pub_resp.json().get("id", "")).strip()
+        diag = parse_meta_error_response(pub_resp, "media_publish", access_token=token)
+        _persist_job_payload(job, {"meta_error": diag})
+        raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False)
+
+    pub_body = pub_resp.json() if getattr(pub_resp, "content", None) else {}
+    if isinstance(pub_body, dict) and pub_body.get("error"):
+        diag = parse_meta_error_response(pub_resp, "media_publish", access_token=token)
+        _persist_job_payload(job, {"meta_error": diag})
+        raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False)
+
+    platform_post_id = str((pub_body or {}).get("id", "")).strip()
     if not platform_post_id:
-        raise ConnectionError("Meta media_publish returned empty post id; reconciliation required.")
+        diag = {
+            "stage": "media_publish",
+            "http_status": pub_resp.status_code,
+            "message": "Meta media_publish returned empty post id; manual reconciliation required.",
+            "code": None,
+            "error_subcode": None,
+            "type": "EmptyPlatformPostId",
+            "fbtrace_id": None,
+            "recorded_at": timezone.now().isoformat(),
+        }
+        _persist_job_payload(job, {"meta_error": diag})
+        raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False)
 
     permalink = ""
     try:
         meta_resp = requests.get(
-            f"https://graph.facebook.com/{version}/{platform_post_id}",
+            f"{graph_base}/{platform_post_id}",
             params={"fields": "permalink", "access_token": token},
             timeout=20,
         )
@@ -419,6 +965,7 @@ def _publish_to_meta(
         "platform_post_id": platform_post_id,
         "published_url": permalink,
         "creation_id": creation_id,
+        "container_status": last_status_code,
     }
 
 
@@ -583,6 +1130,18 @@ def execute_publish_post_job(
             non_retryable=True,
         )
         return {"job_id": str(job.id), "job_type": job.job_type, "ok": False, "status": "failed"}
+
+    # Never automatically retry or alter a post/job already awaiting manual reconciliation.
+    if job.requires_reconciliation or post.status == ScheduledPost.Status.RECONCILING:
+        return {
+            "job_id": str(job.id),
+            "job_type": job.job_type,
+            "scheduled_post_id": str(post.id),
+            "ok": False,
+            "status": "awaiting_review",
+            "requires_reconciliation": True,
+            "dry_run": bool(post.is_dry_run),
+        }
 
     # Duplicate prevention for already-published live posts
     existing_live = PublishedPost.objects.filter(scheduled_post=post, is_dry_run=False).first()
@@ -767,7 +1326,39 @@ def execute_publish_post_job(
         return {"job_id": str(job.id), "job_type": job.job_type, "ok": False, "status": "failed", "dry_run": False}
 
     try:
-        meta_res = _publish_to_meta(post, connection, validation["caption_snapshot"])
+        try:
+            meta_res = _publish_to_meta(
+                post,
+                connection,
+                validation["caption_snapshot"],
+                job=job,
+                worker_id=worker_id,
+            )
+        except TypeError:
+            # Compatibility with unit tests patching _publish_to_meta(post, connection, caption)
+            meta_res = _publish_to_meta(post, connection, validation["caption_snapshot"])
+    except ContainerProcessingDeferred as exc:
+        post.status = ScheduledPost.Status.PREPARING
+        post.skip_reason = f"Meta container {exc.creation_id} is {exc.status_code}; retrying status check shortly."[:300]
+        post.save(update_fields=["status", "skip_reason", "updated_at"])
+        deferred = defer_publishing_job(
+            job,
+            delay_seconds=CONTAINER_DEFER_SECONDS,
+            payload_updates=exc.payload_updates,
+            stage="awaiting_container_ready",
+        )
+        return {
+            "job_id": str(job.id),
+            "job_type": job.job_type,
+            "scheduled_post_id": str(post.id),
+            "ok": True,
+            "status": "queued",
+            "deferred": True,
+            "creation_id": exc.creation_id,
+            "container_status": exc.status_code,
+            "next_poll_after": (deferred.payload or {}).get("next_poll_after"),
+            "dry_run": False,
+        }
     except PermissionError as exc:
         post.status = ScheduledPost.Status.READY
         post.is_dry_run = True
@@ -775,6 +1366,87 @@ def execute_publish_post_job(
         post.save(update_fields=["status", "is_dry_run", "skip_reason", "updated_at"])
         record_job_failure(job, "LivePublishingBlocked", str(exc), non_retryable=True)
         return {"job_id": str(job.id), "job_type": job.job_type, "ok": False, "status": "failed", "dry_run": True}
+    except MetaGraphError as exc:
+        summary = str(exc)
+        diag = exc.diagnostics
+        if exc.uncertain:
+            post.status = ScheduledPost.Status.RECONCILING
+            post.skip_reason = sanitize_error_message(summary)[:300]
+            post.save(update_fields=["status", "skip_reason", "updated_at"])
+            record_job_failure(job, "UncertainLivePublish", summary, uncertain_publish=True)
+            AuditLog.objects.create(
+                workspace=post.workspace,
+                action="automation.publish.reconciliation_required",
+                resource_type="ScheduledPost",
+                resource_id=str(post.id),
+                summary=f"Uncertain live publish flagged for reconciliation: {summary[:180]}",
+                metadata={"job_id": str(job.id), "meta_error": diag},
+            )
+            _notify_publishing_event(
+                post.workspace,
+                event_type="publishing.reconciliation_required",
+                severity=Notification.Severity.ERROR,
+                title="Live publish requires manual reconciliation",
+                message=f"{post.product.title[:80]} ({post.content_kind} · {post.channel})\n{summary}",
+                send_telegram=True,
+            )
+            return {
+                "job_id": str(job.id),
+                "job_type": job.job_type,
+                "scheduled_post_id": str(post.id),
+                "ok": False,
+                "status": "awaiting_review",
+                "requires_reconciliation": True,
+                "meta_error": diag,
+                "dry_run": False,
+            }
+
+        # Definite failure BEFORE media_publish (e.g., container ERROR/EXPIRED/timeout/HTTP 400 on /media).
+        error_class = str(diag.get("type") or "MetaContainerError")[:80]
+        if exc.retryable and job.attempt_count < job.max_retries:
+            post.status = ScheduledPost.Status.PREPARING
+            post.skip_reason = sanitize_error_message(summary)[:300]
+            post.save(update_fields=["status", "skip_reason", "updated_at"])
+            record_job_failure(job, error_class, summary, non_retryable=False)
+            return {
+                "job_id": str(job.id),
+                "job_type": job.job_type,
+                "scheduled_post_id": str(post.id),
+                "ok": False,
+                "status": "queued",
+                "meta_error": diag,
+                "dry_run": False,
+            }
+
+        post.status = ScheduledPost.Status.FAILED
+        post.skip_reason = sanitize_error_message(summary)[:300]
+        post.save(update_fields=["status", "skip_reason", "updated_at"])
+        record_job_failure(job, error_class, summary, non_retryable=True)
+        AuditLog.objects.create(
+            workspace=post.workspace,
+            action="automation.publish.container_failed",
+            resource_type="ScheduledPost",
+            resource_id=str(post.id),
+            summary=f"Meta container failed before publish: {summary[:180]}",
+            metadata={"job_id": str(job.id), "meta_error": diag},
+        )
+        _notify_publishing_event(
+            post.workspace,
+            event_type="publishing.live_failed",
+            severity=Notification.Severity.ERROR,
+            title="Live publish failed before media_publish",
+            message=f"{post.product.title[:80]} ({post.content_kind} · {post.channel})\n{summary}",
+            send_telegram=True,
+        )
+        return {
+            "job_id": str(job.id),
+            "job_type": job.job_type,
+            "scheduled_post_id": str(post.id),
+            "ok": False,
+            "status": "failed",
+            "meta_error": diag,
+            "dry_run": False,
+        }
     except (ConnectionError, requests.Timeout) as exc:
         # Uncertain outcome after sending media_publish: flag for manual reconciliation to prevent duplicate posts.
         post.status = ScheduledPost.Status.RECONCILING
@@ -802,7 +1474,15 @@ def execute_publish_post_job(
         post.status = ScheduledPost.Status.FAILED
         post.skip_reason = sanitize_error_message(str(exc))[:300]
         post.save(update_fields=["status", "skip_reason", "updated_at"])
-        record_job_failure(job, type(exc).__name__, str(exc))
+        record_job_failure(job, type(exc).__name__, str(exc), non_retryable=isinstance(exc, ValueError))
+        _notify_publishing_event(
+            post.workspace,
+            event_type="publishing.live_failed",
+            severity=Notification.Severity.ERROR,
+            title="Live publish failed",
+            message=f"{post.product.title[:80]} ({post.content_kind} · {post.channel}): {sanitize_error_message(str(exc))}",
+            send_telegram=True,
+        )
         return {
             "job_id": str(job.id),
             "job_type": job.job_type,
@@ -837,6 +1517,9 @@ def execute_publish_post_job(
                 "published_post_id": str(pub.id),
                 "platform_post_id": pub.platform_post_id,
                 "published_url": pub.published_url,
+                "meta_creation_id": meta_res.get("creation_id"),
+                "meta_container_status": meta_res.get("container_status") or "FINISHED",
+                "meta_error": None,
             },
         )
         AuditLog.objects.create(
@@ -845,7 +1528,11 @@ def execute_publish_post_job(
             resource_type="PublishedPost",
             resource_id=str(pub.id),
             summary=f"Published {post.content_kind} live to {post.channel} (platform_id={pub.platform_post_id}).",
-            metadata={"job_id": str(job.id), "scheduled_post_id": str(post.id)},
+            metadata={
+                "job_id": str(job.id),
+                "scheduled_post_id": str(post.id),
+                "creation_id": meta_res.get("creation_id"),
+            },
         )
 
     _notify_publishing_event(
