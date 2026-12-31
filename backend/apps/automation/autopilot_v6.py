@@ -620,7 +620,14 @@ def acquire_authorized_product_media_v6(
     """Ensure authorized product photo is attached cleanly; never use unverified/restricted media."""
     media_check = verify_media_identity_and_quality(product)
     if media_check.get("ready_for_content"):
-        return {"ok": True, "media_check": media_check, "source": "existing_authorized_media"}
+        allow_mod = bool(media_check.get("allow_modification"))
+        return {
+            "ok": True,
+            "media_check": media_check,
+            "allow_modification": allow_mod,
+            "allow_cutout": allow_mod,
+            "source": "existing_authorized_media",
+        }
 
     # Check if authorized catalog API returned an image URL that passes SSRF & non-blocked checks
     candidate_url = (official_image_url or "").strip()
@@ -658,7 +665,14 @@ def acquire_authorized_product_media_v6(
                 )
             fresh_check = verify_media_identity_and_quality(product)
             if fresh_check.get("ready_for_content"):
-                return {"ok": True, "media_check": fresh_check, "source": "catalog_api_media"}
+                allow_mod = bool(fresh_check.get("allow_modification"))
+                return {
+                    "ok": True,
+                    "media_check": fresh_check,
+                    "allow_modification": allow_mod,
+                    "allow_cutout": allow_mod,
+                    "source": "catalog_api_media",
+                }
 
     # Check if a verified MediaAsset with the same ASIN already exists in workspace preauthorized pool
     asin = (product.external_sku or "").strip().upper()
@@ -699,9 +713,20 @@ def acquire_authorized_product_media_v6(
                 )
                 fresh_check = verify_media_identity_and_quality(product)
                 if fresh_check.get("ready_for_content"):
-                    return {"ok": True, "media_check": fresh_check, "source": "preauthorized_asin_pool"}
+                    allow_mod = bool(fresh_check.get("allow_modification"))
+                    return {
+                        "ok": True,
+                        "media_check": fresh_check,
+                        "allow_modification": allow_mod,
+                        "allow_cutout": allow_mod,
+                        "source": "preauthorized_asin_pool",
+                    }
 
-    reason = "; ".join(media_check.get("warnings") or []) or "No authorized or licensed product image is available."
+    reason = (
+        media_check.get("reason")
+        or "; ".join(media_check.get("warnings") or [])
+        or "No authorized or licensed product image is available."
+    )
     return {"ok": False, "reason": reason, "media_check": media_check}
 
 
@@ -991,7 +1016,9 @@ def run_autopilot_v6_for_product(
 
     pid = str(product.id)
     summary: dict[str, Any] = {
+        "ok": True,
         "ran": True,
+        "skipped": False,
         "product_id": pid,
         "execution_mode": cfg["execution_mode"],
         "stages_completed": [],
@@ -1290,6 +1317,8 @@ def run_autopilot_v6_for_product(
                     )
                 summary["job_ids"].append(str(vjob.id))
 
+    summary["ok"] = True
+    summary["skipped"] = False
     summary["stages_completed"].append("renders_queued")
     if notify_telegram:
         slot_txt = (
@@ -1407,7 +1436,7 @@ def get_autopilot_v6_status(workspace: Workspace) -> dict[str, Any]:
     recent_failed_jobs = list(
         AutomationJob.objects.filter(
             workspace=workspace,
-            status__in=[AutomationJob.Status.FAILED, AutomationJob.Status.DEAD_LETTER],
+            status__in=[AutomationJob.Status.FAILED, AutomationJob.Status.AWAITING_REVIEW],
         ).order_by("-updated_at")[:10]
     )
     errors = [
