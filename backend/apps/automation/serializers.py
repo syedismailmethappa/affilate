@@ -37,6 +37,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
     product_title = serializers.CharField(source="product.title", read_only=True)
     draft_caption = serializers.CharField(source="draft.short_caption", read_only=True, default="")
     draft_status = serializers.CharField(source="draft.approval_status", read_only=True, default="")
+    draft_auto_validated = serializers.SerializerMethodField(read_only=True)
     draft_language = serializers.CharField(source="draft.language", read_only=True, default="")
     media_asset_detail = serializers.SerializerMethodField(read_only=True)
     execution_summary = serializers.SerializerMethodField(read_only=True)
@@ -51,6 +52,7 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "draft",
             "draft_caption",
             "draft_status",
+            "draft_auto_validated",
             "draft_language",
             "media_asset",
             "media_asset_detail",
@@ -71,12 +73,23 @@ class ScheduledPostSerializer(serializers.ModelSerializer):
             "id",
             "draft_caption",
             "draft_status",
+            "draft_auto_validated",
             "draft_language",
             "media_asset_detail",
             "execution_summary",
             "created_at",
             "updated_at",
         ]
+
+    def get_draft_auto_validated(self, obj):
+        draft = obj.draft
+        if not draft or draft.approval_status != "awaiting_review":
+            return False
+        meta = draft.advantages_limitations if isinstance(draft.advantages_limitations, dict) else {}
+        return bool(
+            meta.get("automated_quality_gate_passed") is True
+            and meta.get("approval_basis") == "autopilot_v6_policy"
+        )
 
     def get_media_asset_detail(self, obj):
         asset = obj.media_asset

@@ -1,7 +1,7 @@
 """Comprehensive regression tests for AffiliatePilot AI Full Autopilot V6 — Affiliate Link Only Workflow."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 from unittest.mock import patch
@@ -26,16 +26,19 @@ from apps.automation.autopilot_v6 import (
     check_autopilot_live_publish_gate,
     evaluate_content_quality_gate_v6,
     get_autopilot_v6_status,
+    recover_and_schedule_autopilot_v6_creatives,
     run_autopilot_v6_for_product,
     save_autopilot_v6_config,
 )
 from apps.automation.campaign import (
     build_daily_report_payload,
+    prepare_daily_campaign,
+    run_due_daily_automation_ticks,
     send_daily_campaign_report,
 )
 from apps.automation.models import AutomationJob, PublishedPost, ScheduledPost
-from apps.automation.publisher import execute_publish_post_job
-from apps.automation.queue import enqueue_job, seed_default_schedule
+from apps.automation.publisher import execute_prepare_publishing_job, execute_publish_post_job
+from apps.automation.queue import claim_job, complete_job, enqueue_job, seed_default_schedule
 from apps.commerce.connectors.amazon_creators import normalize_creators_item
 from apps.commerce.intake_v4 import handle_telegram_v4_command
 from apps.commerce.models import (
@@ -46,10 +49,12 @@ from apps.commerce.models import (
     ProductMedia,
 )
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
+from apps.content.serializers import ContentDraftSerializer
 from apps.content.services.gemini_service import (
     generate_deterministic_marketing_content,
     generate_marketing_content,
 )
+from apps.media_pipeline.worker import _attach_rendered_asset_to_draft_and_post
 from apps.publishing.models import SocialAccountConnection
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -710,3 +715,433 @@ def test_worker_tick_records_scheduler_heartbeat_and_daily_report_includes_v6_me
     sent_text = mock_tg.call_args[0][1]
     assert "Research recs sent:" in sent_text
     assert "Free-tier quota usage:" in sent_text
+
+
+def test_post_render_quality_gate_and_auto_schedule_for_unscheduled_reel_and_image(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    product = _create_verified_product(ws, net, asin="B09UNSCHED1")
+    product.status = Product.Status.APPROVED
+    product.verified_at = timezone.now()
+    product.save(update_fields=["status", "verified_at"])
+
+    reel_draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=product,
+        language="en",
+        short_caption="Sony WH-1000XM5 music-only Reel showcase. Verified Amazon affiliate link.",
+        affiliate_disclosure="As an Amazon Associate we earn from qualifying purchases.",
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={
+            "autopilot_v6": True,
+            "approval_basis": "autopilot_v6_policy",
+            "automated_quality_gate_passed": False,
+            "tracked_storefront_url": "https://example.com/go/xm5",
+            "music_only": True,
+        },
+    )
+    img_draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=product,
+        language="ta",
+        short_caption="Sony WH-1000XM5 தமிழ் விவரம். Amazon affiliate link.",
+        affiliate_disclosure=ws.affiliate_disclosure_ta,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={
+            "autopilot_v6": True,
+            "approval_basis": "autopilot_v6_policy",
+            "automated_quality_gate_passed": False,
+            "tracked_storefront_url": "https://example.com/go/xm5",
+        },
+    )
+
+    reel_asset = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/reel_unsched.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1", "template": "cinematic_tech"},
+    )
+    vp = VideoProject.objects.create(
+        workspace=ws,
+        product=product,
+        draft=reel_draft,
+        video_asset=reel_asset,
+        language="en",
+        duration_target_seconds=20,
+        render_status=VideoProject.RenderStatus.COMPLETED,
+    )
+    reel_job, _ = enqueue_job(
+        ws,
+        AutomationJob.JobType.RENDER_VIDEO,
+        idempotency_key="render_video:unsched:1",
+        payload={
+            "product_id": str(product.id),
+            "project_id": str(vp.id),
+            "draft_id": str(reel_draft.id),
+            "scheduled_post_id": None,
+        },
+    )
+
+    # 1. Worker completes Reel with scheduled_post_id=None on a clean morning IST clock
+    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        res = _attach_rendered_asset_to_draft_and_post(
+            reel_asset,
+            workspace=ws,
+            draft_id=str(reel_draft.id),
+            scheduled_post_id=None,
+            job=reel_job,
+        )
+
+    assert res and res["ok"] is True
+    assert res["quality_gate"]["passed"] is True
+    assert res["scheduled"] is True
+    assert res["created_post"] is True
+
+    reel_draft.refresh_from_db()
+    reel_job.refresh_from_db()
+    assert reel_draft.approval_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW
+    assert reel_draft.approved_by is None
+    assert reel_draft.advantages_limitations["automated_quality_gate_passed"] is True
+    assert reel_draft.advantages_limitations["review_state"] == "auto_validated"
+    assert reel_draft.advantages_limitations["media_asset_id"] == str(reel_asset.id)
+    assert reel_job.payload["scheduled_post_id"] == res["scheduled_post_id"]
+
+    reel_post = ScheduledPost.objects.get(id=res["scheduled_post_id"])
+    assert reel_post.media_asset_id == reel_asset.id
+    assert reel_post.content_kind == "reel"
+    assert reel_post.is_dry_run is True
+    assert AutomationJob.objects.filter(
+        workspace=ws,
+        job_type=AutomationJob.JobType.PREPARE_PUBLISHING,
+        payload__scheduled_post_id=str(reel_post.id),
+    ).exists()
+
+    # Serializer & /drafts/?approval_status=auto_validated API expose Auto-Validated cleanly
+    serialized = ContentDraftSerializer(reel_draft).data
+    assert serialized["review_metadata"]["is_auto_validated"] is True
+    assert serialized["review_metadata"]["display_status"] == "Auto-Validated"
+    client = APIClient()
+    client.force_authenticate(user=owner)
+    r_list = client.get(f"/api/v1/content/drafts/?workspace={ws.id}&approval_status=auto_validated")
+    assert r_list.status_code == 200
+    rows = r_list.data.get("results", r_list.data)
+    assert any(row["id"] == str(reel_draft.id) for row in rows)
+
+    # 2. Remote complete_job() callback for Image with scheduled_post_id=None also validates & schedules
+    img_asset = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/img_unsched.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+        codec_info={"fallback_text_only": False, "template": "minimal_showcase"},
+    )
+    img_job, _ = enqueue_job(
+        ws,
+        AutomationJob.JobType.RENDER_IMAGE,
+        idempotency_key="render_image:unsched:1",
+        payload={
+            "product_id": str(product.id),
+            "draft_id": str(img_draft.id),
+            "scheduled_post_id": None,
+        },
+    )
+    claimed = claim_job("remote-gh-worker", job_id=str(img_job.id))
+    assert claimed is not None
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        completed_img_job = complete_job(
+            str(img_job.id),
+            "remote-gh-worker",
+            {"media_asset_id": str(img_asset.id)},
+        )
+
+    assert completed_img_job is not None
+    assert completed_img_job.payload.get("scheduled_post_id")
+    img_draft.refresh_from_db()
+    assert img_draft.advantages_limitations["automated_quality_gate_passed"] is True
+    img_post = ScheduledPost.objects.get(id=completed_img_job.payload["scheduled_post_id"])
+    assert img_post.media_asset_id == img_asset.id
+    assert img_post.content_kind == "image"
+
+
+def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    today_ist = morning_ist.date()
+    reel_slots = list(ws.publishing_slots.filter(content_kind="reel", is_active=True).order_by("time_ist"))
+    assert len(reel_slots) >= 2
+
+    # Fill today's max_reels_per_day (2) with 2 other products
+    for idx in range(2):
+        other = _create_verified_product(ws, net, asin=f"B09QUOTA{idx}")
+        slot = reel_slots[idx]
+        dt = datetime.combine(today_ist, slot.time_ist, tzinfo=IST)
+        ScheduledPost.objects.create(
+            workspace=ws,
+            product=other,
+            slot=slot,
+            channel="instagram",
+            content_kind="reel",
+            scheduled_for=dt,
+            prepare_after=dt - timedelta(minutes=30),
+            status=ScheduledPost.Status.PLANNED,
+            is_dry_run=True,
+            idempotency_key=f"campaign:{ws.id}:{today_ist.isoformat()}:{slot.id}",
+        )
+
+    target_prod = _create_verified_product(ws, net, asin="B09DEFER99")
+    target_prod.status = Product.Status.APPROVED
+    target_prod.verified_at = timezone.now()
+    target_prod.save(update_fields=["status", "verified_at"])
+    draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=target_prod,
+        language="en",
+        short_caption="Deferred Reel caption with Amazon affiliate link.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True, "approval_basis": "autopilot_v6_policy"},
+    )
+    reel_asset = MediaAsset.objects.create(
+        workspace=ws,
+        product=target_prod,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/reel_deferred.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    # A. Today is full -> automatically schedules onto tomorrow / next eligible day
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        res_tomorrow = _attach_rendered_asset_to_draft_and_post(
+            reel_asset,
+            workspace=ws,
+            draft_id=str(draft.id),
+            scheduled_post_id=None,
+        )
+    assert res_tomorrow["ok"] is True
+    assert res_tomorrow["scheduled"] is True
+    post_tomorrow = ScheduledPost.objects.get(id=res_tomorrow["scheduled_post_id"])
+    assert post_tomorrow.scheduled_for.astimezone(IST).date() > today_ist
+    post_tomorrow.delete()
+
+    # B. Temporarily paused during render -> preserves asset + quality gate & marks deferred;
+    #    once unpaused, scheduler tick recovers it without duplicate VideoProject or RENDER_VIDEO jobs
+    ws.global_pause = True
+    ws.save(update_fields=["global_pause"])
+    draft.advantages_limitations = {"autopilot_v6": True, "approval_basis": "autopilot_v6_policy"}
+    draft.save(update_fields=["advantages_limitations"])
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        res_paused = _attach_rendered_asset_to_draft_and_post(
+            reel_asset,
+            workspace=ws,
+            draft_id=str(draft.id),
+            scheduled_post_id=None,
+        )
+    assert res_paused["quality_gate"]["passed"] is True
+    assert res_paused["deferred"] is True
+    draft.refresh_from_db()
+    assert draft.advantages_limitations["automated_quality_gate_passed"] is True
+    assert draft.advantages_limitations["auto_schedule_deferred"] is True
+
+    ws.global_pause = False
+    ws.save(update_fields=["global_pause"])
+    vp_count_before = VideoProject.objects.filter(workspace=ws, product=target_prod).count()
+    render_jobs_before = AutomationJob.objects.filter(
+        workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO
+    ).count()
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist), patch(
+        "apps.commerce.discovery_v2.run_product_research_v2", return_value={"skipped": True}
+    ), patch("apps.automation.campaign.send_campaign_approval_reminders", return_value={"sent": 0}):
+        tick_res = run_due_daily_automation_ticks(worker_id="tick-recovery-test")
+
+    recoveries = tick_res["autopilot_v6_recovery"]
+    assert any(r["scheduled_count"] >= 1 for r in recoveries)
+    recovered_post = ScheduledPost.objects.filter(workspace=ws, product=target_prod, media_asset=reel_asset).first()
+    assert recovered_post is not None
+    assert recovered_post.scheduled_for.astimezone(IST).date() > today_ist
+    assert VideoProject.objects.filter(workspace=ws, product=target_prod).count() == vp_count_before
+    assert AutomationJob.objects.filter(workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO).count() == render_jobs_before
+
+
+def test_autopilot_v6_reuses_completed_media_without_duplicate_renders(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    product = _create_verified_product(ws, net, asin="B09REUSE11")
+    product.status = Product.Status.APPROVED
+    product.verified_at = timezone.now()
+    product.save(update_fields=["status", "verified_at"])
+
+    existing_img = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/reusable_img.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+        codec_info={"fallback_text_only": False},
+    )
+    existing_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/reusable_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    with patch("apps.automation.campaign.timezone.now", return_value=morning_ist), patch(
+        "apps.automation.autopilot_v6.timezone.now", return_value=morning_ist
+    ):
+        prep_res = prepare_daily_campaign(ws, target_date_ist=morning_ist.date(), actor=owner, source="reuse-test")
+
+    assert prep_res["planned_count"] >= 2
+    img_post = ScheduledPost.objects.filter(workspace=ws, product=product, content_kind="image").first()
+    reel_post = ScheduledPost.objects.filter(workspace=ws, product=product, content_kind="reel").first()
+    assert img_post and img_post.media_asset_id == existing_img.id
+    assert reel_post and reel_post.media_asset_id == existing_reel.id
+    assert VideoProject.objects.filter(workspace=ws, product=product).count() == 0
+    assert AutomationJob.objects.filter(
+        workspace=ws, job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO]
+    ).count() == 0
+
+
+def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_manual_mode(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    product = _create_verified_product(ws, net, asin="B09PUBTEST1")
+    product.status = Product.Status.APPROVED
+    product.verified_at = timezone.now()
+    product.save(update_fields=["status", "verified_at"])
+
+    draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=product,
+        language="en",
+        short_caption="Sony WH-1000XM5 music-only Reel. Verified Amazon link.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True, "approval_basis": "autopilot_v6_policy"},
+    )
+    reel_asset = MediaAsset.objects.create(
+        workspace=ws,
+        product=product,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/pub_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        res = _attach_rendered_asset_to_draft_and_post(
+            reel_asset,
+            workspace=ws,
+            draft_id=str(draft.id),
+            scheduled_post_id=None,
+        )
+
+    post = ScheduledPost.objects.get(id=res["scheduled_post_id"])
+    prep_job = AutomationJob.objects.get(
+        workspace=ws,
+        job_type=AutomationJob.JobType.PREPARE_PUBLISHING,
+        payload__scheduled_post_id=str(post.id),
+    )
+    with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True):
+        prep_res = execute_prepare_publishing_job(prep_job, worker_id="test-worker")
+    assert prep_res["ok"] is True
+    assert prep_res["status"] == "ready"
+    pub_job = AutomationJob.objects.get(
+        workspace=ws,
+        job_type=AutomationJob.JobType.PUBLISH_POST,
+        payload__scheduled_post_id=str(post.id),
+    )
+    with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True), patch(
+        "apps.automation.publisher._publish_to_meta"
+    ) as mock_meta:
+        pub_res = execute_publish_post_job(pub_job, worker_id="test-worker")
+    assert pub_res["ok"] is True
+    assert pub_res["dry_run"] is True
+    assert pub_res["simulated"] is True
+    assert not mock_meta.called
+
+    # Non-Autopilot (manual mode) workspace must NOT auto-validate or auto-schedule unapproved drafts
+    other_ws = autopilot_ctx["other_ws"]
+    seed_default_schedule(other_ws)
+    other_prod = _create_verified_product(other_ws, net, asin="B09MANUAL1")
+    other_prod.status = Product.Status.APPROVED
+    other_prod.verified_at = timezone.now()
+    other_prod.save(update_fields=["status", "verified_at"])
+    manual_draft = ContentDraft.objects.create(
+        workspace=other_ws,
+        product=other_prod,
+        language="en",
+        short_caption="Manual mode draft.",
+        affiliate_disclosure=other_ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+    )
+    manual_asset = MediaAsset.objects.create(
+        workspace=other_ws,
+        product=other_prod,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/manual_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+    manual_res = _attach_rendered_asset_to_draft_and_post(
+        manual_asset,
+        workspace=other_ws,
+        draft_id=str(manual_draft.id),
+        scheduled_post_id=None,
+    )
+    assert manual_res is None
+    manual_draft.refresh_from_db()
+    assert not (manual_draft.advantages_limitations or {}).get("automated_quality_gate_passed")
+    assert ScheduledPost.objects.filter(workspace=other_ws, product=other_prod).count() == 0
+

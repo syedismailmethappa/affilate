@@ -315,7 +315,48 @@ def complete_job(job_id: str, worker_id: str, result_payload: dict[str, Any] | N
                 "updated_at",
             ]
         )
-        return job
+
+    if job.job_type in (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO):
+        try:
+            from .autopilot_v6 import (
+                finalize_autopilot_v6_rendered_creative,
+                is_autopilot_v6_enabled,
+            )
+            from apps.content.models import ContentDraft, MediaAsset
+            from .models import ScheduledPost
+
+            jpay = dict(job.payload or {})
+            asset_id = jpay.get("media_asset_id")
+            if asset_id and is_autopilot_v6_enabled(job.workspace) and not jpay.get("autopilot_v6_finalized"):
+                asset_obj = MediaAsset.objects.select_related("product").filter(
+                    id=asset_id, workspace=job.workspace
+                ).first()
+                if asset_obj:
+                    draft_obj = (
+                        ContentDraft.objects.select_related("product")
+                        .filter(id=jpay["draft_id"], workspace=job.workspace)
+                        .first()
+                        if jpay.get("draft_id")
+                        else None
+                    )
+                    post_obj = (
+                        ScheduledPost.objects.select_related("workspace", "product", "draft", "media_asset")
+                        .filter(id=jpay["scheduled_post_id"], workspace=job.workspace)
+                        .first()
+                        if jpay.get("scheduled_post_id")
+                        else None
+                    )
+                    finalize_autopilot_v6_rendered_creative(
+                        job.workspace,
+                        asset=asset_obj,
+                        draft=draft_obj,
+                        scheduled_post=post_obj,
+                        job=job,
+                    )
+                    job.refresh_from_db()
+        except Exception:
+            pass
+    return job
 
 
 def record_job_failure(

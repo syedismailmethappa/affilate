@@ -484,6 +484,7 @@ class WorkerTickView(APIView):
         heartbeat_summary = {
             "recovered_stale_jobs": recovered,
             "research_runs": len(daily_automation.get("discovery_v2_research") or []),
+            "autopilot_v6_recoveries": len(daily_automation.get("autopilot_v6_recovery") or []),
             "prepared_campaigns": len(daily_automation.get("prepared_campaigns") or []),
             "executed_publishing_jobs": len(executed_publishing),
             "dispatched_render_jobs": len(dispatched),
@@ -898,7 +899,11 @@ class AutopilotV6RunCycleView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        from .autopilot_v6 import get_autopilot_v6_status, is_autopilot_v6_enabled
+        from .autopilot_v6 import (
+            get_autopilot_v6_status,
+            is_autopilot_v6_enabled,
+            recover_and_schedule_autopilot_v6_creatives,
+        )
         from .campaign import get_ist_now, prepare_daily_campaign
 
         ws, _, err = _resolve_autopilot_v6_workspace(
@@ -911,6 +916,7 @@ class AutopilotV6RunCycleView(APIView):
                 {"detail": "Full Autopilot V6 is currently disabled for this workspace."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        recovery_res = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="autopilot_v6_manual")
         now_ist = get_ist_now()
         today_res = prepare_daily_campaign(
             ws, target_date_ist=now_ist.date(), actor=request.user, source="autopilot_v6_manual"
@@ -923,6 +929,7 @@ class AutopilotV6RunCycleView(APIView):
         )
         return Response(
             {
+                "recovery": recovery_res,
                 "today": today_res,
                 "tomorrow": tomorrow_res,
                 "status": get_autopilot_v6_status(ws),

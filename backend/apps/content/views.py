@@ -133,7 +133,13 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         if product_id:
             qs = qs.filter(product_id=product_id)
         approval_status = self.request.query_params.get("approval_status")
-        if approval_status:
+        if approval_status == "auto_validated":
+            qs = qs.filter(
+                approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+                advantages_limitations__automated_quality_gate_passed=True,
+                advantages_limitations__approval_basis="autopilot_v6_policy",
+            )
+        elif approval_status:
             qs = qs.filter(approval_status=approval_status)
         return qs.order_by("-created_at")
 

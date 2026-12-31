@@ -872,7 +872,16 @@ export function ContentStudioView({
               <div className="divide-y divide-slate-200 dark:divide-slate-800/60 max-h-96 overflow-y-auto">
                 {activeDrafts.map((d) => {
                   const busy = reviewBusyId === d.id;
-                  const reviewState = d.reviewMetadata?.review_state || d.status;
+                  const isAutoValidated =
+                    d.status === 'awaiting_review' &&
+                    Boolean(
+                      d.reviewMetadata?.is_auto_validated ??
+                        (d.reviewMetadata?.automated_quality_gate_passed &&
+                          d.reviewMetadata?.approval_basis === 'autopilot_v6_policy')
+                    );
+                  const reviewState = isAutoValidated
+                    ? 'Auto-Validated'
+                    : d.reviewMetadata?.review_state || d.status;
                   return (
                     <div key={d.id} className="py-3 space-y-2">
                       <div className="flex items-start justify-between gap-2">

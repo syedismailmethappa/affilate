@@ -829,18 +829,33 @@ def auto_validate_product_v6(
 # ---------------------------------------------------------------------------
 # Automatic Content Quality Gate
 # ---------------------------------------------------------------------------
-def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
-    """Verify completed image/Reel, non-blank duration, caption, disclosure, and media/music rights."""
+def evaluate_creative_quality_gate_v6(
+    *,
+    workspace: Workspace,
+    product: Product | None,
+    draft: ContentDraft | None,
+    asset: MediaAsset | None,
+    content_kind: str = "image",
+    post: ScheduledPost | None = None,
+) -> dict[str, Any]:
+    """Verify completed image/Reel, non-blank duration, caption, disclosure, and media/music rights.
+
+    Works both post-render (when `post` is initially None) and pre-publish (when `post` exists).
+    Updates draft metadata honestly with `approval_basis='autopilot_v6_policy'` and `review_state='auto_validated'`
+    without ever altering `draft.approval_status` or fabricating human approval.
+    """
     errors: list[str] = []
     checks: dict[str, Any] = {}
 
-    draft = post.draft
-    asset = post.media_asset
-    product = post.product
-
-    if not product or product.status != Product.Status.APPROVED or product.merchant_restricted:
+    if (
+        not product
+        or product.workspace_id != workspace.id
+        or product.status != Product.Status.APPROVED
+        or product.merchant_restricted
+    ):
         errors.append("Product is not verified/approved or is merchant-restricted.")
     if not product or not product.affiliate_url or "pending-affiliate-link" in product.affiliate_url.lower():
+        checks["valid_affiliate_link"] = False
         errors.append("Valid product affiliate link is missing.")
     else:
         try:
@@ -850,7 +865,7 @@ def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
             checks["valid_affiliate_link"] = False
             errors.append(f"Invalid affiliate link: {exc}")
 
-    if not draft or draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
+    if not draft or draft.workspace_id != workspace.id or draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
         checks["caption_and_disclosure"] = False
         errors.append("Content draft is missing or rejected.")
     else:
@@ -865,24 +880,29 @@ def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
         if not ta_ok:
             errors.append("Tamil script check failed.")
 
-    if not asset or not asset.storage_url:
+    if not asset or asset.workspace_id != workspace.id or not asset.storage_url:
         checks["render_completed"] = False
         errors.append("Rendered media asset is missing.")
     else:
         checks["render_completed"] = True
-        if asset.used_text_only_fallback:
+        codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+        if codec.get("kind") == "product_media":
+            checks["product_image_present"] = False
+            errors.append("Raw product source media cannot be published; render a promotional image or Reel first.")
+        elif asset.used_text_only_fallback:
             checks["product_image_present"] = False
             errors.append("Render fell back to text-only mode without authorized product image.")
         else:
             checks["product_image_present"] = True
 
-        codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
-        if post.content_kind == "reel":
+        if content_kind == "reel":
             dur = float(asset.duration_seconds or 0.0)
             dims_ok = (not asset.width or int(asset.width) == 1080) and (not asset.height or int(asset.height) == 1920)
             dur_ok = dur >= 15.0
             music_ok = bool(codec.get("music_only", True)) and bool(codec.get("music_track_id") or codec.get("music_style"))
             checks["reel_specs"] = bool(dims_ok and dur_ok and music_ok)
+            if asset.asset_type != MediaAsset.AssetType.VIDEO:
+                errors.append(f"Expected a video media asset for Reel (got '{asset.asset_type}').")
             if not dims_ok:
                 errors.append(f"Reel dimensions invalid ({asset.width}x{asset.height}).")
             if not dur_ok:
@@ -892,6 +912,8 @@ def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
         else:
             dims_ok = (not asset.width or int(asset.width) >= 1080) and (not asset.height or int(asset.height) >= 1080)
             checks["image_specs"] = dims_ok
+            if asset.asset_type != MediaAsset.AssetType.IMAGE:
+                errors.append(f"Expected an image media asset for Image post (got '{asset.asset_type}').")
             if not dims_ok:
                 errors.append(f"Image resolution invalid ({asset.width}x{asset.height}).")
 
@@ -901,29 +923,77 @@ def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
         errors.append("Product lacks verified authorized source media.")
 
     passed = len(errors) == 0
-    if draft and isinstance(draft.advantages_limitations, dict):
-        meta = dict(draft.advantages_limitations)
+    asset_id_str = str(asset.id) if asset else ""
+    prev_asset_id = ""
+    prev_passed = None
+
+    if draft:
+        meta = dict(draft.advantages_limitations) if isinstance(draft.advantages_limitations, dict) else {}
+        prev_asset_id = str(meta.get("quality_gate_media_asset_id") or "")
+        prev_passed = meta.get("automated_quality_gate_passed") if "automated_quality_gate_passed" in meta else None
+
+        if asset_id_str and not meta.get("media_asset_id"):
+            meta["media_asset_id"] = asset_id_str
         meta["automated_quality_gate_passed"] = passed
         meta["quality_gate_checked_at"] = timezone.now().isoformat()
         meta["quality_gate_checks"] = checks
-        meta["approval_basis"] = "autopilot_v6_policy" if passed else meta.get("approval_basis", "")
-        if not passed:
+        meta["quality_gate_content_kind"] = content_kind
+        meta["quality_gate_media_asset_id"] = asset_id_str
+        if passed:
+            meta["approval_basis"] = "autopilot_v6_policy"
+            meta.pop("quality_gate_errors", None)
+            if draft.approval_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW:
+                meta["review_state"] = "auto_validated"
+        else:
             meta["quality_gate_errors"] = errors
+            if draft.approval_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW:
+                meta["review_state"] = "quality_gate_failed"
         draft.advantages_limitations = meta
         draft.save(update_fields=["advantages_limitations", "updated_at"])
 
-    AuditLog.objects.create(
-        workspace=post.workspace,
-        actor=None,
-        action=ACTION_V6_QUALITY_GATE_PASSED if passed else ACTION_V6_QUALITY_GATE_FAILED,
-        resource_type="ScheduledPost",
-        resource_id=str(post.id),
-        summary=(
-            f"Autopilot V6 quality gate {'PASSED' if passed else 'FAILED'} for {post.content_kind} ({post.product.title[:50]})."
-        ),
-        metadata={"automated_decision": True, "passed": passed, "checks": checks, "errors": errors},
+    should_log = not (
+        asset_id_str
+        and prev_asset_id == asset_id_str
+        and prev_passed is passed
     )
+    if should_log:
+        res_type = "ScheduledPost" if post else ("ContentDraft" if draft else "MediaAsset")
+        res_id = str(post.id if post else (draft.id if draft else (asset.id if asset else workspace.id)))
+        prod_label = product.title[:50] if product else "product"
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=None,
+            action=ACTION_V6_QUALITY_GATE_PASSED if passed else ACTION_V6_QUALITY_GATE_FAILED,
+            resource_type=res_type,
+            resource_id=res_id,
+            summary=(
+                f"Autopilot V6 quality gate {'PASSED' if passed else 'FAILED'} for {content_kind} ({prod_label})."
+            ),
+            metadata={
+                "automated_decision": True,
+                "approval_basis": "autopilot_v6_policy" if passed else "",
+                "passed": passed,
+                "content_kind": content_kind,
+                "media_asset_id": asset_id_str or None,
+                "draft_id": str(draft.id) if draft else None,
+                "scheduled_post_id": str(post.id) if post else None,
+                "checks": checks,
+                "errors": errors,
+            },
+        )
     return {"passed": passed, "checks": checks, "errors": errors}
+
+
+def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
+    """Verify completed image/Reel, non-blank duration, caption, disclosure, and media/music rights."""
+    return evaluate_creative_quality_gate_v6(
+        workspace=post.workspace,
+        product=post.product,
+        draft=post.draft,
+        asset=post.media_asset,
+        content_kind=post.content_kind or "image",
+        post=post,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -933,13 +1003,15 @@ def _find_open_future_slot_for_product(
     workspace: Workspace,
     product: Product,
     content_kind: str,
+    *,
+    max_days_ahead: int = 7,
 ) -> tuple[date, PublishingSlot] | None:
-    """Locate earliest open future Today/Tomorrow IST slot respecting caps & non-repetition."""
+    """Locate earliest open future IST slot (Today through +max_days_ahead-1) respecting caps & non-repetition."""
     if not PublishingSlot.objects.filter(workspace=workspace).exists():
         seed_default_schedule(workspace)
 
     now_ist = _ist_now()
-    for day_offset in (0, 1):
+    for day_offset in range(0, max(1, int(max_days_ahead))):
         target_date = now_ist.date() + timedelta(days=day_offset)
         day_start = datetime.combine(target_date, time(0, 0), tzinfo=IST)
         day_end = day_start + timedelta(days=1)
@@ -980,6 +1052,631 @@ def _find_open_future_slot_for_product(
             if not ScheduledPost.objects.filter(workspace=workspace, idempotency_key=idem).exists():
                 return target_date, slot
     return None
+
+
+def _is_valid_completed_creative_asset(asset: MediaAsset, content_kind: str) -> bool:
+    """Validate that a rendered MediaAsset is complete, non-fallback, and matches the target content_kind."""
+    if not asset or not asset.storage_url or asset.used_text_only_fallback:
+        return False
+    codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+    if codec.get("kind") == "product_media":
+        return False
+    if content_kind == "reel":
+        if asset.asset_type != MediaAsset.AssetType.VIDEO:
+            return False
+        if (asset.width and int(asset.width) != 1080) or (asset.height and int(asset.height) != 1920):
+            return False
+        if float(asset.duration_seconds or 0.0) < 15.0:
+            return False
+        if not bool(codec.get("music_only", True)):
+            return False
+        if not (codec.get("music_track_id") or codec.get("music_style")):
+            return False
+        return True
+    if asset.asset_type != MediaAsset.AssetType.IMAGE:
+        return False
+    if (asset.width and int(asset.width) < 1080) or (asset.height and int(asset.height) < 1080):
+        return False
+    return True
+
+
+def find_reusable_completed_media_v6(
+    workspace: Workspace,
+    product: Product,
+    content_kind: str,
+) -> MediaAsset | None:
+    """Return an existing unused completed MediaAsset for (workspace, product, kind) to avoid duplicate renders."""
+    expected_type = MediaAsset.AssetType.VIDEO if content_kind == "reel" else MediaAsset.AssetType.IMAGE
+    candidates = (
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            product=product,
+            asset_type=expected_type,
+            used_text_only_fallback=False,
+        )
+        .exclude(storage_url="")
+        .exclude(codec_info__kind="product_media")
+        .order_by("-created_at")[:10]
+    )
+    for asset in candidates:
+        if not _is_valid_completed_creative_asset(asset, content_kind):
+            continue
+        # Reuse assets that haven't already been published or attached to another post
+        already_used = ScheduledPost.objects.filter(
+            workspace=workspace,
+            media_asset=asset,
+        ).exists()
+        if not already_used:
+            return asset
+    return None
+
+
+def _resolve_draft_for_asset_v6(
+    workspace: Workspace,
+    product: Product,
+    asset: MediaAsset,
+    *,
+    draft: ContentDraft | None = None,
+    job: AutomationJob | None = None,
+    scheduled_post: ScheduledPost | None = None,
+) -> ContentDraft | None:
+    """Locate the matching non-rejected ContentDraft for a rendered creative."""
+    if scheduled_post and scheduled_post.draft_id:
+        return scheduled_post.draft
+    if draft and draft.workspace_id == workspace.id:
+        return draft
+    if job and isinstance(job.payload, dict) and job.payload.get("draft_id"):
+        found = ContentDraft.objects.filter(
+            id=job.payload["draft_id"],
+            workspace=workspace,
+        ).first()
+        if found:
+            return found
+    if asset.asset_type == MediaAsset.AssetType.VIDEO:
+        vp = (
+            VideoProject.objects.filter(workspace=workspace, video_asset=asset)
+            .select_related("draft")
+            .order_by("-created_at")
+            .first()
+        )
+        if vp and vp.draft:
+            return vp.draft
+
+    codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+    pref_lang = str(codec.get("language") or "").strip().lower()
+    qs = ContentDraft.objects.filter(
+        workspace=workspace,
+        product=product,
+    ).exclude(approval_status=ContentDraft.ApprovalStatus.REJECTED)
+    if pref_lang in ("en", "ta"):
+        lang_match = qs.filter(language=pref_lang).order_by("-created_at").first()
+        if lang_match:
+            return lang_match
+    return qs.order_by("-created_at").first()
+
+
+def _schedule_validated_creative_v6(
+    workspace: Workspace,
+    *,
+    product: Product,
+    draft: ContentDraft,
+    asset: MediaAsset,
+    content_kind: str,
+    job: AutomationJob | None = None,
+) -> dict[str, Any]:
+    """Attach creative to an active unattached post or assign the next eligible future IST slot."""
+    cfg = get_autopilot_v6_config(workspace)
+
+    # 1. Reuse if an active ScheduledPost already references this draft or asset
+    existing = (
+        ScheduledPost.objects.filter(workspace=workspace, media_asset=asset)
+        .exclude(status=ScheduledPost.Status.SKIPPED)
+        .first()
+    )
+    if not existing:
+        existing = (
+            ScheduledPost.objects.filter(
+                workspace=workspace,
+                draft=draft,
+                content_kind=content_kind,
+            )
+            .exclude(status=ScheduledPost.Status.SKIPPED)
+            .first()
+        )
+    if not existing:
+        existing = (
+            ScheduledPost.objects.filter(
+                workspace=workspace,
+                product=product,
+                content_kind=content_kind,
+                media_asset__isnull=True,
+                status__in=[
+                    ScheduledPost.Status.PLANNED,
+                    ScheduledPost.Status.PREPARING,
+                    ScheduledPost.Status.READY,
+                ],
+            )
+            .order_by("scheduled_for")
+            .first()
+        )
+
+    if existing:
+        updated_fields = []
+        if existing.media_asset_id != asset.id:
+            existing.media_asset = asset
+            updated_fields.append("media_asset")
+        if existing.draft_id is None and draft:
+            existing.draft = draft
+            updated_fields.append("draft")
+        if updated_fields:
+            updated_fields.append("updated_at")
+            existing.save(update_fields=updated_fields)
+
+        dmeta = dict(draft.advantages_limitations or {})
+        dmeta["scheduled_post_id"] = str(existing.id)
+        dmeta["campaign_date_ist"] = existing.scheduled_for.astimezone(IST).date().isoformat()
+        dmeta["campaign_time_ist"] = existing.scheduled_for.astimezone(IST).strftime("%H:%M")
+        dmeta.pop("auto_schedule_deferred", None)
+        dmeta.pop("auto_schedule_deferred_reason", None)
+        draft.advantages_limitations = dmeta
+        draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+        if job is not None:
+            jpay = dict(job.payload or {})
+            if jpay.get("scheduled_post_id") != str(existing.id):
+                jpay["scheduled_post_id"] = str(existing.id)
+                job.payload = jpay
+                job.save(update_fields=["payload", "updated_at"])
+
+        return {
+            "scheduled": True,
+            "created_post": False,
+            "deferred": False,
+            "scheduled_post_id": str(existing.id),
+            "date_ist": existing.scheduled_for.astimezone(IST).date().isoformat(),
+            "time_ist": existing.scheduled_for.astimezone(IST).strftime("%H:%M"),
+            "is_dry_run": existing.is_dry_run,
+        }
+
+    # 2. Never create a duplicate ScheduledPost when an active one for (product, content_kind) is already queued
+    active_same_kind = ScheduledPost.objects.filter(
+        workspace=workspace,
+        product=product,
+        content_kind=content_kind,
+        status__in=[
+            ScheduledPost.Status.PLANNED,
+            ScheduledPost.Status.PREPARING,
+            ScheduledPost.Status.READY,
+            ScheduledPost.Status.PUBLISHING,
+        ],
+    ).first()
+    if active_same_kind:
+        return {
+            "scheduled": True,
+            "created_post": False,
+            "deferred": False,
+            "duplicate_prevented": True,
+            "scheduled_post_id": str(active_same_kind.id),
+            "date_ist": active_same_kind.scheduled_for.astimezone(IST).date().isoformat(),
+            "time_ist": active_same_kind.scheduled_for.astimezone(IST).strftime("%H:%M"),
+            "is_dry_run": active_same_kind.is_dry_run,
+        }
+
+    if not cfg.get("auto_schedule_incremental", True) or workspace.global_pause or not workspace.automation_enabled:
+        reason = "Workspace automation is paused or incremental auto-scheduling is disabled."
+        dmeta = dict(draft.advantages_limitations or {})
+        dmeta["auto_schedule_deferred"] = True
+        dmeta["auto_schedule_deferred_reason"] = reason
+        draft.advantages_limitations = dmeta
+        draft.save(update_fields=["advantages_limitations", "updated_at"])
+        return {"scheduled": False, "created_post": False, "deferred": True, "reason": reason}
+
+    slot_choice = _find_open_future_slot_for_product(workspace, product, content_kind, max_days_ahead=7)
+    if not slot_choice:
+        reason = f"Daily {content_kind} quota reached across upcoming IST window; media preserved for next eligible day."
+        dmeta = dict(draft.advantages_limitations or {})
+        dmeta["auto_schedule_deferred"] = True
+        dmeta["auto_schedule_deferred_reason"] = reason
+        draft.advantages_limitations = dmeta
+        draft.save(update_fields=["advantages_limitations", "updated_at"])
+        return {"scheduled": False, "created_post": False, "deferred": True, "reason": reason}
+
+    target_date, slot = slot_choice
+    date_str = target_date.isoformat()
+    slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
+    prep_lead = max(10, int(slot.prep_lead_minutes or workspace.prep_lead_minutes or 35))
+    prepare_after = slot_dt_ist - timedelta(minutes=prep_lead)
+    idem = f"campaign:{workspace.id}:{date_str}:{slot.id}"
+
+    live_permitted, _ = check_autopilot_live_publish_gate(workspace)
+    is_dry_run = not live_permitted
+
+    with transaction.atomic():
+        post, created = ScheduledPost.objects.get_or_create(
+            idempotency_key=idem,
+            defaults={
+                "workspace": workspace,
+                "product": product,
+                "draft": draft,
+                "media_asset": asset,
+                "slot": slot,
+                "channel": "instagram",
+                "content_kind": content_kind,
+                "scheduled_for": slot_dt_ist,
+                "prepare_after": prepare_after,
+                "status": ScheduledPost.Status.PLANNED,
+                "is_dry_run": is_dry_run,
+            },
+        )
+        if not created:
+            return {"scheduled": False, "created_post": False, "deferred": True, "reason": "Slot claimed concurrently."}
+
+        dmeta = dict(draft.advantages_limitations or {})
+        dmeta["scheduled_post_id"] = str(post.id)
+        dmeta["campaign_date_ist"] = date_str
+        dmeta["campaign_time_ist"] = slot.time_ist.strftime("%H:%M")
+        dmeta.pop("auto_schedule_deferred", None)
+        dmeta.pop("auto_schedule_deferred_reason", None)
+        draft.advantages_limitations = dmeta
+        draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+        product.last_promoted_at = timezone.now()
+        product.save(update_fields=["last_promoted_at", "updated_at"])
+
+        enqueue_job(
+            workspace,
+            AutomationJob.JobType.PREPARE_PUBLISHING,
+            idempotency_key=f"prepare_publishing:{post.id}",
+            scheduled_for=prepare_after,
+            payload={
+                "daily_campaign": True,
+                "autopilot_v6": True,
+                "campaign_date_ist": date_str,
+                "scheduled_post_id": str(post.id),
+                "product_id": str(product.id),
+                "product_title": product.title[:120],
+                "draft_id": str(draft.id),
+                "channel": "instagram",
+                "content_kind": content_kind,
+                "is_dry_run": post.is_dry_run,
+                "scheduled_for_ist": slot_dt_ist.isoformat(),
+                "stage": "queued",
+                "progress_pct": 0,
+            },
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=None,
+            action=ACTION_V6_AUTO_SCHEDULED,
+            resource_type="ScheduledPost",
+            resource_id=str(post.id),
+            summary=(
+                f"Autopilot V6 post-render scheduled {content_kind} for "
+                f"{date_str} {slot.time_ist.strftime('%H:%M')} IST (dry_run={post.is_dry_run})."
+            ),
+            metadata={
+                "automated_decision": True,
+                "product_id": str(product.id),
+                "media_asset_id": str(asset.id),
+                "is_dry_run": post.is_dry_run,
+            },
+        )
+
+    if job is not None:
+        jpay = dict(job.payload or {})
+        jpay["scheduled_post_id"] = str(post.id)
+        jpay["autopilot_v6_finalized"] = True
+        job.payload = jpay
+        job.save(update_fields=["payload", "updated_at"])
+
+    return {
+        "scheduled": True,
+        "created_post": True,
+        "deferred": False,
+        "scheduled_post_id": str(post.id),
+        "date_ist": date_str,
+        "time_ist": slot.time_ist.strftime("%H:%M"),
+        "is_dry_run": post.is_dry_run,
+    }
+
+
+def finalize_autopilot_v6_rendered_creative(
+    workspace: Workspace,
+    *,
+    asset: MediaAsset,
+    draft: ContentDraft | None = None,
+    scheduled_post: ScheduledPost | None = None,
+    job: AutomationJob | None = None,
+) -> dict[str, Any]:
+    """Validate and auto-schedule a completed Image or Reel in Autopilot V6, even if scheduled_post_id was null."""
+    if not is_autopilot_v6_enabled(workspace):
+        return {"autopilot_v6": False, "ran": False}
+
+    if asset.workspace_id != workspace.id:
+        return {"autopilot_v6": True, "ran": False, "ok": False, "reason": "Asset belongs to another workspace."}
+
+    product = (
+        (scheduled_post.product if scheduled_post and scheduled_post.product_id else None)
+        or (draft.product if draft and draft.product_id else None)
+        or asset.product
+    )
+    if not product or product.workspace_id != workspace.id:
+        return {"autopilot_v6": True, "ran": False, "ok": False, "reason": "Product not found in workspace."}
+
+    content_kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
+    resolved_draft = _resolve_draft_for_asset_v6(
+        workspace,
+        product,
+        asset,
+        draft=draft,
+        job=job,
+        scheduled_post=scheduled_post,
+    )
+
+    if resolved_draft:
+        dmeta = dict(resolved_draft.advantages_limitations or {})
+        if dmeta.get("media_asset_id") != str(asset.id):
+            dmeta["media_asset_id"] = str(asset.id)
+            resolved_draft.advantages_limitations = dmeta
+            resolved_draft.save(update_fields=["advantages_limitations", "updated_at"])
+
+    # Resolve linked ScheduledPost if none was passed
+    target_post = scheduled_post
+    if target_post is None:
+        target_post = (
+            ScheduledPost.objects.filter(workspace=workspace, media_asset=asset)
+            .exclude(status=ScheduledPost.Status.SKIPPED)
+            .first()
+        )
+    if target_post is None and resolved_draft:
+        target_post = (
+            ScheduledPost.objects.filter(
+                workspace=workspace,
+                draft=resolved_draft,
+                content_kind=content_kind,
+            )
+            .exclude(status=ScheduledPost.Status.SKIPPED)
+            .first()
+        )
+    if target_post is not None and target_post.status not in (
+        ScheduledPost.Status.PUBLISHED,
+        ScheduledPost.Status.SKIPPED,
+    ):
+        upd = []
+        if target_post.media_asset_id != asset.id:
+            target_post.media_asset = asset
+            upd.append("media_asset")
+        if target_post.draft_id is None and resolved_draft:
+            target_post.draft = resolved_draft
+            upd.append("draft")
+        if upd:
+            upd.append("updated_at")
+            target_post.save(update_fields=upd)
+
+    gate_res = evaluate_creative_quality_gate_v6(
+        workspace=workspace,
+        product=product,
+        draft=resolved_draft,
+        asset=asset,
+        content_kind=content_kind,
+        post=target_post,
+    )
+    if not gate_res["passed"]:
+        if job is not None:
+            jpay = dict(job.payload or {})
+            jpay["autopilot_v6_finalized"] = True
+            jpay["quality_gate_passed"] = False
+            job.payload = jpay
+            job.save(update_fields=["payload", "updated_at"])
+        return {
+            "autopilot_v6": True,
+            "ran": True,
+            "ok": False,
+            "quality_gate": gate_res,
+            "scheduled": False,
+        }
+
+    if target_post is not None:
+        # Ensure PREPARE_PUBLISHING job exists for this post
+        if target_post.status == ScheduledPost.Status.PLANNED:
+            prep_after = target_post.prepare_after or (target_post.scheduled_for - timedelta(minutes=35))
+            enqueue_job(
+                workspace,
+                AutomationJob.JobType.PREPARE_PUBLISHING,
+                idempotency_key=f"prepare_publishing:{target_post.id}",
+                scheduled_for=prep_after,
+                payload={
+                    "daily_campaign": True,
+                    "autopilot_v6": True,
+                    "campaign_date_ist": target_post.scheduled_for.astimezone(IST).date().isoformat(),
+                    "scheduled_post_id": str(target_post.id),
+                    "product_id": str(product.id),
+                    "product_title": product.title[:120],
+                    "draft_id": str(resolved_draft.id) if resolved_draft else None,
+                    "channel": target_post.channel,
+                    "content_kind": content_kind,
+                    "is_dry_run": target_post.is_dry_run,
+                    "scheduled_for_ist": target_post.scheduled_for.astimezone(IST).isoformat(),
+                    "stage": "queued",
+                    "progress_pct": 0,
+                },
+            )
+        if job is not None:
+            jpay = dict(job.payload or {})
+            jpay["autopilot_v6_finalized"] = True
+            jpay["quality_gate_passed"] = True
+            jpay["scheduled_post_id"] = str(target_post.id)
+            job.payload = jpay
+            job.save(update_fields=["payload", "updated_at"])
+        return {
+            "autopilot_v6": True,
+            "ran": True,
+            "ok": True,
+            "quality_gate": gate_res,
+            "scheduled": True,
+            "created_post": False,
+            "scheduled_post_id": str(target_post.id),
+        }
+
+    if not resolved_draft:
+        return {
+            "autopilot_v6": True,
+            "ran": True,
+            "ok": False,
+            "quality_gate": gate_res,
+            "scheduled": False,
+            "reason": "Missing ContentDraft for completed creative.",
+        }
+
+    sched_res = _schedule_validated_creative_v6(
+        workspace,
+        product=product,
+        draft=resolved_draft,
+        asset=asset,
+        content_kind=content_kind,
+        job=job,
+    )
+    if job is not None:
+        jpay = dict(job.payload or {})
+        jpay["autopilot_v6_finalized"] = True
+        jpay["quality_gate_passed"] = True
+        if sched_res.get("scheduled_post_id"):
+            jpay["scheduled_post_id"] = sched_res["scheduled_post_id"]
+        job.payload = jpay
+        job.save(update_fields=["payload", "updated_at"])
+
+    return {
+        "autopilot_v6": True,
+        "ran": True,
+        "ok": True,
+        "quality_gate": gate_res,
+        **sched_res,
+    }
+
+
+def recover_and_schedule_autopilot_v6_creatives(
+    workspace: Workspace,
+    *,
+    worker_id: str = "scheduler",
+    lookback_days: int = 30,
+) -> dict[str, Any]:
+    """Reevaluate completed unscheduled Autopilot creatives and attach/schedule them without duplicate renders."""
+    if not is_autopilot_v6_enabled(workspace):
+        return {"workspace_id": str(workspace.id), "skipped": True, "reason": "Autopilot V6 disabled."}
+
+    cutoff = timezone.now() - timedelta(days=max(1, int(lookback_days)))
+    attached_posts = 0
+    validated_count = 0
+    scheduled_count = 0
+    deferred_count = 0
+
+    # 1. Attach any completed MediaAssets to existing PLANNED ScheduledPosts lacking media_asset
+    unattached_posts = list(
+        ScheduledPost.objects.filter(
+            workspace=workspace,
+            status=ScheduledPost.Status.PLANNED,
+            media_asset__isnull=True,
+        )
+        .select_related("workspace", "product", "draft")
+        .order_by("scheduled_for")[:20]
+    )
+    for post in unattached_posts:
+        kind = post.content_kind or "image"
+        reusable = find_reusable_completed_media_v6(workspace, post.product, kind)
+        if not reusable:
+            continue
+        res = finalize_autopilot_v6_rendered_creative(
+            workspace,
+            asset=reusable,
+            draft=post.draft,
+            scheduled_post=post,
+        )
+        if res.get("ok"):
+            attached_posts += 1
+            if res.get("quality_gate", {}).get("passed"):
+                validated_count += 1
+
+    # 2. Recover completed MediaAssets (from RENDER_IMAGE / RENDER_VIDEO jobs or direct assets) lacking a ScheduledPost
+    completed_jobs = list(
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO],
+            status=AutomationJob.Status.COMPLETED,
+            updated_at__gte=cutoff,
+        ).order_by("-updated_at")[:50]
+    )
+    job_by_asset_id: dict[str, AutomationJob] = {}
+    for cj in completed_jobs:
+        pl = cj.payload if isinstance(cj.payload, dict) else {}
+        aid = pl.get("media_asset_id")
+        if aid and str(aid) not in job_by_asset_id:
+            job_by_asset_id[str(aid)] = cj
+
+    recent_assets = list(
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
+            used_text_only_fallback=False,
+            created_at__gte=cutoff,
+        )
+        .exclude(storage_url="")
+        .exclude(codec_info__kind="product_media")
+        .select_related("product")
+        .order_by("-created_at")[:60]
+    )
+
+    seen_product_kinds: set[tuple[str, str]] = set()
+    for asset in recent_assets:
+        if not asset.product_id or not asset.product:
+            continue
+        kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
+        if not _is_valid_completed_creative_asset(asset, kind):
+            continue
+        pk = (str(asset.product_id), kind)
+        if pk in seen_product_kinds:
+            continue
+        seen_product_kinds.add(pk)
+
+        # Skip assets already linked to any ScheduledPost (active, published, or explicitly cancelled)
+        if ScheduledPost.objects.filter(workspace=workspace, media_asset=asset).exists():
+            continue
+
+        # Also skip if product already has an active upcoming post of the same content_kind
+        if ScheduledPost.objects.filter(
+            workspace=workspace,
+            product=asset.product,
+            content_kind=kind,
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+                ScheduledPost.Status.PUBLISHING,
+            ],
+        ).exists():
+            continue
+
+        linked_job = job_by_asset_id.get(str(asset.id))
+        res = finalize_autopilot_v6_rendered_creative(
+            workspace,
+            asset=asset,
+            job=linked_job,
+        )
+        if res.get("quality_gate", {}).get("passed"):
+            validated_count += 1
+        if res.get("created_post"):
+            scheduled_count += 1
+        elif res.get("deferred"):
+            deferred_count += 1
+
+    return {
+        "workspace_id": str(workspace.id),
+        "worker_id": worker_id,
+        "skipped": False,
+        "attached_posts": attached_posts,
+        "validated_count": validated_count,
+        "scheduled_count": scheduled_count,
+        "deferred_count": deferred_count,
+    }
 
 
 def _build_tracked_storefront_link(workspace: Workspace, product: Product) -> dict[str, str]:
@@ -1160,13 +1857,19 @@ def run_autopilot_v6_for_product(
 
     summary["stages_completed"].append("captions_generated")
 
+    summary["reused_media_ids"] = []
     # Schedule incrementally into open Image / Reel slots (respecting 6/2 daily caps)
     now_utc = timezone.now()
     for content_kind in ("image", "reel"):
-        slot_choice = _find_open_future_slot_for_product(workspace, product, content_kind) if cfg.get("auto_schedule_incremental", True) else None
+        slot_choice = (
+            _find_open_future_slot_for_product(workspace, product, content_kind, max_days_ahead=7)
+            if cfg.get("auto_schedule_incremental", True)
+            else None
+        )
         target_date, slot = slot_choice if slot_choice else (None, None)
         lang = (slot.language if slot and slot.language in ("en", "ta") else ("ta" if content_kind == "reel" else "en"))
         draft = drafts_by_lang[lang]
+        reusable_asset = find_reusable_completed_media_v6(workspace, product, content_kind)
 
         post = None
         if target_date and slot:
@@ -1183,7 +1886,7 @@ def run_autopilot_v6_for_product(
                         "workspace": workspace,
                         "product": product,
                         "draft": draft,
-                        "media_asset": None,
+                        "media_asset": reusable_asset,
                         "slot": slot,
                         "channel": "instagram",
                         "content_kind": content_kind,
@@ -1198,6 +1901,8 @@ def run_autopilot_v6_for_product(
                     dmeta["scheduled_post_id"] = str(post.id)
                     dmeta["campaign_date_ist"] = date_str
                     dmeta["campaign_time_ist"] = slot.time_ist.strftime("%H:%M")
+                    if reusable_asset:
+                        dmeta["media_asset_id"] = str(reusable_asset.id)
                     draft.advantages_limitations = dmeta
                     draft.save(update_fields=["advantages_limitations", "updated_at"])
 
@@ -1243,6 +1948,19 @@ def run_autopilot_v6_for_product(
                         summary=f"Autopilot V6 scheduled {content_kind} for {date_str} {slot.time_ist.strftime('%H:%M')} IST (dry_run={post.is_dry_run}).",
                         metadata={"automated_decision": True, "product_id": pid, "is_dry_run": post.is_dry_run},
                     )
+
+        # Reuse existing valid completed creative instead of queuing a duplicate render job
+        if reusable_asset:
+            summary["reused_media_ids"].append(str(reusable_asset.id))
+            evaluate_creative_quality_gate_v6(
+                workspace=workspace,
+                product=product,
+                draft=draft,
+                asset=reusable_asset,
+                content_kind=content_kind,
+                post=post,
+            )
+            continue
 
         # Queue Image or Video render job atomically
         if content_kind == "image":

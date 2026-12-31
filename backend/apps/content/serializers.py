@@ -122,8 +122,29 @@ class ContentDraftSerializer(serializers.ModelSerializer):
 
     def get_review_metadata(self, obj):
         meta = self._get_meta_dict(obj)
+        is_auto_validated = bool(
+            obj.approval_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW
+            and meta.get("automated_quality_gate_passed") is True
+            and meta.get("approval_basis") == "autopilot_v6_policy"
+        )
+        review_state = meta.get("review_state") or (
+            "auto_validated" if is_auto_validated else obj.approval_status
+        )
+        display_status = (
+            "Auto-Validated" if is_auto_validated else obj.get_approval_status_display()
+        )
         return {
-            "review_state": meta.get("review_state") or obj.approval_status,
+            "review_state": review_state,
+            "display_status": display_status,
+            "is_auto_validated": is_auto_validated,
+            "automated_quality_gate_passed": bool(meta.get("automated_quality_gate_passed", False)),
+            "quality_gate_checked_at": meta.get("quality_gate_checked_at") or None,
+            "quality_gate_errors": meta.get("quality_gate_errors") or [],
+            "approval_basis": meta.get("approval_basis") or None,
+            "autopilot_v6": bool(meta.get("autopilot_v6", False)),
+            "scheduled_post_id": meta.get("scheduled_post_id") or None,
+            "campaign_date_ist": meta.get("campaign_date_ist") or None,
+            "campaign_time_ist": meta.get("campaign_time_ist") or None,
             "review_note": meta.get("review_note") or "",
             "reviewed_at": meta.get("reviewed_at") or None,
             "reviewed_by_email": meta.get("reviewed_by_email") or None,

@@ -334,16 +334,20 @@ def _attach_rendered_asset_to_draft_and_post(
     workspace,
     draft_id: str | None = None,
     scheduled_post_id: str | None = None,
-) -> None:
+    job=None,
+) -> dict[str, Any] | None:
     """Link a completed MediaAsset back to its ContentDraft metadata and ScheduledPost safely.
 
-    Never alters draft.approval_status or scheduled_post.is_dry_run.
+    When Autopilot V6 is enabled, validates and automatically schedules the completed
+    image or Reel even if scheduled_post_id was initially null. Never alters
+    draft.approval_status or scheduled_post.is_dry_run.
     """
     from django.db import transaction
     from apps.automation.models import ScheduledPost
     from apps.content.models import ContentDraft
 
     attached_post_id: str | None = None
+    attached_draft_id: str | None = str(draft_id) if draft_id else None
     with transaction.atomic():
         if draft_id:
             draft = ContentDraft.objects.select_for_update().filter(id=draft_id, workspace=workspace).first()
@@ -360,23 +364,35 @@ def _attach_rendered_asset_to_draft_and_post(
                 post.save(update_fields=["media_asset", "updated_at"])
                 attached_post_id = str(post.id)
 
-    if attached_post_id:
-        try:
-            from apps.automation.autopilot_v6 import (
-                evaluate_content_quality_gate_v6,
-                is_autopilot_v6_enabled,
-            )
+    try:
+        from apps.automation.autopilot_v6 import (
+            finalize_autopilot_v6_rendered_creative,
+            is_autopilot_v6_enabled,
+        )
 
-            if is_autopilot_v6_enabled(workspace):
-                refreshed = (
-                    ScheduledPost.objects.select_related("workspace", "product", "draft", "media_asset")
-                    .filter(id=attached_post_id, workspace=workspace)
-                    .first()
-                )
-                if refreshed:
-                    evaluate_content_quality_gate_v6(refreshed)
-        except Exception as exc:
-            logger.warning("worker.autopilot_v6_quality_gate_skipped detail=%s", exc)
+        if is_autopilot_v6_enabled(workspace):
+            draft_obj = (
+                ContentDraft.objects.select_related("product").filter(id=attached_draft_id, workspace=workspace).first()
+                if attached_draft_id
+                else None
+            )
+            post_obj = (
+                ScheduledPost.objects.select_related("workspace", "product", "draft", "media_asset")
+                .filter(id=attached_post_id, workspace=workspace)
+                .first()
+                if attached_post_id
+                else None
+            )
+            return finalize_autopilot_v6_rendered_creative(
+                workspace,
+                asset=asset,
+                draft=draft_obj,
+                scheduled_post=post_obj,
+                job=job,
+            )
+    except Exception as exc:
+        logger.warning("worker.autopilot_v6_finalize_skipped detail=%s", exc)
+    return None
 
 
 def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
@@ -495,6 +511,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
         workspace=job.workspace,
         draft_id=str(draft.id) if draft else payload.get("draft_id"),
         scheduled_post_id=payload.get("scheduled_post_id"),
+        job=job,
     )
 
     elapsed = round(time.monotonic() - started, 2)
@@ -1065,6 +1082,7 @@ def execute_video_render(
             workspace=workspace,
             draft_id=str(project.draft_id) if project.draft_id else payload.get("draft_id"),
             scheduled_post_id=payload.get("scheduled_post_id"),
+            job=job,
         )
 
         elapsed = round(time.monotonic() - started, 2)

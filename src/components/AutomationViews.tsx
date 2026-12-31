@@ -1797,9 +1797,14 @@ export function AutomationCenterView({
                   </p>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
-                  <p className="text-slate-500">Awaiting Review</p>
+                  <p className="text-slate-500">Review Queue</p>
                   <p className="font-mono font-semibold mt-0.5 text-amber-600 dark:text-amber-400">
                     {activePlan.counts.awaiting_review}
+                    {activePlan.counts.auto_validated ? (
+                      <span className="ml-1.5 text-[10px] text-cyan-600 dark:text-cyan-400">
+                        · {activePlan.counts.auto_validated} auto-validated
+                      </span>
+                    ) : null}
                   </p>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
@@ -1896,15 +1901,17 @@ export function AutomationCenterView({
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap">
                             <span
-                              className={`font-semibold capitalize ${
+                              className={`font-semibold ${
                                 item.draft_status === 'approved'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : item.draft_status === 'rejected'
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : 'text-amber-600 dark:text-amber-400'
+                                  ? 'text-emerald-600 dark:text-emerald-400 capitalize'
+                                  : item.auto_validated
+                                    ? 'text-cyan-600 dark:text-cyan-400'
+                                    : item.draft_status === 'rejected'
+                                      ? 'text-rose-600 dark:text-rose-400 capitalize'
+                                      : 'text-amber-600 dark:text-amber-400 capitalize'
                               }`}
                             >
-                              {item.draft_status.replace(/_/g, ' ')}
+                              {item.auto_validated ? 'Auto-Validated' : item.draft_status.replace(/_/g, ' ')}
                             </span>
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
@@ -2218,7 +2225,9 @@ export function PublishingQueueView({
   }, [initialTab]);
 
   // Content Review tab state
-  const [reviewFilter, setReviewFilter] = useState<'awaiting_review' | 'draft' | 'approved' | 'rejected' | 'all'>('awaiting_review');
+  const [reviewFilter, setReviewFilter] = useState<
+    'awaiting_review' | 'auto_validated' | 'draft' | 'approved' | 'rejected' | 'all'
+  >('awaiting_review');
   const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
   const [noteAction, setNoteAction] = useState<{ draftId: string; mode: 'reject' | 'changes' } | null>(null);
   const [noteText, setNoteText] = useState('');
@@ -2363,9 +2372,23 @@ export function PublishingQueueView({
   const scheduledPosts: ScheduledPostRecord[] = isLive ? (liveScheduledQuery.data ?? []) : [];
   const workspaceAssets: MediaAssetRecord[] = isLive ? (liveAssetsQuery.data ?? []) : [];
 
-  const pendingReviewCount = reviewDrafts.filter((d) => d.status === 'awaiting_review').length;
+  const isAutoValidatedDraft = (d: ContentDraft): boolean =>
+    d.status === 'awaiting_review' &&
+    Boolean(
+      d.reviewMetadata?.is_auto_validated ??
+        (d.reviewMetadata?.automated_quality_gate_passed &&
+          d.reviewMetadata?.approval_basis === 'autopilot_v6_policy')
+    );
+
+  const pendingReviewCount = reviewDrafts.filter(
+    (d) => d.status === 'awaiting_review' && !isAutoValidatedDraft(d)
+  ).length;
   const filteredReviewDrafts = useMemo(() => {
     if (reviewFilter === 'all') return reviewDrafts;
+    if (reviewFilter === 'auto_validated') return reviewDrafts.filter((d) => isAutoValidatedDraft(d));
+    if (reviewFilter === 'awaiting_review') {
+      return reviewDrafts.filter((d) => d.status === 'awaiting_review' && !isAutoValidatedDraft(d));
+    }
     return reviewDrafts.filter((d) => d.status === reviewFilter);
   }, [reviewDrafts, reviewFilter]);
 
@@ -2707,6 +2730,7 @@ export function PublishingQueueView({
               {(
                 [
                   ['awaiting_review', 'Awaiting Review'],
+                  ['auto_validated', 'Auto-Validated'],
                   ['draft', 'Drafts'],
                   ['approved', 'Approved'],
                   ['rejected', 'Rejected'],
@@ -2726,7 +2750,11 @@ export function PublishingQueueView({
                   <span className="ml-1.5 font-mono text-[10px] opacity-80 tabular-nums">
                     {key === 'all'
                       ? reviewDrafts.length
-                      : reviewDrafts.filter((d) => d.status === key).length}
+                      : key === 'auto_validated'
+                        ? reviewDrafts.filter((d) => isAutoValidatedDraft(d)).length
+                        : key === 'awaiting_review'
+                          ? reviewDrafts.filter((d) => d.status === 'awaiting_review' && !isAutoValidatedDraft(d)).length
+                          : reviewDrafts.filter((d) => d.status === key).length}
                   </span>
                 </button>
               ))}
@@ -2952,17 +2980,19 @@ export function PublishingQueueView({
                             </p>
                           </div>
                           <span
-                            className={`text-[11px] font-semibold capitalize shrink-0 ${
+                            className={`text-[11px] font-semibold shrink-0 ${
                               draft.status === 'approved'
-                                ? 'text-emerald-600 dark:text-emerald-400'
-                                : draft.status === 'awaiting_review'
-                                  ? 'text-amber-600 dark:text-amber-400'
-                                  : draft.status === 'rejected'
-                                    ? 'text-rose-600 dark:text-rose-400'
-                                    : 'text-slate-500 dark:text-slate-400'
+                                ? 'text-emerald-600 dark:text-emerald-400 capitalize'
+                                : isAutoValidatedDraft(draft)
+                                  ? 'text-cyan-600 dark:text-cyan-400'
+                                  : draft.status === 'awaiting_review'
+                                    ? 'text-amber-600 dark:text-amber-400 capitalize'
+                                    : draft.status === 'rejected'
+                                      ? 'text-rose-600 dark:text-rose-400 capitalize'
+                                      : 'text-slate-500 dark:text-slate-400 capitalize'
                             }`}
                           >
-                            {draft.status.replace(/_/g, ' ')}
+                            {isAutoValidatedDraft(draft) ? 'Auto-Validated' : draft.status.replace(/_/g, ' ')}
                           </span>
                         </div>
 
@@ -2986,11 +3016,15 @@ export function PublishingQueueView({
                           <span className="text-slate-500 dark:text-slate-400">
                             {draft.disclosure ? 'Disclosure included' : 'Disclosure missing'}
                           </span>
-                          {draft.approvedByEmail && (
+                          {draft.approvedByEmail ? (
                             <span className="text-emerald-600 dark:text-emerald-400">
                               Approved by {draft.approvedByEmail}
                             </span>
-                          )}
+                          ) : isAutoValidatedDraft(draft) ? (
+                            <span className="text-cyan-600 dark:text-cyan-400">
+                              Validated by Autopilot V6 policy (no human approval)
+                            </span>
+                          ) : null}
                           {draft.scheduledPostsCount ? (
                             <span className="text-blue-600 dark:text-blue-400 font-mono">
                               {draft.scheduledPostsCount} scheduled

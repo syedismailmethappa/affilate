@@ -101,6 +101,14 @@ export interface DraftMediaAssetDetail {
 
 export interface DraftReviewMetadata {
   review_state: string;
+  display_status?: string;
+  is_auto_validated?: boolean;
+  automated_quality_gate_passed?: boolean;
+  quality_gate_checked_at?: string | null;
+  quality_gate_errors?: string[];
+  approval_basis?: string | null;
+  autopilot_v6?: boolean;
+  scheduled_post_id?: string | null;
   review_note: string;
   reviewed_at: string | null;
   reviewed_by_email: string | null;
@@ -522,6 +530,7 @@ export interface ScheduledPostRecord {
   draft?: string | null;
   draft_caption?: string;
   draft_status?: string;
+  draft_auto_validated?: boolean;
   draft_language?: string;
   media_asset?: string | null;
   media_asset_detail?: DraftMediaAssetDetail | null;
@@ -615,6 +624,7 @@ export interface CampaignPostItem {
   draft_id?: string | null;
   draft_language: 'en' | 'ta';
   draft_status: string;
+  auto_validated?: boolean;
   draft_caption: string;
   tracked_storefront_url?: string;
   template_preset?: string;
@@ -644,6 +654,7 @@ export interface CampaignDayPlan {
     reels: number;
     rendered: number;
     awaiting_review: number;
+    auto_validated?: number;
     approved: number;
     published_live: number;
     skipped: number;

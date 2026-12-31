@@ -740,7 +740,21 @@ def prepare_daily_campaign(
 
             has_rights = any(m.can_use_in_render for m in product.media_items.all())
             render_job = None
-            if kind == "image":
+            reusable_asset = None
+            if is_autopilot_v6_enabled(workspace):
+                from .autopilot_v6 import evaluate_content_quality_gate_v6, find_reusable_completed_media_v6
+
+                reusable_asset = find_reusable_completed_media_v6(workspace, product, kind)
+                if reusable_asset:
+                    post.media_asset = reusable_asset
+                    post.save(update_fields=["media_asset", "updated_at"])
+                    draft_meta = dict(draft.advantages_limitations or {})
+                    draft_meta["media_asset_id"] = str(reusable_asset.id)
+                    draft.advantages_limitations = draft_meta
+                    draft.save(update_fields=["advantages_limitations", "updated_at"])
+                    evaluate_content_quality_gate_v6(post)
+
+            if reusable_asset is None and kind == "image":
                 dedupe_key = f"campaign_render_image:{workspace.id}:{date_str}:{slot.id}:{product.id}"
                 render_job = find_duplicate_active_render_job(
                     workspace, AutomationJob.JobType.RENDER_IMAGE, dedupe_key
@@ -767,7 +781,7 @@ def prepare_daily_campaign(
                             "has_authorized_media": has_rights,
                         },
                     )
-            else:
+            elif reusable_asset is None:
                 dedupe_key = f"campaign_render_video:{workspace.id}:{date_str}:{slot.id}:{product.id}"
                 render_job = find_duplicate_active_render_job(
                     workspace, AutomationJob.JobType.RENDER_VIDEO, dedupe_key
@@ -1238,6 +1252,7 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
     )
 
     prep_results: list[dict[str, Any]] = []
+    recovery_results: list[dict[str, Any]] = []
     reminder_results: list[dict[str, Any]] = []
     report_results: list[dict[str, Any]] = []
     research_results: list[dict[str, Any]] = []
@@ -1265,6 +1280,25 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
                     research_results.append({"workspace_id": str(ws.id), **res_v2})
         except Exception as exc:
             research_results.append({"workspace_id": str(ws.id), "error": str(exc)[:240]})
+
+        # 0b. Reevaluate unscheduled, completed Autopilot V6 creatives & recover orphans
+        try:
+            from .autopilot_v6 import (
+                is_autopilot_v6_enabled,
+                recover_and_schedule_autopilot_v6_creatives,
+            )
+
+            if is_autopilot_v6_enabled(ws):
+                rec_res = recover_and_schedule_autopilot_v6_creatives(ws, worker_id=worker_id)
+                if (
+                    rec_res.get("attached_posts")
+                    or rec_res.get("validated_count")
+                    or rec_res.get("scheduled_count")
+                    or rec_res.get("deferred_count")
+                ):
+                    recovery_results.append(rec_res)
+        except Exception as exc:
+            recovery_results.append({"workspace_id": str(ws.id), "error": str(exc)[:240]})
 
         # 1. Advance & incremental preparation:
         #    When Autopilot V6 is enabled, also incrementally schedule remaining open future Today IST slots;
@@ -1317,6 +1351,7 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
 
     return {
         "discovery_v2_research": research_results,
+        "autopilot_v6_recovery": recovery_results,
         "prepared_campaigns": prep_results,
         "approval_reminders": reminder_results,
         "daily_reports": report_results,
@@ -1370,6 +1405,12 @@ def _serialize_day_plan(workspace: Workspace, target_date_ist: date) -> dict[str
         is_cancelled = pid in cancelled_ids or (
             p.status == ScheduledPost.Status.SKIPPED and "cancel" in (p.skip_reason or "").lower()
         )
+        is_auto_validated = bool(
+            draft
+            and draft.approval_status == ContentDraft.ApprovalStatus.AWAITING_REVIEW
+            and draft_meta.get("automated_quality_gate_passed") is True
+            and draft_meta.get("approval_basis") == "autopilot_v6_policy"
+        )
         items.append(
             {
                 "id": pid,
@@ -1390,6 +1431,7 @@ def _serialize_day_plan(workspace: Workspace, target_date_ist: date) -> dict[str
                 "draft_id": str(draft.id) if draft else None,
                 "draft_language": draft.language if draft else (p.slot.language if p.slot else "en"),
                 "draft_status": draft.approval_status if draft else "missing",
+                "auto_validated": is_auto_validated,
                 "draft_caption": draft.short_caption if draft else "",
                 "tracked_storefront_url": draft_meta.get("tracked_storefront_url") or "",
                 "template_preset": draft_meta.get("template_preset") or "",
@@ -1430,7 +1472,8 @@ def _serialize_day_plan(workspace: Workspace, target_date_ist: date) -> dict[str
         "images": sum(1 for i in active_items if i["content_kind"] == "image"),
         "reels": sum(1 for i in active_items if i["content_kind"] == "reel"),
         "rendered": sum(1 for i in active_items if i["render_status"] == "completed"),
-        "awaiting_review": sum(1 for i in active_items if i["draft_status"] == "awaiting_review"),
+        "awaiting_review": sum(1 for i in active_items if i["draft_status"] == "awaiting_review" and not i["auto_validated"]),
+        "auto_validated": sum(1 for i in active_items if i["auto_validated"]),
         "approved": sum(1 for i in active_items if i["draft_status"] == "approved"),
         "published_live": sum(1 for i in items if i["status"] == "published" and not i["is_dry_run"]),
         "skipped": sum(1 for i in items if i["status"] == "skipped"),
