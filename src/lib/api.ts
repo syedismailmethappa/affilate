@@ -1690,6 +1690,13 @@ export interface GoogleTrendsOpportunity {
   identity_verified: boolean;
   media_verified: boolean;
   content_generation_blocked: boolean;
+  intent_confidence?: 'high' | 'moderate' | 'low';
+  intent_score?: number;
+  routing?: 'accepted' | 'manual_review' | 'rejected';
+  needs_manual_review?: boolean;
+  telegram_eligible?: boolean;
+  intent_reason?: string;
+  rss_context?: string;
 }
 
 export interface DiscoveryV2OverviewResponse {
@@ -1921,6 +1928,12 @@ export interface ResearchV3OpportunityItem {
   asin: null;
   affiliate_link_required: boolean;
   content_generation_blocked: boolean;
+  intent_confidence?: 'high' | 'moderate' | 'low';
+  intent_score?: number;
+  routing?: 'accepted' | 'manual_review' | 'rejected';
+  needs_manual_review?: boolean;
+  intent_reason?: string;
+  rss_context?: string;
 }
 
 export interface ResearchV3TopProduct extends DiscoveryV2ProductCard {
@@ -1960,6 +1973,7 @@ export interface ResearchV3OverviewResponse {
   workspace_id: string;
   google_trends_health: GoogleTrendsFeedHealth;
   live_trends: ResearchV3OpportunityItem[];
+  manual_review_trends?: ResearchV3OpportunityItem[];
   seasonal_calendar: ResearchV3SeasonalEvent[];
   seasonal_opportunities: ResearchV3OpportunityItem[];
   recommended_keywords: ResearchV3OpportunityItem[];
@@ -1992,6 +2006,24 @@ export function updateResearchV3Calendar(
   return apiRequest(baseUrl, '/commerce/discovery/v3/calendar/', {
     method: 'PATCH',
     body: JSON.stringify({ workspace: workspaceId, events }),
+  });
+}
+
+export function reclassifyDiscoveryV2GoogleTrends(
+  baseUrl: string,
+  workspaceId: string
+): Promise<{
+  ok: boolean;
+  scanned: number;
+  accepted: number;
+  manual_review: number;
+  rejected: number;
+  updated: number;
+  verified_products_touched: boolean;
+}> {
+  return apiRequest(baseUrl, '/commerce/discovery/v2/google-trends/reclassify/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
   });
 }
 

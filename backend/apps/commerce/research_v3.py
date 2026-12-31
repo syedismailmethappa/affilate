@@ -731,6 +731,10 @@ def build_combined_daily_recommendations_v3(
     seen: set[str] = set()
 
     for opp in lt:
+        routing = opp.get("routing", "accepted")
+        conf = opp.get("intent_confidence", "high")
+        if opp.get("telegram_eligible") is False or routing != "accepted" or conf != "high":
+            continue
         norm = normalize_trend_query(opp.get("query"))
         if not norm or norm in seen:
             continue
@@ -742,6 +746,7 @@ def build_combined_daily_recommendations_v3(
                 "evidence_label": "Verified Google Trends RSS (search interest only — not sales)",
                 "recommendation_reason": (
                     f"Trending search query in India ({opp.get('approx_traffic_label') or 'traffic range unavailable'}). "
+                    f"High-confidence shopping intent ({opp.get('intent_score', 0)}/100). "
                     "Search interest only — NOT verified product sales."
                 ),
             }
@@ -799,6 +804,13 @@ def send_daily_research_v3_telegram_batch(
     for rec in candidates:
         if sent >= allowed:
             break
+        # Strictly suppress non-high-confidence or manual-review verified-trend alerts from Telegram
+        if rec.get("is_verified_trend") and (
+            rec.get("routing", "accepted") != "accepted"
+            or rec.get("intent_confidence", "high") != "high"
+            or rec.get("telegram_eligible") is False
+        ):
+            continue
         key = str(rec.get("opportunity_id") or _rec_id(str(workspace.id), "v3", rec.get("normalized_query", "")))
         if key in recent_keys:
             continue
@@ -936,12 +948,20 @@ def build_research_v3_overview(
     )
 
     affiliate_links_required = [c for c in v2["products"] if c["bucket"] == "affiliate_link_required"]
+    manual_review_trends = [
+        t
+        for t in list_workspace_trend_opportunities(
+            workspace, include_manual_review=True, include_rejected=False
+        )
+        if t.get("routing") == "manual_review"
+    ]
 
     return {
         "version": "research_v3",
         "workspace_id": v2["workspace_id"],
         "google_trends_health": v2.get("google_trends_health") or get_google_trends_feed_health(workspace),
         "live_trends": live_trends,
+        "manual_review_trends": manual_review_trends,
         "seasonal_calendar": calendar,
         "seasonal_opportunities": seasonal_opps,
         "recommended_keywords": recommended_keywords,
@@ -952,6 +972,8 @@ def build_research_v3_overview(
         "safeguards": {
             **v2["safeguards"],
             "heuristics_clearly_labeled": True,
+            "contextual_shopping_intent_enabled": True,
+            "high_confidence_only_telegram": True,
             "no_fabricated_asins": True,
             "no_fabricated_prices": True,
             "no_fabricated_sales": True,

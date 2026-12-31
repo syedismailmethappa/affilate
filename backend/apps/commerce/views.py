@@ -1372,3 +1372,38 @@ class IntakeV4RejectProductView(APIView):
         return resp
 
 
+class DiscoveryV2GoogleTrendsReclassifyView(APIView):
+    """Non-destructively reclassify existing TrendOpportunity records (editor+)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .google_trends_rss import (
+            list_workspace_trend_opportunities,
+            reclassify_workspace_trend_opportunities,
+        )
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        result = reclassify_workspace_trend_opportunities(workspace, actor=request.user)
+        resp = Response(
+            {
+                **result,
+                "trend_opportunities": list_workspace_trend_opportunities(workspace),
+                "manual_review_trends": [
+                    t
+                    for t in list_workspace_trend_opportunities(
+                        workspace, include_manual_review=True, include_rejected=False
+                    )
+                    if t.get("routing") == "manual_review"
+                ],
+            }
+        )
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+

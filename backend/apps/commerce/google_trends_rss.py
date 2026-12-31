@@ -47,6 +47,7 @@ _LEGACY_HT_NS = "https://trends.google.com/trends/trendingsearches/daily"
 
 _AUDIT_ACTION_SYNC = "product.discovery_v2.trends_rss_sync"
 _AUDIT_ACTION_OPPORTUNITY = "product.discovery_v2.trend_opportunity"
+_AUDIT_ACTION_RECLASSIFIED = "product.discovery_v2.trend_reclassified"
 _AUDIT_ACTION_TELEGRAM = "product.discovery_v2.trend_telegram_sent"
 
 # Shopping / product-intent terms that raise confidence a query is product-related
@@ -325,81 +326,15 @@ def classify_product_trend_query(
     categories: list[dict[str, Any]] | None = None,
     enabled_categories: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Detect whether a Google Trends query is product-related and map to the 11 V2 categories."""
-    from apps.commerce.discovery_v2 import DISCOVERY_V2_CATEGORIES
+    """Classify a Google Trends query using the contextual shopping-intent engine."""
+    from apps.commerce.shopping_intent import classify_shopping_intent
 
-    cats = categories if categories is not None else DISCOVERY_V2_CATEGORIES
-    enabled = set(enabled_categories) if enabled_categories is not None else {c["slug"] for c in cats}
-
-    q_lower = f" {(query or '').lower()} "
-    headline_lower = f" {(news_headline or '').lower()} "
-    combined = f"{q_lower} {headline_lower}"
-
-    noise_hits = [t for t in _NON_PRODUCT_NOISE_TERMS if t in q_lower]
-    intent_hits = [kw for kw in _PRODUCT_INTENT_KEYWORDS if re.search(rf"\b{re.escape(kw)}\b", combined)]
-
-    best_cat: dict[str, Any] | None = None
-    best_score = 0
-    matched_keywords: list[str] = []
-
-    for cat in cats:
-        hits = []
-        headline_hits = []
-        for kw in cat.get("keywords", []):
-            pat = (
-                rf"\b{re.escape(kw)}(?:s|es)?\b"
-                if len(kw) >= 4 and " " not in kw
-                else rf"\b{re.escape(kw)}\b"
-            )
-            if re.search(pat, q_lower):
-                hits.append(kw)
-            elif re.search(pat, headline_lower):
-                headline_hits.append(kw)
-        score = len(hits) * 2 + (len(headline_hits) if not noise_hits else 0)
-        if score > best_score:
-            best_score = score
-            best_cat = cat
-            matched_keywords = hits + headline_hits
-
-    # Reject clear non-product news/sports/weather unless strong direct product keyword exists in query itself
-    if noise_hits and best_score < 2:
-        return {
-            "is_product_related": False,
-            "category_v2": None,
-            "category_v2_label": None,
-            "enabled_category": False,
-            "matched_keywords": [],
-            "intent_signals": [],
-            "reason": f"Filtered out non-product trend signal ({noise_hits[0].strip()}).",
-        }
-
-    is_product = best_cat is not None and (best_score >= 2 or (best_score >= 1 and len(intent_hits) >= 1))
-    if not is_product:
-        return {
-            "is_product_related": False,
-            "category_v2": None,
-            "category_v2_label": None,
-            "enabled_category": False,
-            "matched_keywords": [],
-            "intent_signals": intent_hits[:5],
-            "reason": "No matching product category keyword detected.",
-        }
-
-    slug = best_cat["slug"]
-    is_enabled = slug in enabled
-    return {
-        "is_product_related": True,
-        "category_v2": slug,
-        "category_v2_label": best_cat["label"],
-        "enabled_category": is_enabled,
-        "matched_keywords": matched_keywords[:8],
-        "intent_signals": intent_hits[:5],
-        "reason": (
-            f"Matched category '{best_cat['label']}' via keywords: {', '.join(matched_keywords[:4])}."
-            if is_enabled
-            else f"Matched category '{best_cat['label']}', but category is disabled in workspace settings."
-        ),
-    }
+    return classify_shopping_intent(
+        query,
+        news_headline=news_headline,
+        categories=categories,
+        enabled_categories=enabled_categories,
+    )
 
 
 def match_trend_to_catalog_products(
@@ -624,7 +559,19 @@ def send_trend_opportunity_telegram(
     actor=None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Send deduplicated Telegram recommendation for an unmatched trend opportunity."""
+    """Send deduplicated Telegram recommendation ONLY for high-confidence accepted opportunities."""
+    routing = opportunity.get("routing", "accepted")
+    confidence = opportunity.get("intent_confidence", "high")
+    if opportunity.get("telegram_eligible") is False or routing != "accepted" or confidence != "high":
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": (
+                f"Blocked from Telegram: requires high-confidence accepted shopping intent "
+                f"(got routing={routing}, confidence={confidence})."
+            ),
+        }
+
     opp_key = opportunity.get("opportunity_id") or _opportunity_id(
         str(workspace.id), normalize_trend_query(opportunity.get("query"))
     )
@@ -766,6 +713,7 @@ def sync_google_trends_for_workspace(
     telegram_sent = 0
     now_iso = timezone.now().astimezone(IST).isoformat()
 
+    manual_review_opportunities: list[dict[str, Any]] = []
     for item in raw_items:
         cls = classify_product_trend_query(
             item["query"],
@@ -773,19 +721,34 @@ def sync_google_trends_for_workspace(
             categories=DISCOVERY_V2_CATEGORIES,
             enabled_categories=enabled_cats,
         )
-        if not cls["is_product_related"] or not cls["enabled_category"]:
+        routing = cls.get("routing", "rejected")
+        if routing == "rejected":
+            continue
+        if routing == "accepted" and not cls.get("enabled_category"):
             continue
 
-        matches = match_trend_to_catalog_products(item["query"], products)
+        matches = match_trend_to_catalog_products(item["query"], products) if routing == "accepted" else []
         amazon_search_url = build_amazon_india_search_url(item["query"])
         opp_id = _opportunity_id(str(workspace.id), item["normalized_query"])
         record = {
             "opportunity_id": opp_id,
             "query": item["query"],
             "normalized_query": item["normalized_query"],
+            "news_headline": item.get("news_headline", ""),
             "category_v2": cls["category_v2"],
             "category_v2_label": cls["category_v2_label"],
             "matched_keywords": cls["matched_keywords"],
+            "intent_confidence": cls.get("intent_confidence", "low"),
+            "intent_score": int(cls.get("intent_score") or 0),
+            "routing": routing,
+            "needs_manual_review": bool(cls.get("needs_manual_review")),
+            "telegram_eligible": bool(cls.get("telegram_eligible")),
+            "intent_reason": cls.get("reason", ""),
+            "rss_context": cls.get("rss_context", "neutral"),
+            "detected_brands": cls.get("detected_brands", []),
+            "detected_specs": cls.get("detected_specs", []),
+            "detected_models": cls.get("detected_models", []),
+            "non_product_signals": cls.get("non_product_signals", []),
             "published_at": item["published_at"],
             "detected_at": now_iso,
             "approx_traffic_label": item["approx_traffic_label"],
@@ -797,13 +760,41 @@ def sync_google_trends_for_workspace(
             "matched_products": matches,
             "matched_product_ids": [m["product_id"] for m in matches],
         }
+
+        if routing == "manual_review":
+            if opp_id not in existing_opp_keys:
+                existing_opp_keys.add(opp_id)
+                review_payload = {
+                    **record,
+                    "status": "manual_review",
+                    "asin": None,
+                    "affiliate_link_required": True,
+                    "identity_verified": False,
+                    "media_verified": False,
+                    "content_generation_blocked": True,
+                }
+                AuditLog.objects.create(
+                    workspace=workspace,
+                    actor=actor,
+                    action=_AUDIT_ACTION_OPPORTUNITY,
+                    resource_type="TrendOpportunity",
+                    resource_id=opp_id,
+                    summary=(
+                        f"Ambiguous trend '{item['query'][:60]}' routed to manual review "
+                        f"({cls.get('intent_confidence')} confidence) — Telegram suppressed."
+                    ),
+                    metadata=review_payload,
+                )
+                manual_review_opportunities.append(review_payload)
+            continue
+
         product_trends.append(record)
 
         if matches:
             matched_trends.append(record)
             continue
 
-        # Unmatched trend -> research opportunity (NO fabricated ASIN, price, or product identity!)
+        # Unmatched high-confidence trend -> research opportunity (NO fabricated ASIN/price/identity!)
         if opp_id in existing_opp_keys:
             continue
         existing_opp_keys.add(opp_id)
@@ -823,14 +814,14 @@ def sync_google_trends_for_workspace(
             resource_type="TrendOpportunity",
             resource_id=opp_id,
             summary=(
-                f"Trend research opportunity '{item['query'][:60]}' ({cls['category_v2_label']}) "
-                f"— search interest only, manual affiliate link & verified product required."
+                f"Trend research opportunity '{item['query'][:60]}' ({cls['category_v2_label']}, "
+                f"{cls.get('intent_confidence')} intent) — search interest only, manual affiliate link required."
             ),
             metadata=opportunity_payload,
         )
         new_opportunities.append(opportunity_payload)
 
-        if send_telegram and config.get("telegram_link_requests_enabled", True):
+        if send_telegram and cls.get("telegram_eligible") and config.get("telegram_link_requests_enabled", True):
             tg_res = send_trend_opportunity_telegram(workspace, opportunity_payload, actor=actor, force=False)
             if not tg_res.get("skipped") and tg_res.get("delivered_telegram"):
                 telegram_sent += 1
@@ -898,8 +889,10 @@ def sync_google_trends_for_workspace(
         "product_trends_count": len(product_trends),
         "matched_catalog_count": len(matched_trends),
         "unmatched_trends_count": unmatched_trends_count,
+        "manual_review_count": len(manual_review_opportunities),
         "matched_trends": matched_trends,
         "new_opportunities": new_opportunities,
+        "manual_review_opportunities": manual_review_opportunities,
         "telegram_sent": telegram_sent,
     }
 
@@ -914,38 +907,181 @@ def get_workspace_trend_evidence_map(workspace) -> dict[str, dict[str, Any]]:
     return mapping if isinstance(mapping, dict) else {}
 
 
-def list_workspace_trend_opportunities(workspace, *, limit: int = 25) -> list[dict[str, Any]]:
-    """Return recent unmatched Google Trends research opportunities (distinct from catalog products)."""
+def _latest_reclassifications_map(workspace) -> dict[str, dict[str, Any]]:
+    reclass_map: dict[str, dict[str, Any]] = {}
+    logs = AuditLog.objects.filter(
+        workspace=workspace,
+        action=_AUDIT_ACTION_RECLASSIFIED,
+    ).order_by("created_at")
+    for log in logs:
+        rid = str(log.resource_id or "")
+        if rid and isinstance(log.metadata, dict):
+            reclass_map[rid] = log.metadata
+    return reclass_map
+
+
+def reclassify_workspace_trend_opportunities(workspace, *, actor=None) -> dict[str, Any]:
+    """Non-destructively reclassify existing TrendOpportunity records with contextual shopping intent.
+
+    Never modifies or deletes verified Product catalog records.
+    """
+    from apps.commerce.discovery_v2 import DISCOVERY_V2_CATEGORIES, get_workspace_discovery_v2_config
+
+    config = get_workspace_discovery_v2_config(workspace)
+    enabled_cats = config.get("enabled_categories") or []
     logs = list(
         AuditLog.objects.filter(
             workspace=workspace,
             action=_AUDIT_ACTION_OPPORTUNITY,
-        ).order_by("-created_at")[:limit]
+        ).order_by("-created_at")[:200]
     )
+    prev_map = _latest_reclassifications_map(workspace)
+    seen: set[str] = set()
+    counts = {"scanned": 0, "accepted": 0, "manual_review": 0, "rejected": 0, "updated": 0}
+    updated_items: list[dict[str, Any]] = []
+
+    for log in logs:
+        meta = log.metadata if isinstance(log.metadata, dict) else {}
+        opp_id = str(meta.get("opportunity_id") or log.resource_id or "")
+        query = str(meta.get("query") or "").strip()
+        if not opp_id or not query or opp_id in seen:
+            continue
+        seen.add(opp_id)
+        counts["scanned"] += 1
+
+        cls = classify_product_trend_query(
+            query,
+            news_headline=str(meta.get("news_headline") or ""),
+            categories=DISCOVERY_V2_CATEGORIES,
+            enabled_categories=enabled_cats,
+        )
+        routing = cls["routing"]
+        counts[routing] = counts.get(routing, 0) + 1
+
+        prev = prev_map.get(opp_id)
+        new_status = "research_opportunity" if routing == "accepted" else routing
+        unchanged = (
+            prev is not None
+            and prev.get("routing") == routing
+            and prev.get("intent_confidence") == cls["intent_confidence"]
+        )
+        if unchanged:
+            continue
+
+        reclass_meta = {
+            "opportunity_id": opp_id,
+            "query": query,
+            "previous_category_v2": meta.get("category_v2"),
+            "category_v2": cls["category_v2"],
+            "category_v2_label": cls["category_v2_label"],
+            "routing": routing,
+            "status": new_status,
+            "intent_confidence": cls["intent_confidence"],
+            "intent_score": cls["intent_score"],
+            "needs_manual_review": cls["needs_manual_review"],
+            "telegram_eligible": cls["telegram_eligible"],
+            "rss_context": cls["rss_context"],
+            "non_product_signals": cls["non_product_signals"],
+            "intent_reason": cls["reason"],
+            "reclassified_at": timezone.now().astimezone(IST).isoformat(),
+        }
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action=_AUDIT_ACTION_RECLASSIFIED,
+            resource_type="TrendOpportunity",
+            resource_id=opp_id,
+            summary=(
+                f"Reclassified trend '{query[:60]}' -> {routing} "
+                f"({cls['intent_confidence']} confidence, score={cls['intent_score']})."
+            ),
+            metadata=reclass_meta,
+        )
+        counts["updated"] += 1
+        updated_items.append(reclass_meta)
+
+    return {"ok": True, **counts, "updated_items": updated_items, "verified_products_touched": False}
+
+
+def list_workspace_trend_opportunities(
+    workspace,
+    *,
+    limit: int = 25,
+    include_manual_review: bool = False,
+    include_rejected: bool = False,
+) -> list[dict[str, Any]]:
+    """Return recent unmatched Google Trends opportunities (live contextual classification applied)."""
+    logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            action=_AUDIT_ACTION_OPPORTUNITY,
+        ).order_by("-created_at")[: max(limit * 3, 50)]
+    )
+    reclass_map = _latest_reclassifications_map(workspace)
     seen: set[str] = set()
     rows: list[dict[str, Any]] = []
     for log in logs:
         meta = log.metadata if isinstance(log.metadata, dict) else {}
-        norm = str(meta.get("normalized_query") or log.resource_id or "")
+        opp_id = str(meta.get("opportunity_id") or log.resource_id or "")
+        norm = str(meta.get("normalized_query") or opp_id)
         if not norm or norm in seen:
             continue
         seen.add(norm)
+
+        query = str(meta.get("query") or "")
+        headline = str(meta.get("news_headline") or "")
+        rc = reclass_map.get(opp_id)
+        if rc:
+            routing = str(rc.get("routing") or "rejected")
+            intent_confidence = str(rc.get("intent_confidence") or "low")
+            intent_score = int(rc.get("intent_score") or 0)
+            cat_slug = rc.get("category_v2")
+            cat_label = rc.get("category_v2_label")
+            intent_reason = str(rc.get("intent_reason") or "")
+            telegram_eligible = bool(rc.get("telegram_eligible"))
+            rss_context = str(rc.get("rss_context") or "neutral")
+        else:
+            # Always classify deterministically so legacy records like "reporter tv"
+            # cannot bypass the contextual shopping-intent gate even before manual re-sync.
+            cls = classify_product_trend_query(query, news_headline=headline)
+            routing = cls["routing"]
+            intent_confidence = cls["intent_confidence"]
+            intent_score = int(cls["intent_score"])
+            cat_slug = cls["category_v2"]
+            cat_label = cls["category_v2_label"]
+            intent_reason = cls["reason"]
+            telegram_eligible = bool(cls["telegram_eligible"])
+            rss_context = cls["rss_context"]
+
+        if routing == "rejected" and not include_rejected:
+            continue
+        if routing == "manual_review" and not include_manual_review:
+            continue
+
         rows.append(
             {
-                "opportunity_id": meta.get("opportunity_id") or str(log.resource_id),
-                "query": meta.get("query") or "",
-                "category_v2": meta.get("category_v2"),
-                "category_v2_label": meta.get("category_v2_label"),
+                "opportunity_id": opp_id,
+                "query": query,
+                "news_headline": headline,
+                "category_v2": cat_slug,
+                "category_v2_label": cat_label,
                 "matched_keywords": meta.get("matched_keywords") or [],
+                "intent_confidence": intent_confidence,
+                "intent_score": intent_score,
+                "routing": routing,
+                "needs_manual_review": routing == "manual_review",
+                "telegram_eligible": telegram_eligible,
+                "intent_reason": intent_reason,
+                "rss_context": rss_context,
                 "published_at": meta.get("published_at") or log.created_at.astimezone(IST).isoformat(),
                 "detected_at": meta.get("detected_at") or log.created_at.astimezone(IST).isoformat(),
                 "approx_traffic_label": meta.get("approx_traffic_label"),
                 "source_name": meta.get("source_name") or "Google Trends RSS (India)",
                 "source_url": meta.get("source_url") or OFFICIAL_GOOGLE_TRENDS_INDIA_RSS_URL,
-                "amazon_search_url": meta.get("amazon_search_url") or build_amazon_india_search_url(meta.get("query") or ""),
+                "amazon_search_url": meta.get("amazon_search_url") or build_amazon_india_search_url(query),
                 "evidence_type": "trending_search_interest",
                 "sales_verified": False,
-                "status": "research_opportunity",
+                "status": "research_opportunity" if routing == "accepted" else routing,
                 "asin": None,
                 "affiliate_link_required": True,
                 "identity_verified": False,
@@ -953,4 +1089,6 @@ def list_workspace_trend_opportunities(workspace, *, limit: int = 25) -> list[di
                 "content_generation_blocked": True,
             }
         )
+        if len(rows) >= limit:
+            break
     return rows

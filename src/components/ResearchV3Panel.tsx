@@ -7,10 +7,12 @@ import {
   Link2,
   Loader2,
   Plus,
+  RefreshCw,
   Send,
 } from 'lucide-react';
 import {
   fetchResearchV3Overview,
+  reclassifyDiscoveryV2GoogleTrends,
   ResearchV3OpportunityItem,
   ResearchV3OverviewResponse,
   ResearchV3SeasonalEvent,
@@ -96,6 +98,18 @@ export function ResearchV3Panel({
     onError: (err: Error) => onMessage('err', err.message),
   });
 
+  const reclassifyMutation = useMutation({
+    mutationFn: () => reclassifyDiscoveryV2GoogleTrends(apiBaseUrl, workspaceId),
+    onSuccess: async (res) => {
+      await refreshV3();
+      onMessage(
+        'ok',
+        `Reclassified ${res.scanned} trend(s): ${res.accepted} accepted, ${res.manual_review} manual review, ${res.rejected} rejected (${res.updated} updated). Verified products untouched.`
+      );
+    },
+    onError: (err: Error) => onMessage('err', err.message),
+  });
+
   const calendarMutation = useMutation({
     mutationFn: (events: Array<Partial<ResearchV3SeasonalEvent> & { slug: string }>) =>
       updateResearchV3Calendar(apiBaseUrl, workspaceId, events),
@@ -167,6 +181,9 @@ export function ResearchV3Panel({
                   </span>
                   {' · '}
                   {item.category_v2_label || 'General'}
+                  {item.intent_confidence
+                    ? ` · ${item.intent_confidence} intent${item.intent_score != null ? ` (${item.intent_score}/100)` : ''}`
+                    : ''}
                   {item.event_name ? ` · ${item.event_name} (${item.event_phase?.replace(/_/g, ' ')})` : ''}
                   {item.approx_traffic_label ? ` · ${item.approx_traffic_label} searches` : ''}
                 </p>
@@ -232,6 +249,15 @@ export function ResearchV3Panel({
         <div className="flex items-center gap-2 flex-wrap shrink-0">
           <button
             type="button"
+            onClick={() => reclassifyMutation.mutate()}
+            disabled={reclassifyMutation.isPending}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${reclassifyMutation.isPending ? 'animate-spin' : ''}`} />
+            Reclassify Trends
+          </button>
+          <button
+            type="button"
             onClick={() => setCalendarOpen((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
           >
@@ -253,6 +279,17 @@ export function ResearchV3Panel({
           </button>
         </div>
       </div>
+
+      {data && (data.manual_review_trends?.length ?? 0) > 0 && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+          <span>
+            {data.manual_review_trends!.length} ambiguous trend(s) routed to manual review and held back from Telegram:{' '}
+            {data.manual_review_trends!.slice(0, 4).map((t) => t.query).join(', ')}
+            {data.manual_review_trends!.length > 4 ? '…' : ''}
+          </span>
+        </div>
+      )}
 
       {/* Collapsible configurable Indian festival & seasonal shopping calendar */}
       {calendarOpen && data && (
