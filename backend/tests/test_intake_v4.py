@@ -59,15 +59,27 @@ def intake_ctx():
     viewer = User.objects.create_user(email="viewer-v4@example.com", password="pw")
     outsider = User.objects.create_user(email="outsider-v4@example.com", password="pw")
 
-    ws = Workspace.objects.create(name="Intake V4 WS", slug="intake-v4-ws")
-    other_ws = Workspace.objects.create(name="Other V4 WS", slug="other-v4-ws")
+    ws = Workspace.objects.create(
+        name="Intake V4 WS",
+        slug="intake-v4-ws",
+        owner=owner,
+        automation_enabled=True,
+        global_pause=False,
+    )
+    other_ws = Workspace.objects.create(
+        name="Other V4 WS",
+        slug="other-v4-ws",
+        owner=outsider,
+        automation_enabled=True,
+        global_pause=False,
+    )
 
     WorkspaceMember.objects.create(workspace=ws, user=owner, role=WorkspaceMember.Role.OWNER, is_active=True)
     WorkspaceMember.objects.create(workspace=ws, user=editor, role=WorkspaceMember.Role.EDITOR, is_active=True)
     WorkspaceMember.objects.create(workspace=ws, user=viewer, role=WorkspaceMember.Role.VIEWER, is_active=True)
     WorkspaceMember.objects.create(workspace=other_ws, user=outsider, role=WorkspaceMember.Role.OWNER, is_active=True)
 
-    net = AffiliateNetwork.objects.create(slug="amazon", name="Amazon India")
+    net, _ = AffiliateNetwork.objects.get_or_create(slug="amazon", defaults={"name": "Amazon India"})
     tg = NotificationChannel.objects.create(
         workspace=ws,
         channel_type=NotificationChannel.ChannelType.TELEGRAM,
