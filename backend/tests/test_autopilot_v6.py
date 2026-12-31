@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from decimal import Decimal
+import hashlib
 import json
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -173,12 +174,13 @@ def _create_verified_product(
         status=Product.Status.DRAFT,
         availability=Product.Availability.IN_STOCK,
     )
+    short_digest = hashlib.sha256(f"{ws.id}:{asin}".encode("utf-8")).hexdigest()[:12]
     AffiliateLink.objects.create(
         workspace=ws,
         network=net,
         product=product,
         destination_url=f"https://www.amazon.in/dp/{asin}?tag=ownerreal-21",
-        short_code=f"go{asin[:6].lower()}",
+        short_code=f"go{short_digest}",
         preserves_tracking_params=True,
         is_active=True,
     )
@@ -380,7 +382,7 @@ def test_cutout_strictly_respects_allow_modification_flag(autopilot_ctx):
     net = autopilot_ctx["net"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
-    product = _create_verified_product(ws, net, asin="B08CUTOUTNO", allow_cutout=False)
+    product = _create_verified_product(ws, net, asin="B08CUTOUT0", allow_cutout=False)
     media_res = acquire_authorized_product_media_v6(ws, product)
     assert media_res["ok"] is True
     assert media_res["allow_cutout"] is False
@@ -390,7 +392,7 @@ def test_cutout_strictly_respects_allow_modification_flag(autopilot_ctx):
 def test_deterministic_fallback_preserves_strict_free_mode_default_behavior(autopilot_ctx):
     ws = autopilot_ctx["ws"]
     net = autopilot_ctx["net"]
-    product = _create_verified_product(ws, net)
+    product = _create_verified_product(ws, net, asin="B09FREE001")
 
     # Default call without allow_deterministic_fallback must still raise RuntimeError when unconfigured
     with override_settings(GEMINI_API_KEY=""), pytest.raises(RuntimeError):
@@ -412,7 +414,7 @@ def test_content_quality_gate_and_live_authorization_safeguards(autopilot_ctx):
     ws = autopilot_ctx["ws"]
     owner = autopilot_ctx["owner"]
     net = autopilot_ctx["net"]
-    product = _create_verified_product(ws, net)
+    product = _create_verified_product(ws, net, asin="B09GATE001")
     product.status = Product.Status.APPROVED
     product.verified_at = timezone.now()
     product.save(update_fields=["status", "verified_at"])
@@ -507,7 +509,7 @@ def test_existing_dry_run_post_never_converts_to_live_even_when_v6_live_authoriz
     ws = autopilot_ctx["ws"]
     owner = autopilot_ctx["owner"]
     net = autopilot_ctx["net"]
-    product = _create_verified_product(ws, net)
+    product = _create_verified_product(ws, net, asin="B09DRYRUN1")
     product.status = Product.Status.APPROVED
     product.verified_at = timezone.now()
     product.save(update_fields=["status", "verified_at"])
@@ -723,7 +725,7 @@ def test_post_render_quality_gate_and_auto_schedule_for_unscheduled_reel_and_ima
     net = autopilot_ctx["net"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
-    product = _create_verified_product(ws, net, asin="B09UNSCHED1")
+    product = _create_verified_product(ws, net, asin="B09UNSCHD1")
     product.status = Product.Status.APPROVED
     product.verified_at = timezone.now()
     product.save(update_fields=["status", "verified_at"])
@@ -892,7 +894,7 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
 
     # Fill today's max_reels_per_day (2) with 2 other products
     for idx in range(2):
-        other = _create_verified_product(ws, net, asin=f"B09QUOTA{idx}")
+        other = _create_verified_product(ws, net, asin=f"B09QUOTA0{idx}")
         slot = reel_slots[idx]
         dt = datetime.combine(today_ist, slot.time_ist, tzinfo=IST)
         ScheduledPost.objects.create(
@@ -998,24 +1000,23 @@ def test_autopilot_v6_reuses_completed_media_without_duplicate_renders(autopilot
     net = autopilot_ctx["net"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
-    product = _create_verified_product(ws, net, asin="B09REUSE11")
-    product.status = Product.Status.APPROVED
-    product.verified_at = timezone.now()
-    product.save(update_fields=["status", "verified_at"])
+    # A. Daily campaign preparation at 13:30 IST (1 open Reel slot at 19:00 + 3 open Image slots at 15:00/17:00/20:00).
+    #    Two eligible products respect zero same-day product repetition and reuse both completed assets.
+    afternoon_ist = datetime(2026, 12, 31, 13, 30, tzinfo=IST)
+    prod_reel = _create_verified_product(ws, net, asin="B09REUSE01")
+    prod_reel.status = Product.Status.APPROVED
+    prod_reel.verified_at = afternoon_ist - timedelta(days=1)
+    prod_reel.save(update_fields=["status", "verified_at"])
 
-    existing_img = MediaAsset.objects.create(
-        workspace=ws,
-        product=product,
-        asset_type=MediaAsset.AssetType.IMAGE,
-        storage_url="https://res.cloudinary.com/demo/image/upload/v1/reusable_img.png",
-        width=1080,
-        height=1080,
-        used_text_only_fallback=False,
-        codec_info={"fallback_text_only": False},
-    )
+    prod_img = _create_verified_product(ws, net, asin="B09REUSE02")
+    prod_img.status = Product.Status.APPROVED
+    prod_img.verified_at = afternoon_ist - timedelta(days=1)
+    prod_img.last_promoted_at = afternoon_ist - timedelta(hours=2)
+    prod_img.save(update_fields=["status", "verified_at", "last_promoted_at"])
+
     existing_reel = MediaAsset.objects.create(
         workspace=ws,
-        product=product,
+        product=prod_reel,
         asset_type=MediaAsset.AssetType.VIDEO,
         storage_url="https://res.cloudinary.com/demo/video/upload/v1/reusable_reel.mp4",
         width=1080,
@@ -1025,21 +1026,82 @@ def test_autopilot_v6_reuses_completed_media_without_duplicate_renders(autopilot
         verified_by_ffprobe=True,
         codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
     )
+    existing_img = MediaAsset.objects.create(
+        workspace=ws,
+        product=prod_img,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/reusable_img.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+        codec_info={"fallback_text_only": False},
+    )
 
-    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
-    with patch("apps.automation.campaign.timezone.now", return_value=morning_ist), patch(
-        "apps.automation.autopilot_v6.timezone.now", return_value=morning_ist
-    ):
-        prep_res = prepare_daily_campaign(ws, target_date_ist=morning_ist.date(), actor=owner, source="reuse-test")
+    with override_settings(GEMINI_API_KEY=""), patch(
+        "apps.automation.campaign.timezone.now", return_value=afternoon_ist
+    ), patch("apps.automation.autopilot_v6.timezone.now", return_value=afternoon_ist):
+        prep_res = prepare_daily_campaign(
+            ws, target_date_ist=afternoon_ist.date(), actor=owner, source="reuse-test"
+        )
 
-    assert prep_res["planned_count"] >= 2
-    img_post = ScheduledPost.objects.filter(workspace=ws, product=product, content_kind="image").first()
-    reel_post = ScheduledPost.objects.filter(workspace=ws, product=product, content_kind="reel").first()
-    assert img_post and img_post.media_asset_id == existing_img.id
+    assert prep_res["planned_count"] == 2
+    reel_post = ScheduledPost.objects.filter(workspace=ws, product=prod_reel, content_kind="reel").first()
+    img_post = ScheduledPost.objects.filter(workspace=ws, product=prod_img, content_kind="image").first()
     assert reel_post and reel_post.media_asset_id == existing_reel.id
-    assert VideoProject.objects.filter(workspace=ws, product=product).count() == 0
+    assert img_post and img_post.media_asset_id == existing_img.id
+    assert VideoProject.objects.filter(workspace=ws).count() == 0
     assert AutomationJob.objects.filter(
         workspace=ws, job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO]
+    ).count() == 0
+
+    # B. Single-product Autopilot pipeline with both pre-rendered image and Reel reuses both across today/tomorrow
+    prod_single = _create_verified_product(ws, net, asin="B09REUSE03")
+    single_img = MediaAsset.objects.create(
+        workspace=ws,
+        product=prod_single,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/single_reusable_img.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+        codec_info={"fallback_text_only": False},
+    )
+    single_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=prod_single,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/single_reusable_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    clean_day_ist = datetime(2027, 1, 2, 6, 0, tzinfo=IST)
+    with override_settings(GEMINI_API_KEY=""), patch(
+        "apps.automation.autopilot_v6._ist_now", return_value=clean_day_ist
+    ), patch("apps.automation.autopilot_v6.timezone.now", return_value=clean_day_ist), patch(
+        "apps.automation.autopilot_v6.AmazonCreatorsApiClient.get_items_by_asin", return_value=[]
+    ), patch(
+        "apps.automation.autopilot_v6.send_workspace_telegram_message", return_value=True
+    ):
+        v6_res = run_autopilot_v6_for_product(ws, prod_single, notify_telegram=False)
+
+    assert v6_res["ok"] is True
+    assert set(v6_res["reused_media_ids"]) == {str(single_img.id), str(single_reel.id)}
+    assert ScheduledPost.objects.filter(
+        workspace=ws, product=prod_single, content_kind="image", media_asset=single_img
+    ).exists()
+    assert ScheduledPost.objects.filter(
+        workspace=ws, product=prod_single, content_kind="reel", media_asset=single_reel
+    ).exists()
+    assert VideoProject.objects.filter(workspace=ws, product=prod_single).count() == 0
+    assert AutomationJob.objects.filter(
+        workspace=ws,
+        job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO],
+        payload__product_id=str(prod_single.id),
     ).count() == 0
 
 
@@ -1049,7 +1111,7 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
     net = autopilot_ctx["net"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
-    product = _create_verified_product(ws, net, asin="B09PUBTEST1")
+    product = _create_verified_product(ws, net, asin="B09PUBTST1")
     product.status = Product.Status.APPROVED
     product.verified_at = timezone.now()
     product.save(update_fields=["status", "verified_at"])
@@ -1096,7 +1158,13 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
     with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True):
         prep_res = execute_prepare_publishing_job(prep_claimed, worker_id="test-worker")
     assert prep_res["ok"] is True
-    assert prep_res["status"] == "ready"
+    assert prep_res["status"] == "completed"
+    prep_claimed.refresh_from_db()
+    post.refresh_from_db()
+    assert prep_claimed.status == AutomationJob.Status.COMPLETED
+    assert post.status == ScheduledPost.Status.READY
+    assert post.is_dry_run is True
+
     pub_job = AutomationJob.objects.get(
         workspace=ws,
         job_type=AutomationJob.JobType.PUBLISH_POST,
@@ -1109,11 +1177,18 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
     ) as mock_meta:
         pub_res = execute_publish_post_job(pub_claimed, worker_id="test-worker")
     assert pub_res["ok"] is True
+    assert pub_res["status"] == "completed"
     assert pub_res["dry_run"] is True
     assert pub_res["simulated"] is True
+    assert pub_res["published_to_meta"] is False
     assert not mock_meta.called
+    post.refresh_from_db()
+    assert post.status == ScheduledPost.Status.READY
+    assert post.is_dry_run is True
+    assert PublishedPost.objects.filter(scheduled_post=post).count() == 0
 
-    # Non-Autopilot (manual mode) workspace must NOT auto-validate or auto-schedule unapproved drafts
+    # Non-Autopilot (manual mode) workspace must NOT auto-validate or auto-schedule unapproved drafts,
+    # and manual-mode publishing preparation must skip unapproved drafts cleanly.
     other_ws = autopilot_ctx["other_ws"]
     seed_default_schedule(other_ws)
     other_prod = _create_verified_product(other_ws, net, asin="B09MANUAL1")
@@ -1151,4 +1226,37 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
     manual_draft.refresh_from_db()
     assert not (manual_draft.advantages_limitations or {}).get("automated_quality_gate_passed")
     assert ScheduledPost.objects.filter(workspace=other_ws, product=other_prod).count() == 0
+
+    manual_slot = other_ws.publishing_slots.filter(content_kind="reel").first()
+    due_manual_dt = timezone.now() - timedelta(minutes=5)
+    manual_post = ScheduledPost.objects.create(
+        workspace=other_ws,
+        product=other_prod,
+        draft=manual_draft,
+        media_asset=manual_asset,
+        slot=manual_slot,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=due_manual_dt,
+        prepare_after=due_manual_dt - timedelta(minutes=30),
+        status=ScheduledPost.Status.PLANNED,
+        is_dry_run=True,
+        idempotency_key=f"campaign:{other_ws.id}:{due_manual_dt.date().isoformat()}:{manual_slot.id}",
+    )
+    manual_prep_job, _ = enqueue_job(
+        other_ws,
+        AutomationJob.JobType.PREPARE_PUBLISHING,
+        idempotency_key=f"prepare_publishing:{manual_post.id}",
+        scheduled_for=due_manual_dt - timedelta(minutes=10),
+        payload={"scheduled_post_id": str(manual_post.id), "daily_campaign": True},
+    )
+    manual_prep_claimed = claim_job_by_id(str(manual_prep_job.id), worker_id="manual-worker")
+    assert manual_prep_claimed is not None
+    with patch("apps.automation.publisher.send_workspace_telegram_message", return_value=True):
+        manual_prep_res = execute_prepare_publishing_job(manual_prep_claimed, worker_id="manual-worker")
+    assert manual_prep_res["skipped"] is True
+    manual_post.refresh_from_db()
+    assert manual_post.status == ScheduledPost.Status.SKIPPED
+    assert PublishedPost.objects.filter(scheduled_post=manual_post).count() == 0
+
 
