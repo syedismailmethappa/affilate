@@ -202,7 +202,7 @@ def test_sync_caching_dedup_telegram_and_health_states():
     initial_health = get_google_trends_feed_health(ws)
     assert initial_health["status"] == "not_synced"
     assert initial_health["healthy"] is False
-    assert "not verified product sales" in initial_health["metric_note"].lower()
+    assert "never verified product sales" in initial_health["metric_note"].lower()
 
     mock_fetch_ok = {
         "ok": True,
