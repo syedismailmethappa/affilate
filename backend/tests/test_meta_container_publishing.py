@@ -41,6 +41,24 @@ def _make_response(status_code: int, body: dict | None = None, text: str = "") -
     return resp
 
 
+def _make_post_router(
+    meta_handler,
+    telegram_handler=None,
+):
+    """Return a single URL-aware requests.post side_effect routing Meta and Telegram cleanly."""
+
+    def _route(url, data=None, json=None, timeout=None):
+        if "api.telegram.org" in url:
+            if telegram_handler is not None:
+                return telegram_handler(url, data=data, json=json, timeout=timeout)
+            return _make_response(200, {"ok": True})
+        if META_GRAPH_HOST in url:
+            return meta_handler(url, data=data, json=json, timeout=timeout)
+        raise AssertionError(f"Unexpected unmocked POST request to {url}")
+
+    return _route
+
+
 def _enable_live_gates(ws: Workspace, settings) -> None:
     settings.DRY_RUN = False
     settings.ALLOW_LIVE_PUBLISHING = True
@@ -171,7 +189,7 @@ def test_reel_polls_in_progress_then_finished_before_media_publish(
 
     call_log: list[tuple[str, str]] = []
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_meta_post(url, data=None, json=None, timeout=None):
         call_log.append(("POST", url))
         if url.endswith("/media"):
             assert f"https://{META_GRAPH_HOST}/" in url
@@ -181,8 +199,7 @@ def test_reel_polls_in_progress_then_finished_before_media_publish(
         if url.endswith("/media_publish"):
             assert data["creation_id"] == "178999000111222"
             return _make_response(200, {"id": "180111222333444"})
-        # Telegram send
-        return _make_response(200, {"ok": True})
+        raise AssertionError(f"Unexpected Meta POST: {url}")
 
     status_seq = iter(
         [
@@ -198,11 +215,18 @@ def test_reel_polls_in_progress_then_finished_before_media_publish(
             assert params["fields"] == "status_code,status"
         return next(status_seq)
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post), patch(
+    tg_calls: list[str] = []
+
+    def fake_tg_post(url, data=None, json=None, timeout=None):
+        tg_calls.append(url)
+        return _make_response(200, {"ok": True})
+
+    with patch(
+        "requests.post",
+        side_effect=_make_post_router(fake_meta_post, fake_tg_post),
+    ), patch(
         "apps.automation.publisher.requests.get", side_effect=fake_get
-    ), patch("apps.automation.publisher.time.sleep") as mock_sleep, patch(
-        "apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})
-    ):
+    ), patch("apps.automation.publisher.time.sleep") as mock_sleep:
         res = execute_publish_post_job(claimed, worker_id="meta-worker-1")
 
     assert res["ok"] is True
@@ -239,7 +263,7 @@ def test_container_error_and_expired_never_call_media_publish(
     _, _, _, _, post, job = _seed_live_bundle(workspace_a, amazon_network, content_kind="reel")
     claimed = claim_job_by_id(str(job.id), worker_id="meta-worker-err", lease_seconds=180)
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_meta_post(url, data=None, json=None, timeout=None):
         if url.endswith("/media"):
             return _make_response(200, {"id": "178999000333444"})
         raise AssertionError(f"media_publish must NOT be called when container is {terminal_status}: {url}")
@@ -250,11 +274,16 @@ def test_container_error_and_expired_never_call_media_publish(
             {"status_code": terminal_status, "status": f"Media rejected ({terminal_status})"},
         )
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post), patch(
-        "apps.automation.publisher.requests.get", side_effect=fake_get
-    ), patch(
-        "apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})
-    ) as mock_tg:
+    tg_calls: list[str] = []
+
+    def fake_tg_post(url, data=None, json=None, timeout=None):
+        tg_calls.append(url)
+        return _make_response(200, {"ok": True})
+
+    with patch(
+        "requests.post",
+        side_effect=_make_post_router(fake_meta_post, fake_tg_post),
+    ), patch("apps.automation.publisher.requests.get", side_effect=fake_get):
         res = execute_publish_post_job(claimed, worker_id="meta-worker-err")
 
     assert res["ok"] is False
@@ -269,7 +298,7 @@ def test_container_error_and_expired_never_call_media_publish(
     assert job.payload["meta_container_status"] == terminal_status
     assert job.payload["meta_error"]["type"] == f"Container{terminal_status.title()}"
     assert post.status == ScheduledPost.Status.FAILED
-    assert mock_tg.call_count == 1
+    assert len(tg_calls) == 1
 
 
 @pytest.mark.django_db
@@ -284,7 +313,7 @@ def test_container_deferral_reuses_existing_creation_id_on_resume(
     create_calls = 0
     publish_calls = 0
 
-    def fake_post_tick_1(url, data=None, timeout=None):
+    def fake_post_tick_1(url, data=None, json=None, timeout=None):
         nonlocal create_calls, publish_calls
         if url.endswith("/media"):
             create_calls += 1
@@ -292,14 +321,14 @@ def test_container_deferral_reuses_existing_creation_id_on_resume(
         if url.endswith("/media_publish"):
             publish_calls += 1
             return _make_response(200, {"id": "SHOULD_NOT_PUBLISH"})
-        return _make_response(200, {"ok": True})
+        raise AssertionError(f"Unexpected Meta POST: {url}")
 
     def fake_get_in_progress(url, params=None, timeout=None):
         return _make_response(200, {"status_code": "IN_PROGRESS", "status": "Encoding"})
 
     with patch("apps.automation.publisher.CONTAINER_MAX_POLL_ATTEMPTS", 2), patch(
         "apps.automation.publisher.CONTAINER_POLL_INTERVAL_SECONDS", 0
-    ), patch("apps.automation.publisher.requests.post", side_effect=fake_post_tick_1), patch(
+    ), patch("requests.post", side_effect=_make_post_router(fake_post_tick_1)), patch(
         "apps.automation.publisher.requests.get", side_effect=fake_get_in_progress
     ):
         res_1 = execute_publish_post_job(claimed_1, worker_id="worker-tick-1")
@@ -330,7 +359,7 @@ def test_container_deferral_reuses_existing_creation_id_on_resume(
     claimed_2 = claim_job_by_id(str(job.id), worker_id="worker-tick-2", lease_seconds=180)
     assert claimed_2 is not None
 
-    def fake_post_tick_2(url, data=None, timeout=None):
+    def fake_post_tick_2(url, data=None, json=None, timeout=None):
         nonlocal create_calls, publish_calls
         if url.endswith("/media"):
             create_calls += 1
@@ -339,16 +368,16 @@ def test_container_deferral_reuses_existing_creation_id_on_resume(
             publish_calls += 1
             assert data["creation_id"] == "178999000555666"
             return _make_response(200, {"id": "180999888777666"})
-        return _make_response(200, {"ok": True})
+        raise AssertionError(f"Unexpected Meta POST: {url}")
 
     def fake_get_finished(url, params=None, timeout=None):
         if "180999888777666" in url:
             return _make_response(200, {"permalink": "https://www.instagram.com/reel/RESUMED/"})
         return _make_response(200, {"status_code": "FINISHED", "status": "Ready"})
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post_tick_2), patch(
+    with patch("requests.post", side_effect=_make_post_router(fake_post_tick_2)), patch(
         "apps.automation.publisher.requests.get", side_effect=fake_get_finished
-    ), patch("apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})):
+    ):
         res_2 = execute_publish_post_job(claimed_2, worker_id="worker-tick-2")
 
     assert res_2["ok"] is True
@@ -374,13 +403,13 @@ def test_container_processing_timeout_stops_before_media_publish(
     job.save(update_fields=["payload"])
     claimed = claim_job_by_id(str(job.id), worker_id="worker-timeout", lease_seconds=180)
 
-    with patch(
-        "apps.automation.publisher.requests.post",
-        side_effect=AssertionError("Must not call /media or /media_publish on container timeout!"),
-    ), patch(
+    def forbid_meta_post(url, data=None, json=None, timeout=None):
+        raise AssertionError("Must not call /media or /media_publish on container timeout!")
+
+    with patch("requests.post", side_effect=_make_post_router(forbid_meta_post)), patch(
         "apps.automation.publisher.requests.get",
         return_value=_make_response(200, {"status_code": "IN_PROGRESS", "status": "Still processing"}),
-    ), patch("apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})):
+    ):
         res = execute_publish_post_job(claimed, worker_id="worker-timeout")
 
     assert res["ok"] is False
@@ -399,7 +428,7 @@ def test_successful_image_publishing_uses_image_url_and_graph_facebook_host(
     _, _, _, _, post, job = _seed_live_bundle(workspace_a, amazon_network, content_kind="image")
     claimed = claim_job_by_id(str(job.id), worker_id="worker-img", lease_seconds=180)
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_meta_post(url, data=None, json=None, timeout=None):
         assert url.startswith(f"https://{META_GRAPH_HOST}/")
         if url.endswith("/media"):
             assert "image_url" in data and "video_url" not in data and "media_type" not in data
@@ -407,16 +436,16 @@ def test_successful_image_publishing_uses_image_url_and_graph_facebook_host(
         if url.endswith("/media_publish"):
             assert data["creation_id"] == "178999000999001"
             return _make_response(200, {"id": "180999000999002"})
-        return _make_response(200, {"ok": True})
+        raise AssertionError(f"Unexpected Meta POST: {url}")
 
     def fake_get(url, params=None, timeout=None):
         if "180999000999002" in url:
             return _make_response(200, {"permalink": "https://www.instagram.com/p/IMG123/"})
         return _make_response(200, {"status_code": "FINISHED", "status": "Ready"})
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post), patch(
+    with patch("requests.post", side_effect=_make_post_router(fake_meta_post)), patch(
         "apps.automation.publisher.requests.get", side_effect=fake_get
-    ), patch("apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})):
+    ):
         res = execute_publish_post_job(claimed, worker_id="worker-img")
 
     assert res["ok"] is True
@@ -446,12 +475,12 @@ def test_media_publish_http_400_records_sanitized_diagnostics_and_flags_reconcil
         }
     }
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_meta_post(url, data=None, json=None, timeout=None):
         if url.endswith("/media"):
             return _make_response(200, {"id": "178999000400400"})
         if url.endswith("/media_publish"):
             return _make_response(400, error_body)
-        return _make_response(200, {"ok": True})
+        raise AssertionError(f"Unexpected Meta POST: {url}")
 
     telegram_texts: list[str] = []
 
@@ -459,10 +488,13 @@ def test_media_publish_http_400_records_sanitized_diagnostics_and_flags_reconcil
         telegram_texts.append(str((json or data or {}).get("text", "")))
         return _make_response(200, {"ok": True})
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post), patch(
+    with patch(
+        "requests.post",
+        side_effect=_make_post_router(fake_meta_post, fake_tg_post),
+    ), patch(
         "apps.automation.publisher.requests.get",
         return_value=_make_response(200, {"status_code": "FINISHED", "status": "Ready"}),
-    ), patch("apps.analytics.services.requests.post", side_effect=fake_tg_post):
+    ):
         res = execute_publish_post_job(claimed, worker_id="worker-400")
 
     assert res["ok"] is False
@@ -515,13 +547,13 @@ def test_already_published_container_and_reconciling_post_never_retry_or_duplica
     claimed = claim_job_by_id(str(job.id), worker_id="worker-dup", lease_seconds=180)
 
     # Case 1: Container reports status_code=PUBLISHED -> NEVER call media_publish, flag reconciliation.
-    with patch(
-        "apps.automation.publisher.requests.post",
-        side_effect=AssertionError("media_publish must NOT be called when status_code=PUBLISHED"),
-    ), patch(
+    def forbid_meta_post(url, data=None, json=None, timeout=None):
+        raise AssertionError("media_publish must NOT be called when status_code=PUBLISHED")
+
+    with patch("requests.post", side_effect=_make_post_router(forbid_meta_post)), patch(
         "apps.automation.publisher.requests.get",
         return_value=_make_response(200, {"status_code": "PUBLISHED", "status": "Already published"}),
-    ), patch("apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})):
+    ):
         res = execute_publish_post_job(claimed, worker_id="worker-dup")
 
     assert res["ok"] is False
@@ -562,13 +594,13 @@ def test_dry_run_and_mid_flight_workspace_pause_block_media_publish(
         workspace_a, amazon_network, content_kind="reel", is_dry_run=True
     )
     claimed_dry = claim_job_by_id(str(dry_job.id), worker_id="worker-dry", lease_seconds=180)
-    with patch(
-        "apps.automation.publisher.requests.post",
-        side_effect=AssertionError("DRY_RUN must never call Meta POST"),
-    ), patch(
+    def forbid_dry_meta_post(url, data=None, json=None, timeout=None):
+        raise AssertionError("DRY_RUN must never call Meta POST")
+
+    with patch("requests.post", side_effect=_make_post_router(forbid_dry_meta_post)), patch(
         "apps.automation.publisher.requests.get",
         side_effect=AssertionError("DRY_RUN must never call Meta GET"),
-    ), patch("apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})):
+    ):
         dry_res = execute_publish_post_job(claimed_dry, worker_id="worker-dry")
 
     assert dry_res["ok"] is True
@@ -582,7 +614,7 @@ def test_dry_run_and_mid_flight_workspace_pause_block_media_publish(
     )
     claimed_live = claim_job_by_id(str(live_job.id), worker_id="worker-pause", lease_seconds=180)
 
-    def fake_post(url, data=None, timeout=None):
+    def fake_meta_post(url, data=None, json=None, timeout=None):
         if url.endswith("/media"):
             return _make_response(200, {"id": "178999000123123"})
         raise AssertionError("media_publish must NOT be called after workspace is paused!")
@@ -591,7 +623,7 @@ def test_dry_run_and_mid_flight_workspace_pause_block_media_publish(
         Workspace.objects.filter(id=workspace_a.id).update(global_pause=True)
         return _make_response(200, {"status_code": "FINISHED", "status": "Ready"})
 
-    with patch("apps.automation.publisher.requests.post", side_effect=fake_post), patch(
+    with patch("requests.post", side_effect=_make_post_router(fake_meta_post)), patch(
         "apps.automation.publisher.requests.get", side_effect=fake_get_and_pause
     ):
         pause_res = execute_publish_post_job(claimed_live, worker_id="worker-pause")
@@ -684,11 +716,15 @@ def test_incompatible_token_type_rejected_before_meta_call(
         token_type="IG_USER",
     )
     claimed_tok = claim_job_by_id(str(bad_tok_job.id), worker_id="worker-tok", lease_seconds=180)
-    with patch("apps.automation.publisher.requests.post") as mock_post, patch(
-        "apps.analytics.services.requests.post", return_value=_make_response(200, {"ok": True})
-    ):
+    meta_calls: list[str] = []
+
+    def fake_meta_post(url, data=None, json=None, timeout=None):
+        meta_calls.append(url)
+        raise AssertionError(f"Meta POST must not be called for incompatible token_type: {url}")
+
+    with patch("requests.post", side_effect=_make_post_router(fake_meta_post)):
         res_tok = execute_publish_post_job(claimed_tok, worker_id="worker-tok")
     assert res_tok["ok"] is False
-    assert mock_post.call_count == 0
+    assert len(meta_calls) == 0
     bad_tok_job.refresh_from_db()
     assert "token_type" in bad_tok_job.failure_reason.lower()
