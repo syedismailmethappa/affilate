@@ -23,6 +23,8 @@ import {
   X,
   ZoomIn,
   ZoomOut,
+  Shuffle,
+  Sliders,
 } from 'lucide-react';
 import {
   AnimationStyleOption,
@@ -65,6 +67,23 @@ import {
   evaluateContentQuality,
   getTemplateById,
 } from '../lib/templates';
+import {
+  BACKGROUND_PRESETS,
+  SPOTLIGHT_POSITIONS,
+  BackgroundConfig,
+  BackgroundMode,
+  SpotlightPosition,
+  getBackgroundContrastPalette,
+  getBackgroundPresetById,
+  selectAutoBackgroundPreset,
+} from '../lib/backgroundPresets';
+import {
+  MOTION_STYLES,
+  MotionConfig,
+  MotionMode,
+  getMotionStyleById,
+  selectAutoMotionStyle,
+} from '../lib/motionPresets';
 import { PageHeader, SafeImage } from './ui';
 import { SchedulePostModal } from './SchedulePostModal';
 
@@ -1267,6 +1286,20 @@ export function MediaStudioView({
   const [accentOverride, setAccentOverride] = useState<string>('');
   const [ctaLabel, setCtaLabel] = useState<string>('View verified offer on storefront');
   const [activeSceneIdx, setActiveSceneIdx] = useState<number>(0);
+  const [bgMode, setBgMode] = useState<BackgroundMode>('auto');
+  const [bgPresetId, setBgPresetId] = useState<string>('electric_blue');
+  const [bgScenePresetIds, setBgScenePresetIds] = useState<string[]>([
+    'electric_blue',
+    'cyber_purple',
+    'ocean_gradient',
+    'midnight_neon',
+  ]);
+  const [bgPrimaryOverride, setBgPrimaryOverride] = useState<string>('');
+  const [bgSecondaryOverride, setBgSecondaryOverride] = useState<string>('');
+  const [bgGradientIntensity, setBgGradientIntensity] = useState<number>(75);
+  const [bgSpotlightPos, setBgSpotlightPos] = useState<SpotlightPosition>('top');
+  const [bgBlur, setBgBlur] = useState<number>(35);
+  const [showBgControls, setShowBgControls] = useState<boolean>(true);
   const [language, setLanguage] = useState<'en' | 'ta'>('ta');
   const [voice, setVoice] = useState<'ta-IN-ValluvarNeural' | 'ta-IN-PallaviNeural' | 'en-IN-NeerjaNeural'>('ta-IN-ValluvarNeural');
   const [reelScript, setReelScript] = useState(
@@ -1277,6 +1310,10 @@ export function MediaStudioView({
   const [musicStyle, setMusicStyle] = useState('auto');
   const [musicTrackId, setMusicTrackId] = useState('');
   const [animationStyle, setAnimationStyle] = useState('cinematic_zoom');
+  const [motionMode, setMotionMode] = useState<MotionMode>('auto');
+  const [motionSpeed, setMotionSpeed] = useState<number>(1.0);
+  const [motionIntensity, setMotionIntensity] = useState<number>(75);
+  const [showMotionControls, setShowMotionControls] = useState<boolean>(true);
   const [reelDuration, setReelDuration] = useState(20);
   const [musicVolume, setMusicVolume] = useState(75);
   const [isAuditioning, setIsAuditioning] = useState(false);
@@ -1495,6 +1532,86 @@ export function MediaStudioView({
     ? activeDrafts.filter((d) => d.productId === selectedProduct.id)
     : [];
 
+  const activeBgPreset = useMemo(() => {
+    if (bgMode === 'per_scene') {
+      const sid = bgScenePresetIds[Math.max(0, Math.min(3, activeSceneIdx))] || bgPresetId;
+      return getBackgroundPresetById(sid);
+    }
+    if (bgMode === 'auto') {
+      return selectAutoBackgroundPreset(selectedProduct?.category);
+    }
+    return getBackgroundPresetById(bgPresetId);
+  }, [bgMode, bgPresetId, bgScenePresetIds, activeSceneIdx, selectedProduct?.category]);
+
+  const activeBgContrast = useMemo(
+    () =>
+      getBackgroundContrastPalette(
+        activeBgPreset,
+        bgPrimaryOverride || undefined,
+        bgSecondaryOverride || undefined
+      ),
+    [activeBgPreset, bgPrimaryOverride, bgSecondaryOverride]
+  );
+
+  const buildBackgroundConfig = (): BackgroundConfig => ({
+    mode: bgMode,
+    preset_id: bgMode === 'auto' ? activeBgPreset.id : bgPresetId,
+    ...(bgMode === 'per_scene' ? { scene_preset_ids: bgScenePresetIds.slice(0, 4) } : {}),
+    primary_color: bgPrimaryOverride || null,
+    secondary_color: bgSecondaryOverride || null,
+    gradient_intensity: Math.round(bgGradientIntensity) / 100,
+    spotlight_position: bgSpotlightPos,
+    bg_blur: Math.round(bgBlur),
+  });
+
+  const handleRandomizeBackground = () => {
+    const pick = BACKGROUND_PRESETS[Math.floor(Math.random() * BACKGROUND_PRESETS.length)];
+    if (bgMode === 'per_scene') {
+      const shuffled = [...BACKGROUND_PRESETS].sort(() => Math.random() - 0.5).slice(0, 4);
+      setBgScenePresetIds(shuffled.map((p) => p.id));
+    } else {
+      setBgMode('manual');
+      setBgPresetId(pick.id);
+    }
+    setBgSpotlightPos(pick.spotlightDefault);
+    setBgBlur(pick.blurDefault);
+    setBgPrimaryOverride('');
+    setBgSecondaryOverride('');
+  };
+
+  const activeMotionStyle = useMemo(() => {
+    if (motionMode === 'auto') {
+      return selectAutoMotionStyle(selectedProduct?.category);
+    }
+    return getMotionStyleById(animationStyle);
+  }, [motionMode, animationStyle, selectedProduct?.category]);
+
+  const authorizedPhotoCount = useMemo(() => {
+    if (!selectedProduct) return 0;
+    const extras = Array.isArray((selectedProduct as { mediaItems?: Array<{ imageRights?: string }> }).mediaItems)
+      ? ((selectedProduct as { mediaItems?: Array<{ imageRights?: string }> }).mediaItems || []).filter((m) =>
+          ['authorized', 'licensed', 'user_owned'].includes(String(m?.imageRights || '').toLowerCase())
+        ).length
+      : 0;
+    if (extras > 0) return extras;
+    return ['authorized', 'licensed', 'user_owned'].includes(selectedProduct.imageRights) && selectedProduct.imageUrl
+      ? 1
+      : 0;
+  }, [selectedProduct]);
+
+  const buildMotionConfig = (): MotionConfig => ({
+    mode: motionMode,
+    style: motionMode === 'auto' ? activeMotionStyle.id : animationStyle,
+    speed: Math.round(motionSpeed * 100) / 100,
+    intensity: Math.round(motionIntensity) / 100,
+  });
+
+  const handleRandomizeMotion = () => {
+    const pick = MOTION_STYLES[Math.floor(Math.random() * MOTION_STYLES.length)];
+    setMotionMode('manual');
+    setAnimationStyle(pick.id);
+  };
+
   // Canvas preview with 15 distinct template compositions, typography, safe guides & rights gating
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1509,10 +1626,12 @@ export function MediaStudioView({
     const contentW = w - margin * 2;
     const verifiedDeal = isVerifiedDeal(selectedProduct);
     const tpl = activeTemplate;
-    const isLight = Boolean(tpl.isLight);
-    const accent = accentOverride || tpl.accent || workspace.brandKit.primaryColor;
-    const textPrimary = tpl.textPrimary;
-    const textMuted = tpl.textMuted;
+    const isLight = activeBgContrast.isLight;
+    const accent = accentOverride || activeBgContrast.accent || workspace.brandKit.primaryColor;
+    const secondaryGlow = activeBgContrast.secondary;
+    const textPrimary = activeBgContrast.textPrimary;
+    const textMuted = activeBgContrast.textMuted;
+    const surfaceTint = activeBgContrast.surfaceTint;
     const effectiveEyebrow =
       tpl.requiresVerifiedDeal && !verifiedDeal
         ? 'FEATURED PRODUCT'
@@ -1527,12 +1646,75 @@ export function MediaStudioView({
           ? '"JetBrains Mono", "Noto Sans Tamil", monospace'
           : '"Plus Jakarta Sans", "Noto Sans Tamil", sans-serif';
 
-    // Background gradient per template palette
-    const bgGrad = ctx.createLinearGradient(0, 0, tpl.layoutType === 'diagonal' ? w : 0, h);
-    bgGrad.addColorStop(0, tpl.bgTop);
-    bgGrad.addColorStop(1, tpl.bgBottom);
+    // Dynamic Cinematic Background Engine base gradient
+    const shiftX = activeSceneIdx % 2 === 0 ? 0 : w * 0.25;
+    const bgGrad = ctx.createLinearGradient(shiftX, 0, tpl.layoutType === 'diagonal' ? w : w - shiftX, h);
+    bgGrad.addColorStop(0, activeBgPreset.bgTop);
+    bgGrad.addColorStop(1, activeBgPreset.bgBottom);
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, w, h);
+
+    // Volumetric radial spotlight controlled by position, intensity & blur
+    const intensity = Math.max(0, Math.min(1, bgGradientIntensity / 100));
+    const blurFactor = 0.65 + (bgBlur / 100) * 0.7;
+    const spotCoords: Record<SpotlightPosition, [number, number]> = {
+      top: [w * 0.5, h * 0.16],
+      center: [w * 0.5, h * 0.44],
+      left: [w * 0.18, h * 0.36],
+      right: [w * 0.82, h * 0.36],
+      bottom: [w * 0.5, h * 0.82],
+    };
+    const [sx, sy] = spotCoords[bgSpotlightPos] || spotCoords.top;
+    const spotRadius = Math.max(w, h) * 0.58 * blurFactor;
+    const spotAlpha = isLight ? 0.18 + intensity * 0.2 : 0.22 + intensity * 0.36;
+    const spotGrad = ctx.createRadialGradient(sx, sy, 20, sx, sy, spotRadius);
+    const hexToRgba = (hex: string, alpha: number) => {
+      const clean = hex.replace('#', '');
+      if (clean.length !== 6) return `rgba(59,130,246,${alpha})`;
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      return `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
+    };
+    spotGrad.addColorStop(0, hexToRgba(accent, spotAlpha));
+    spotGrad.addColorStop(0.55, hexToRgba(secondaryGlow, spotAlpha * 0.35));
+    spotGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = spotGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Secondary opposing ambient lobe for coordinated multi-tone depth
+    const oppGrad = ctx.createRadialGradient(w - sx, h - sy * 0.7, 10, w - sx, h - sy * 0.7, spotRadius * 0.72);
+    oppGrad.addColorStop(0, hexToRgba(secondaryGlow, isLight ? 0.12 * intensity : 0.22 * intensity));
+    oppGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = oppGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle deterministic bokeh particles
+    if (intensity > 0.08) {
+      ctx.save();
+      for (let i = 0; i < 16; i += 1) {
+        const seed = (i + 1) * 97 + activeSceneIdx * 31;
+        const px = ((seed * 53) % 100) / 100 * w;
+        const py = ((seed * 29) % 100) / 100 * h;
+        const pr = 6 + ((seed * 13) % 24) * blurFactor;
+        ctx.fillStyle = i % 2 === 0
+          ? hexToRgba(accent, isLight ? 0.07 * intensity : 0.12 * intensity)
+          : hexToRgba(isLight ? '#FFFFFF' : secondaryGlow, isLight ? 0.16 * intensity : 0.10 * intensity);
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Cinematic edge vignette for dark presets
+    if (!isLight) {
+      const vig = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.34, w / 2, h / 2, Math.max(w, h) * 0.76);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, 'rgba(0,0,0,0.44)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, w, h);
+    }
 
     // Distinct decorative composition geometry per layoutType
     if (tpl.layoutType === 'diagonal') {
@@ -1596,7 +1778,7 @@ export function MediaStudioView({
         : 'Text-only verified layout — no authorized photo attached';
 
     const drawMediaBox = (x: number, y: number, bw: number, bh: number) => {
-      ctx.fillStyle = tpl.surfaceTint;
+      ctx.fillStyle = surfaceTint;
       ctx.fillRect(x, y, bw, bh);
       ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.28)';
       ctx.lineWidth = 2;
@@ -1688,7 +1870,7 @@ export function MediaStudioView({
         const cx = margin + (i % 2) * (cellW + 20);
         const cy = cursorY + 14 + Math.floor(i / 2) * (cellH + 16);
         if (cy + cellH < h - footerReserve - 72) {
-          ctx.fillStyle = tpl.surfaceTint;
+          ctx.fillStyle = surfaceTint;
           ctx.fillRect(cx, cy, cellW, cellH);
           ctx.strokeStyle = `${accent}55`;
           ctx.lineWidth = 1;
@@ -1779,6 +1961,12 @@ export function MediaStudioView({
     selectedProduct,
     format,
     activeTemplate,
+    activeBgPreset,
+    activeBgContrast,
+    bgGradientIntensity,
+    bgSpotlightPos,
+    bgBlur,
+    activeSceneIdx,
     accentOverride,
     ctaLabel,
     showSafeGuides,
@@ -1989,6 +2177,7 @@ export function MediaStudioView({
         format_type: format,
         preset_key: presetKey,
         language,
+        background_config: buildBackgroundConfig(),
       });
       refreshStudioQueries();
       setFeedback({
@@ -2050,7 +2239,9 @@ export function MediaStudioView({
             preset_key: presetKey,
             template_id: presetKey,
             layered_composition: true,
-            renderer_version: 'premium_cinematic_v2',
+            renderer_version: 'premium_motion_v3',
+            background_config: buildBackgroundConfig(),
+            motion_config: buildMotionConfig(),
             ...(animationStyle === 'ugc_handheld' || showUgcDirector
               ? {
                   ugc_spec: {
@@ -2072,6 +2263,7 @@ export function MediaStudioView({
             narration_script: reelScript.trim(),
             duration_target_seconds: 28,
             preset_key: presetKey,
+            background_config: buildBackgroundConfig(),
           };
       const res = await enqueueReelRender(baseUrl, payload);
       refreshStudioQueries();
@@ -2494,6 +2686,235 @@ export function MediaStudioView({
               </div>
             </div>
 
+            {/* Dynamic Cinematic Background Engine */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#071020] p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBgControls((prev) => !prev)}
+                  className="flex items-center gap-2 text-left min-w-0"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      Dynamic Background Engine
+                    </p>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      {activeBgPreset.label} · {activeBgContrast.isLight ? 'Light contrast' : 'Dark contrast'} ·{' '}
+                      {bgMode.replace('_', ' ')}
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRandomizeBackground}
+                  title="Randomize background preset"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 shrink-0"
+                >
+                  <Shuffle className="w-3 h-3" />
+                  Randomize
+                </button>
+              </div>
+
+              {showBgControls && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        ['auto', 'Auto'],
+                        ['manual', 'Manual'],
+                        ['random', 'Random'],
+                        ['per_scene', 'Per Scene'],
+                      ] as const
+                    ).map(([modeKey, modeLabel]) => (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={() => setBgMode(modeKey)}
+                        className={`py-1.5 text-[10px] font-semibold rounded-md border transition-colors ${
+                          bgMode === modeKey
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                        }`}
+                      >
+                        {modeLabel}
+                      </button>
+                    ))}
+                  </div>
+
+                  {bgMode === 'per_scene' ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      {[0, 1, 2, 3].map((sceneIdx) => (
+                        <div key={sceneIdx}>
+                          <label className="block text-[10px] text-slate-500 mb-0.5">
+                            Scene {sceneIdx + 1}
+                          </label>
+                          <select
+                            value={bgScenePresetIds[sceneIdx] || bgPresetId}
+                            onChange={(e) => {
+                              const next = [...bgScenePresetIds];
+                              next[sceneIdx] = e.target.value;
+                              setBgScenePresetIds(next);
+                              setActiveSceneIdx(sceneIdx);
+                            }}
+                            className="w-full px-2 py-1 text-[11px] rounded-md bg-white dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                          >
+                            {BACKGROUND_PRESETS.map((bp) => (
+                              <option key={bp.id} value={bp.id}>
+                                {bp.index}. {bp.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-0.5">
+                      {BACKGROUND_PRESETS.map((bp) => {
+                        const isSelected = activeBgPreset.id === bp.id;
+                        return (
+                          <button
+                            key={bp.id}
+                            type="button"
+                            onClick={() => {
+                              setBgMode('manual');
+                              setBgPresetId(bp.id);
+                              setBgSpotlightPos(bp.spotlightDefault);
+                              setBgBlur(bp.blurDefault);
+                              setBgPrimaryOverride('');
+                              setBgSecondaryOverride('');
+                            }}
+                            className={`text-left rounded-lg border overflow-hidden transition-colors ${
+                              isSelected
+                                ? 'border-blue-500 ring-1 ring-blue-500/40'
+                                : 'border-slate-200 dark:border-slate-800 hover:border-slate-400'
+                            }`}
+                          >
+                            <div
+                              className="h-7 px-1.5 flex items-center justify-between"
+                              style={{
+                                background: `linear-gradient(135deg, ${bp.bgTop}, ${bp.bgBottom})`,
+                              }}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full border border-white/40"
+                                style={{ backgroundColor: bp.primary }}
+                              />
+                              <span
+                                className="text-[8px] font-mono uppercase font-semibold"
+                                style={{ color: bp.isLight ? '#0F172A' : '#E2E8F0' }}
+                              >
+                                {bp.isLight ? 'Light' : 'Dark'}
+                              </span>
+                            </div>
+                            <p className="px-1.5 py-1 text-[10px] font-medium truncate bg-white dark:bg-[#091121] text-slate-700 dark:text-slate-200">
+                              {bp.label}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[10px] text-slate-500">Primary color</label>
+                        {bgPrimaryOverride && (
+                          <button
+                            type="button"
+                            onClick={() => setBgPrimaryOverride('')}
+                            className="text-[9px] text-blue-500 hover:underline"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="color"
+                        value={bgPrimaryOverride || activeBgPreset.primary}
+                        onChange={(e) => setBgPrimaryOverride(e.target.value)}
+                        aria-label="Background primary color"
+                        className="h-7 w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[10px] text-slate-500">Secondary color</label>
+                        {bgSecondaryOverride && (
+                          <button
+                            type="button"
+                            onClick={() => setBgSecondaryOverride('')}
+                            className="text-[9px] text-blue-500 hover:underline"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="color"
+                        value={bgSecondaryOverride || activeBgPreset.secondary}
+                        onChange={(e) => setBgSecondaryOverride(e.target.value)}
+                        aria-label="Background secondary color"
+                        className="h-7 w-full rounded border border-slate-300 dark:border-slate-700 bg-transparent cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500 mb-0.5">
+                        <span>Gradient motion</span>
+                        <span className="font-mono">{bgGradientIntensity}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={bgGradientIntensity}
+                        onChange={(e) => setBgGradientIntensity(Number(e.target.value))}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500 mb-0.5">
+                        <span>Background blur</span>
+                        <span className="font-mono">{bgBlur}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={bgBlur}
+                        onChange={(e) => setBgBlur(Number(e.target.value))}
+                        className="w-full accent-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] text-slate-500 mb-1">Spotlight position</label>
+                    <div className="grid grid-cols-5 gap-1">
+                      {SPOTLIGHT_POSITIONS.map((pos) => (
+                        <button
+                          key={pos}
+                          type="button"
+                          onClick={() => setBgSpotlightPos(pos)}
+                          className={`py-1 text-[10px] capitalize rounded border ${
+                            bgSpotlightPos === pos
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {pos}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-slate-500 mb-1">Language</label>
@@ -2769,19 +3190,149 @@ export function MediaStudioView({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-500 mb-1">Animation style</label>
+                    <label className="block text-xs text-slate-500 mb-1">Active motion preset</label>
                     <select
                       value={animationStyle}
-                      onChange={(e) => setAnimationStyle(e.target.value)}
+                      onChange={(e) => {
+                        setMotionMode('manual');
+                        setAnimationStyle(e.target.value);
+                      }}
                       className="w-full px-3 py-2 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
                     >
-                      {animationStyles.map((a) => (
-                        <option key={a.key} value={a.key}>
-                          {a.label}
+                      {MOTION_STYLES.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.index}. {m.label}
                         </option>
                       ))}
+                      {animationStyles
+                        .filter((a) => a.key === 'ugc_handheld')
+                        .map((a) => (
+                          <option key={a.key} value={a.key}>
+                            {a.label}
+                          </option>
+                        ))}
                     </select>
                   </div>
+                </div>
+
+                {/* Premium Product Motion V3 Controls */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#071020] p-3 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowMotionControls((prev) => !prev)}
+                      className="flex items-center gap-2 text-left min-w-0"
+                    >
+                      <Film className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                          Product Motion V3
+                        </p>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {activeMotionStyle.label} · {motionMode} · {motionSpeed.toFixed(1)}× ·{' '}
+                          {motionIntensity}% · {authorizedPhotoCount > 1 ? `${authorizedPhotoCount} real angles` : authorizedPhotoCount === 1 ? '1 verified photo' : 'No photo attached'}
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRandomizeMotion}
+                      title="Randomize motion style"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      <Shuffle className="w-3 h-3" />
+                      Randomize
+                    </button>
+                  </div>
+
+                  {showMotionControls && (
+                    <div className="space-y-3 pt-1">
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            ['auto', 'Auto by Category'],
+                            ['manual', 'Manual Style'],
+                            ['random', 'Random Daily'],
+                          ] as const
+                        ).map(([modeKey, modeLabel]) => (
+                          <button
+                            key={modeKey}
+                            type="button"
+                            onClick={() => setMotionMode(modeKey)}
+                            className={`py-1.5 text-[10px] font-semibold rounded-md border transition-colors ${
+                              motionMode === modeKey
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                            }`}
+                          >
+                            {modeLabel}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                        {MOTION_STYLES.map((ms) => {
+                          const isSelected = activeMotionStyle.id === ms.id;
+                          return (
+                            <button
+                              key={ms.id}
+                              type="button"
+                              onClick={() => {
+                                setMotionMode('manual');
+                                setAnimationStyle(ms.id);
+                              }}
+                              title={ms.description}
+                              className={`text-left rounded-lg border px-2 py-1.5 transition-colors ${
+                                isSelected
+                                  ? 'border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500/40'
+                                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#091121] hover:border-slate-400'
+                              }`}
+                            >
+                              <p className="text-[10px] font-semibold truncate text-slate-800 dark:text-slate-100">
+                                {ms.index}. {ms.label}
+                              </p>
+                              <p className="text-[9px] text-slate-500 dark:text-slate-400 truncate">
+                                {ms.composition.replace(/_/g, ' ')}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 mb-0.5">
+                            <span>Animation speed</span>
+                            <span className="font-mono font-semibold">{motionSpeed.toFixed(1)}×</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={2.0}
+                            step={0.1}
+                            value={motionSpeed}
+                            onChange={(e) => setMotionSpeed(Number(e.target.value))}
+                            className="w-full accent-emerald-600"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex items-center justify-between text-[10px] text-slate-500 mb-0.5">
+                            <span>Motion intensity</span>
+                            <span className="font-mono font-semibold">{motionIntensity}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={motionIntensity}
+                            onChange={(e) => setMotionIntensity(Number(e.target.value))}
+                            className="w-full accent-emerald-600"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-end gap-2">
@@ -3317,6 +3868,12 @@ export function MediaStudioView({
                               : ''}
                             {job.job_type === 'render_video' && job.payload?.animation_style
                               ? ` · ${String(job.payload.animation_style).replace(/_/g, ' ')}`
+                              : ''}
+                            {Boolean(job.payload?.background_preset_id)
+                              ? ` · bg:${String(job.payload?.background_preset_id).replace(/_/g, ' ')}`
+                              : ''}
+                            {Boolean(job.payload?.multi_angle_count) && Number(job.payload?.multi_angle_count) > 1
+                              ? ` · ${String(job.payload?.multi_angle_count)} angles`
                               : ''}{' '}
                             · Attempt {job.attempt_count}/{job.max_retries} ·{' '}
                             {formatElapsed(job.created_at, job.status === 'completed' || job.status === 'failed' ? job.updated_at : undefined)}

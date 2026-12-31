@@ -18,7 +18,18 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
-RENDERER_VERSION = "premium_cinematic_v2"
+from .motion_engine import (
+    EXTRA_MOTION_STYLES,
+    LEGACY_STYLE_ALIASES,
+    MOTION_RENDERER_VERSION,
+    MOTION_STYLES,
+    build_layer_motion_expr,
+    hud_entrance_overlay_y,
+    normalize_motion_config,
+    resolve_motion_style,
+)
+
+RENDERER_VERSION = MOTION_RENDERER_VERSION
 LEGACY_RENDERER_VERSION = "legacy_flat_v1"
 
 REEL_WIDTH = 1080
@@ -28,35 +39,42 @@ TARGET_MIN_DURATION_SECONDS = 15.0
 TARGET_MAX_DURATION_SECONDS = 25.0
 
 ANIMATION_STYLES: dict[str, dict[str, object]] = {
-    "cinematic_zoom": {
-        "label": "Cinematic Zoom",
-        "description": "Smooth editorial zoom-ins, gentle vertical reveals, and subtle crossfades.",
-        "transitions": ("fade", "fadeblack", "smoothleft", "fade"),
-        "default_transition_sec": 0.48,
+    **{
+        s["id"]: {
+            "label": s["label"],
+            "description": s["description"],
+            "transitions": s["transitions"],
+            "default_transition_sec": s["default_transition_sec"],
+            "recommended_categories": s["recommended_categories"],
+            "composition": s["composition"],
+            "index": s["index"],
+        }
+        for s in MOTION_STYLES
     },
-    "parallax_drift": {
-        "label": "Parallax Drift",
-        "description": "Multi-directional diagonal depth drift across hero product frames and spec cards.",
-        "transitions": ("smoothleft", "smoothup", "smoothright", "fade"),
-        "default_transition_sec": 0.52,
+    **{
+        k: {
+            "label": v["label"],
+            "description": v["description"],
+            "transitions": v["transitions"],
+            "default_transition_sec": v["default_transition_sec"],
+            "recommended_categories": v["recommended_categories"],
+            "composition": v["composition"],
+            "index": v["index"],
+        }
+        for k, v in EXTRA_MOTION_STYLES.items()
     },
-    "dynamic_slide": {
-        "label": "Dynamic Slide",
-        "description": "Crisp beat-snapped slide and push transitions built for energetic tech launches.",
-        "transitions": ("slideleft", "slideup", "smoothleft", "fadeblack"),
-        "default_transition_sec": 0.38,
-    },
-    "minimal_luxury": {
-        "label": "Minimal Luxury",
-        "description": "Ultra-calm slow breathing zoom with silky dissolve transitions.",
-        "transitions": ("fade", "fade", "fade", "fade"),
-        "default_transition_sec": 0.65,
-    },
-    "ugc_handheld": {
-        "label": "UGC Handheld Smartphone",
-        "description": "Subtle smartphone front-camera handheld motion, close-up detail zooms, and smooth beat-synced 4-scene cuts.",
-        "transitions": ("fade", "smoothleft", "smoothright", "fade"),
-        "default_transition_sec": 0.42,
+    # Backward-compatible aliases for legacy queued jobs and callers
+    **{
+        alias: {
+            "label": resolve_motion_style(target)["label"],
+            "description": resolve_motion_style(target)["description"],
+            "transitions": resolve_motion_style(target)["transitions"],
+            "default_transition_sec": resolve_motion_style(target)["default_transition_sec"],
+            "recommended_categories": resolve_motion_style(target)["recommended_categories"],
+            "composition": resolve_motion_style(target)["composition"],
+            "alias_of": target,
+        }
+        for alias, target in LEGACY_STYLE_ALIASES.items()
     },
 }
 
@@ -762,19 +780,27 @@ def build_cinematic_layered_ffmpeg_cmd(
     animation_style: str = "cinematic_zoom",
     music_volume: float = 0.75,
     enable_transitions: bool = True,
+    motion_config: dict | None = None,
 ) -> list[str]:
-    """Build the FFmpeg command for Premium Cinematic V2 layered RGBA compositing.
+    """Build the FFmpeg command for Premium Product Motion V3 layered RGBA compositing.
 
-    Uses independent opposite-direction background motion, stronger foreground hero zoom/float,
-    animated RGBA HUD alpha entrance fade-ins, and compatible xfade (or concat fallback) with
-    exact duration and music fade-in/fade-out.
+    Independently animates:
+      - Background ([bg{i}]): offset drift + Dynamic Background Engine blur/hue/vignette
+      - Shadow ([shd{i}]): optional independent cast shadow/rim glow plane drifting opposite
+      - Subject ([subj{i}]): pure authorized product cutout/frame (zero hue/blur/stretch)
+      - HUD ([hud{i}]): animated typography, feature cards & verified counters (slide-in + alpha fade)
     """
     n_scenes = len(scene_layers)
     if n_scenes == 0:
         raise ValueError("At least one scene layer specification is required.")
 
-    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
-    default_trans = float(ANIMATION_STYLES[style_key]["default_transition_sec"])  # type: ignore[arg-type]
+    norm_motion = normalize_motion_config(motion_config) if motion_config else {"mode": "manual", "style": None, "speed": 1.0, "intensity": 0.75}
+    raw_style = norm_motion.get("style") or animation_style or "cinematic_zoom"
+    resolved_style = resolve_motion_style(str(raw_style))
+    style_key = str(resolved_style["id"])
+    motion_speed = float(norm_motion["speed"])
+    motion_intensity = float(norm_motion["intensity"])
+    default_trans = float(resolved_style["default_transition_sec"])
     safe_dur = max(5.0, float(total_duration))
 
     durations, eff_trans, _ = compute_showcase_scene_timings(
@@ -793,52 +819,130 @@ def build_cinematic_layered_ffmpeg_cmd(
         )
 
     cmd: list[str] = [ffmpeg_bin, "-y"]
+    input_cursor = 0
+    scene_input_indices: list[tuple[int, int, int, int | None]] = []
     for s in scene_layers:
+        bg_i = input_cursor
         cmd.extend(["-i", str(s["bg_path"])])
-        cmd.extend(["-i", str(s["subject_path"])])
-        cmd.extend(["-i", str(s["hud_path"])])
+        input_cursor += 1
 
-    audio_idx = n_scenes * 3
+        subj_i = input_cursor
+        cmd.extend(["-i", str(s["subject_path"])])
+        input_cursor += 1
+
+        hud_i = input_cursor
+        cmd.extend(["-i", str(s["hud_path"])])
+        input_cursor += 1
+
+        shd_path = s.get("shadow_path") if isinstance(s, dict) else None
+        if shd_path:
+            shd_i: int | None = input_cursor
+            cmd.extend(["-i", str(shd_path)])
+            input_cursor += 1
+        else:
+            shd_i = None
+
+        scene_input_indices.append((bg_i, subj_i, hud_i, shd_i))
+
+    audio_idx = input_cursor
     cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
 
     filter_parts: list[str] = []
     for idx in range(n_scenes):
         dur = durations[idx]
         frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
-        bg_i = idx * 3
-        subj_i = idx * 3 + 1
-        hud_i = idx * 3 + 2
+        bg_i, subj_i, hud_i, shd_i = scene_input_indices[idx]
+        bg_spec = scene_layers[idx].get("bg_spec") if isinstance(scene_layers[idx], dict) else None
 
-        # Background drifts using an offset phase/direction for parallax separation
-        bg_motion = _motion_expr_for_scene(idx + 2, frames, animation_style=style_key)
+        # 1. Background layer: offset drift + Dynamic Background Engine lighting/blur/spotlight
+        bg_motion = build_layer_motion_expr(
+            layer="bg",
+            scene_idx=idx,
+            frames=frames,
+            style_id=style_key,
+            speed=motion_speed,
+            intensity=motion_intensity,
+        )
+        bg_extra: list[str] = []
+        if isinstance(bg_spec, dict):
+            bg_int = max(0.0, min(1.0, float(bg_spec.get("gradient_intensity", 0.75))))
+            blur_val = max(0, min(100, int(bg_spec.get("bg_blur", 0))))
+            spot_pos = str(bg_spec.get("spotlight_position") or "top")
+            if blur_val >= 8:
+                sigma = round((blur_val / 100.0) * 8.0, 2)
+                bg_extra.append(f"gblur=sigma={sigma:.2f}")
+            if bg_int >= 0.15:
+                hue_deg = round(3.0 + bg_int * 10.0, 2)
+                sat_amp = round(0.04 + bg_int * 0.10, 3)
+                bg_extra.append(
+                    f"hue=h='{hue_deg}*sin(2*PI*t/6.0)':s='1+{sat_amp}*sin(2*PI*t/4.5)'"
+                )
+            spot_anchors = {
+                "top": ("w/2", "h*0.24"),
+                "center": ("w/2", "h*0.46"),
+                "left": ("w*0.24", "h*0.38"),
+                "right": ("w*0.76", "h*0.38"),
+                "bottom": ("w/2", "h*0.76"),
+            }
+            vx, vy = spot_anchors.get(spot_pos, ("w/2", "h*0.24"))
+            if not bg_spec.get("is_light", False):
+                bg_extra.append(f"vignette=angle=PI/5:x0={vx}:y0={vy}")
+        extra_chain = ("," + ",".join(bg_extra)) if bg_extra else ""
         filter_parts.append(
             f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
-            f"crop=1240:2204,{bg_motion},setsar=1,format=rgba[bg{idx}]"
+            f"crop=1240:2204,{bg_motion}{extra_chain},setsar=1,format=rgba[bg{idx}]"
         )
 
-        # Product hero cutout / framed authorized photo moves independently with zoom + float
-        subj_motion = _subject_motion_expr_for_scene(idx, frames, animation_style=style_key)
+        # 2. Optional independent shadow/rim layer (opposite drift & breathing depth)
+        base_lbl = f"bg{idx}"
+        if shd_i is not None:
+            shd_motion = build_layer_motion_expr(
+                layer="shadow",
+                scene_idx=idx,
+                frames=frames,
+                style_id=style_key,
+                speed=motion_speed,
+                intensity=motion_intensity,
+            )
+            filter_parts.append(
+                f"[{shd_i}:v]scale=1080:1920,"
+                f"{shd_motion},setsar=1,format=rgba[shd{idx}]"
+            )
+            filter_parts.append(f"[{base_lbl}][shd{idx}]overlay=format=auto[bsh{idx}]")
+            base_lbl = f"bsh{idx}"
+
+        # 3. Product hero cutout / framed authorized photo (zero blur/hue/vignette, exact aspect ratio)
+        subj_motion = build_layer_motion_expr(
+            layer="subject",
+            scene_idx=idx,
+            frames=frames,
+            style_id=style_key,
+            speed=motion_speed,
+            intensity=motion_intensity,
+        )
         filter_parts.append(
             f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
             f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
         )
+        filter_parts.append(f"[{base_lbl}][subj{idx}]overlay=format=auto[bs{idx}]")
 
-        # HUD overlay animates smoothly into view via RGBA alpha fade (exact 1080x1920, no distortion)
-        hud_fade_dur = round(min(0.45, max(0.18, dur * 0.14)), 2)
+        # 4. HUD text, animated feature cards & verified counters (independent slide-up + alpha fade)
+        hud_fade_dur = round(min(0.50, max(0.18, (dur * 0.16) / max(0.5, motion_speed))), 2)
+        hud_y_expr = hud_entrance_overlay_y(dur, speed=motion_speed, intensity=motion_intensity)
         filter_parts.append(
             f"[{hud_i}:v]scale=1080:1920,"
             f"setsar=1,format=rgba,fade=t=in:st=0:d={hud_fade_dur:.2f}:alpha=1[hud{idx}]"
         )
-
-        filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
-        filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p[sc{idx}]")
+        filter_parts.append(
+            f"[bs{idx}][hud{idx}]overlay=x=0:y='{hud_y_expr}':eval=frame:format=auto,format=yuv420p[sc{idx}]"
+        )
 
     if n_scenes == 1:
         merged_label = "sc0"
     elif use_xf:
         prev = "sc0"
         cum_offset = durations[0] - eff_trans
-        transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])  # type: ignore[arg-type]
+        transitions = tuple(resolved_style["transitions"])
         for idx in range(1, n_scenes):
             trans_name = transitions[(idx - 1) % len(transitions)]
             out_lbl = f"xf{idx}"
@@ -892,8 +996,9 @@ def render_cinematic_layered_reel(
     bpm: int = 120,
     animation_style: str = "cinematic_zoom",
     music_volume: float = 0.75,
+    motion_config: dict | None = None,
 ) -> dict:
-    """Render a Premium Cinematic V2 commercial using independent RGBA layers (bg, subject, hud)."""
+    """Render a Premium Product Motion V3 commercial using independent RGBA layers."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found on PATH.")
@@ -904,7 +1009,10 @@ def render_cinematic_layered_reel(
     if n_scenes == 0:
         raise ValueError("At least one scene layer specification is required.")
 
-    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    norm_motion = normalize_motion_config(motion_config) if motion_config else {"mode": "manual", "style": None, "speed": 1.0, "intensity": 0.75}
+    raw_style = norm_motion.get("style") or animation_style or "cinematic_zoom"
+    resolved_style = resolve_motion_style(str(raw_style))
+    style_key = str(resolved_style["id"])
     used_transitions = n_scenes > 1
     ffmpeg_ver = get_ffmpeg_version(ffmpeg)
     git_sha = get_git_commit_sha()
@@ -919,6 +1027,7 @@ def render_cinematic_layered_reel(
         animation_style=style_key,
         music_volume=music_volume,
         enable_transitions=used_transitions,
+        motion_config=norm_motion,
     )
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0 and used_transitions:
@@ -933,6 +1042,7 @@ def render_cinematic_layered_reel(
             animation_style=style_key,
             music_volume=music_volume,
             enable_transitions=False,
+            motion_config=norm_motion,
         )
         res = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=360)
 
@@ -947,18 +1057,23 @@ def render_cinematic_layered_reel(
         total_duration=total_duration,
         scene_count=n_scenes,
         bpm=bpm,
-        transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]) if used_transitions else 0.0,
+        transition_duration=float(resolved_style["default_transition_sec"]) if used_transitions else 0.0,
     )
     probe = probe_video(out)
     dur = float(probe.get("duration_seconds") or 0)
     probe["scene_count"] = n_scenes
     probe["animation_style"] = style_key
+    probe["motion_style"] = style_key
+    probe["motion_speed"] = norm_motion["speed"]
+    probe["motion_intensity"] = norm_motion["intensity"]
+    probe["motion_mode"] = norm_motion["mode"]
     probe["beat_synced"] = used_transitions
     probe["beat_cut_points"] = beat_cuts
     probe["bpm"] = bpm
     probe["music_only"] = True
     probe["subtitles_burned"] = False
     probe["layered_cinematic"] = True
+    probe["independent_shadow_layer"] = any(isinstance(s, dict) and bool(s.get("shadow_path")) for s in scene_layers)
     probe["renderer_version"] = RENDERER_VERSION
     probe["ffmpeg_version"] = ffmpeg_ver
     probe["git_commit_sha"] = git_sha

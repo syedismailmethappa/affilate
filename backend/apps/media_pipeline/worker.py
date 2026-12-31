@@ -409,6 +409,12 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
 
         _update_progress(str(job.id), worker_id, 45, "rendering_image")
         verified_deal = _is_verified_deal(product)
+        bg_config = payload.get("background_config") if isinstance(payload.get("background_config"), dict) else None
+        recent_bg_ids = [
+            str((a.codec_info or {}).get("background_preset_id") or "")
+            for a in MediaAsset.objects.filter(workspace=job.workspace, asset_type=MediaAsset.AssetType.IMAGE).order_by("-created_at")[:8]
+            if (a.codec_info or {}).get("background_preset_id")
+        ]
         render_info = render_promotional_graphic(
             output_path=out_png,
             format_type=format_type,
@@ -429,12 +435,15 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
             is_verified_deal=verified_deal,
             language=language,
             category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+            background_config=bg_config,
+            recent_background_ids=recent_bg_ids,
         )
 
         _update_progress(str(job.id), worker_id, 75, "uploading_cloudinary")
         folder = f"affiliatepilot/{job.workspace.slug}/images"
         upload_res = upload_media_asset(out_png, resource_type="image", folder=folder)
 
+    bg_meta = render_info.get("background_engine") or {}
     asset = MediaAsset.objects.create(
         workspace=job.workspace,
         product=product,
@@ -453,6 +462,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
             "font_diagnostics": render_info.get("font_diagnostics"),
             "header_label": render_info["header_label"],
             "is_verified_deal": render_info["is_verified_deal"],
+            **({"background_preset_id": bg_meta.get("preset_id"), "background_preset_label": bg_meta.get("preset_label"), "background_mode": bg_meta.get("mode"), "background_engine": bg_meta} if bg_meta else {}),
         },
         used_text_only_fallback=render_info["used_text_only_fallback"],
         verified_by_ffprobe=False,
@@ -475,6 +485,7 @@ def execute_image_render_job(job, worker_id: str) -> dict[str, Any]:
         "width": asset.width,
         "height": asset.height,
         "used_text_only_fallback": asset.used_text_only_fallback,
+        **({"background_preset_id": bg_meta.get("preset_id"), "background_preset_label": bg_meta.get("preset_label")} if bg_meta else {}),
         "execution_seconds": elapsed,
     }
 
@@ -580,6 +591,22 @@ def execute_video_render(
             _update_progress(job_id_str, worker_id, 15, "downloading_media")
             
             image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
+            authorized_image_paths: list[Path] = []
+            if image_path:
+                authorized_image_paths.append(image_path)
+            # Support real multi-angle shots when additional authorized product photos exist
+            if media_item and hasattr(product, "media_items"):
+                for extra_mi in product.media_items.all().order_by("created_at"):
+                    if len(authorized_image_paths) >= 4:
+                        break
+                    if str(getattr(extra_mi, "id", "")) == str(getattr(media_item, "id", "")):
+                        continue
+                    extra_rights = str(getattr(extra_mi, "rights_status", "") or "").lower()
+                    extra_url = str(getattr(extra_mi, "image_url", "") or "").strip()
+                    if extra_rights in ("authorized", "licensed", "user_owned") and extra_url:
+                        dl = _download_authorized_image(extra_url, tmp)
+                        if dl and dl not in authorized_image_paths:
+                            authorized_image_paths.append(dl)
             closeup_path = None
             shadow_path = None
             if image_path and getattr(media_item, "allow_modification", False):
@@ -589,7 +616,10 @@ def execute_video_render(
                     closeup_path = Path(derivatives["closeup_path"]) if derivatives.get("closeup_path") else image_path
                     shadow_path = Path(derivatives["shadow_path"]) if derivatives.get("shadow_path") else None
                     if derivatives.get("cutout_path"):
-                        image_path = Path(derivatives["cutout_path"])
+                        cutout_p = Path(derivatives["cutout_path"])
+                        image_path = cutout_p
+                        if authorized_image_paths:
+                            authorized_image_paths[0] = cutout_p
                 except Exception as exc:
                     logger.warning("worker.media.derivatives_failed detail=%s", exc)
 
@@ -686,10 +716,55 @@ def execute_video_render(
                 mp4_path = tmp / f"reel_{project.id}_{render_run_id}.mp4"
                 if use_cinematic_layers:
                     _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
+                    from apps.media_pipeline.motion_engine import (
+                        normalize_motion_config,
+                        resolve_motion_style,
+                        select_motion_style,
+                    )
+
                     resolved_tpl = resolve_cinematic_template(
                         str(payload.get("template_id") or preset_key or "cinematic_tech_reveal")
                     )
                     template_id = str(resolved_tpl["id"])
+                    bg_config = payload.get("background_config") if isinstance(payload.get("background_config"), dict) else None
+                    recent_videos_qs = list(
+                        MediaAsset.objects.filter(workspace=workspace, asset_type=MediaAsset.AssetType.VIDEO).order_by("-created_at")[:10]
+                    )
+                    recent_bg_ids = [
+                        str((v.codec_info or {}).get("background_preset_id") or "")
+                        for v in recent_videos_qs
+                        if (v.codec_info or {}).get("background_preset_id")
+                    ]
+                    recent_motion_ids = [
+                        str((v.codec_info or {}).get("motion_style") or (v.codec_info or {}).get("animation_style") or "")
+                        for v in recent_videos_qs
+                        if (v.codec_info or {}).get("motion_style") or (v.codec_info or {}).get("animation_style")
+                    ]
+                    raw_motion_cfg = payload.get("motion_config") if isinstance(payload.get("motion_config"), dict) else None
+                    motion_cfg = normalize_motion_config(raw_motion_cfg) if raw_motion_cfg else {
+                        "mode": "manual",
+                        "style": animation_style,
+                        "speed": 1.0,
+                        "intensity": 0.75,
+                    }
+                    if motion_cfg["mode"] == "auto":
+                        picked_motion = select_motion_style(
+                            category=product.category,
+                            recent_styles=recent_motion_ids[:8],
+                        )
+                        motion_style_id = str(picked_motion["id"])
+                    elif motion_cfg["mode"] == "random":
+                        picked_motion = select_motion_style(
+                            category=product.category,
+                            recent_styles=recent_motion_ids[:8],
+                            randomize=True,
+                        )
+                        motion_style_id = str(picked_motion["id"])
+                    else:
+                        motion_style_id = str(resolve_motion_style(motion_cfg.get("style") or animation_style)["id"])
+                    motion_cfg["style"] = motion_style_id
+                    animation_style = motion_style_id
+
                     storyboard = render_cinematic_storyboard_layers(
                         output_dir=tmp / f"cinematic_layers_{render_run_id}",
                         template_id=template_id,
@@ -698,11 +773,13 @@ def execute_video_render(
                         price_text=product.public_price_display,
                         original_price_text=_verified_original_price_text(product),
                         disclosure=disclosure,
-                        has_media_rights=bool(image_path is not None),
+                        has_media_rights=bool(image_path is not None or authorized_image_paths),
                         block_without_rights=bool(workspace.block_render_without_media_rights),
                         product_image_path=image_path,
                         product_closeup_path=closeup_path,
                         product_shadow_path=shadow_path,
+                        product_image_paths=authorized_image_paths,
+                        motion_style=motion_style_id,
                         font_path=_resolve_worker_font_path("ta"),
                         brand_name=brand["store_name"],
                         brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
@@ -713,6 +790,8 @@ def execute_video_render(
                         language=language,
                         category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
                         scene_overrides=payload.get("scene_overrides"),
+                        background_config=bg_config,
+                        recent_background_ids=recent_bg_ids,
                     )
 
                     _update_progress(job_id_str, worker_id, 72, "rendering_layered_video")
@@ -722,13 +801,24 @@ def execute_video_render(
                         output_mp4_path=mp4_path,
                         total_duration=target_duration,
                         bpm=int(selected_track.get("bpm") or 120),
-                        animation_style=animation_style,
+                        animation_style=motion_style_id,
                         music_volume=music_volume,
+                        motion_config=motion_cfg,
                     )
                     renderer_version = str(storyboard.get("renderer_version") or CINEMATIC_RENDERER_VERSION)
                     template_label = str(storyboard.get("template_label") or resolved_tpl.get("label") or "")
                     template_geometry = str(storyboard.get("template_geometry") or resolved_tpl.get("geometry") or "")
                     layer_hashes = storyboard.get("layer_hashes") or {}
+                    bg_engine_meta = storyboard.get("background_engine") or {}
+                    motion_engine_meta = {
+                        "motion_style": motion_style_id,
+                        "motion_mode": motion_cfg["mode"],
+                        "motion_speed": motion_cfg["speed"],
+                        "motion_intensity": motion_cfg["intensity"],
+                        "motion_composition": storyboard.get("motion_composition"),
+                        "multi_angle_count": storyboard.get("multi_angle_count", len(authorized_image_paths)),
+                        "verified_counters_count": storyboard.get("verified_counters_count", 0),
+                    }
                 else:
                     _update_progress(job_id_str, worker_id, 50, "rendering_storyboard_frames")
                     storyboard = render_tech_showcase_frames(
@@ -760,6 +850,8 @@ def execute_video_render(
                     template_label = ""
                     template_geometry = ""
                     layer_hashes = {}
+                    bg_engine_meta = {}
+                    motion_engine_meta = {}
 
                 srt_text = ""
                 ass_text = ""
@@ -775,6 +867,7 @@ def execute_video_render(
                     "music_volume": music_volume,
                     "bpm": selected_track.get("bpm"),
                     "animation_style": animation_style,
+                    **motion_engine_meta,
                     "renderer_version": probe.get("renderer_version") or renderer_version,
                     "template_id": storyboard.get("template_id"),
                     "template_label": template_label,
@@ -786,6 +879,22 @@ def execute_video_render(
                     "git_commit_sha": probe.get("git_commit_sha") or git_commit_sha,
                     "render_run_id": render_run_id,
                     "layer_hashes": layer_hashes,
+                    **(
+                        {
+                            "background_preset_id": bg_engine_meta.get("preset_id"),
+                            "background_preset_label": bg_engine_meta.get("preset_label"),
+                            "background_mode": bg_engine_meta.get("mode"),
+                            "background_primary_color": bg_engine_meta.get("primary_color"),
+                            "background_secondary_color": bg_engine_meta.get("secondary_color"),
+                            "background_gradient_intensity": bg_engine_meta.get("gradient_intensity"),
+                            "background_spotlight_position": bg_engine_meta.get("spotlight_position"),
+                            "background_blur": bg_engine_meta.get("bg_blur"),
+                            "background_is_light": bg_engine_meta.get("is_light"),
+                            "scene_background_ids": bg_engine_meta.get("scene_background_ids"),
+                        }
+                        if bg_engine_meta
+                        else {}
+                    ),
                     "structure": storyboard.get("structure"),
                     **(
                         {"ugc_prompt_spec": payload["ugc_prompt_spec"]}
@@ -934,10 +1043,20 @@ def execute_video_render(
             "music_track_id": extra_codec_info.get("music_track_id"),
             "music_track_title": extra_codec_info.get("music_track_title"),
             "animation_style": extra_codec_info.get("animation_style"),
+            "motion_style": extra_codec_info.get("motion_style"),
+            "motion_mode": extra_codec_info.get("motion_mode"),
+            "motion_speed": extra_codec_info.get("motion_speed"),
+            "motion_intensity": extra_codec_info.get("motion_intensity"),
+            "multi_angle_count": extra_codec_info.get("multi_angle_count"),
+            "verified_counters_count": extra_codec_info.get("verified_counters_count"),
             "ffmpeg_version": extra_codec_info.get("ffmpeg_version"),
             "git_commit_sha": extra_codec_info.get("git_commit_sha"),
             "render_run_id": extra_codec_info.get("render_run_id"),
             "layer_hashes": extra_codec_info.get("layer_hashes"),
+            "background_preset_id": extra_codec_info.get("background_preset_id"),
+            "background_preset_label": extra_codec_info.get("background_preset_label"),
+            "background_mode": extra_codec_info.get("background_mode"),
+            "scene_background_ids": extra_codec_info.get("scene_background_ids"),
             "execution_seconds": elapsed,
         }
     except Exception as exc:

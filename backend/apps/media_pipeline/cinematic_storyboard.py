@@ -37,9 +37,19 @@ from .image_renderer import (
     get_font_diagnostics,
     wrap_mixed_text,
 )
+from .background_engine import (
+    render_dynamic_background_plate,
+    resolve_scene_backgrounds,
+)
+from .motion_engine import (
+    MOTION_RENDERER_VERSION,
+    assign_real_multi_angle_paths,
+    extract_verified_counters,
+    resolve_motion_style,
+)
 from .templates_library import resolve_cinematic_template
 
-RENDERER_VERSION = "premium_cinematic_v2"
+RENDERER_VERSION = MOTION_RENDERER_VERSION
 
 REEL_W = 1080
 REEL_H = 1920
@@ -118,6 +128,7 @@ def _draw_template_background_plate(
     secondary_hex: str,
     bg_hex: str,
     scene_idx: int,
+    bg_spec: dict[str, Any] | None = None,
 ) -> Image.Image:
     """Render genuinely distinct per-scene architectural lighting & backdrop plates at 1240x2204.
 
@@ -128,31 +139,37 @@ def _draw_template_background_plate(
       - Scene 3 (CTA):          Converging commercial launch rays + deep radial hero halo + stage bar
     """
     geom = template["geometry"]
-    is_light = bool(template.get("is_light"))
-    acc = _hex_to_rgb(accent_hex, (59, 130, 246))
-    sec = _hex_to_rgb(secondary_hex, (16, 185, 129))
+    is_light = bool(bg_spec["is_light"]) if bg_spec else bool(template.get("is_light"))
+    eff_accent = bg_spec["primary"] if bg_spec else accent_hex
+    eff_secondary = bg_spec["secondary"] if bg_spec else secondary_hex
+    acc = _hex_to_rgb(eff_accent, (59, 130, 246))
+    sec = _hex_to_rgb(eff_secondary, (16, 185, 129))
 
-    # Vary gradient color balance noticeably across scenes while staying cohesive with brand/template
-    if is_light:
-        scene_stops = [
-            ("#FFFFFF", "#E2E8F0"),
-            ("#F1F5F9", "#DBEAFE"),
-            ("#ECFEFF", "#E2E8F0"),
-            ("#F8FAFC", "#CBD5E1"),
-        ]
-        bg_top, bg_bot = scene_stops[scene_idx % 4]
+    if bg_spec:
+        plate = render_dynamic_background_plate(
+            BG_W, BG_H, bg_spec, scene_idx=scene_idx, include_particles=True
+        ).convert("RGBA")
     else:
-        base_top = bg_hex
-        base_bot = template["bg_bottom"]
-        scene_stops = [
-            (_shift_hex(base_top, 0.85), _blend_hex(base_bot, accent_hex, 0.24)),
-            (_blend_hex(base_top, accent_hex, 0.22), _shift_hex(base_bot, 0.90)),
-            (_blend_hex(base_top, secondary_hex, 0.20), _blend_hex(base_bot, "#060D1A", 0.35)),
-            (_blend_hex(base_top, accent_hex, 0.16), _blend_hex(base_bot, secondary_hex, 0.28)),
-        ]
-        bg_top, bg_bot = scene_stops[scene_idx % 4]
-
-    plate = _create_premium_backdrop(BG_W, BG_H, bg_top, bg_bot, accent_hex, secondary_hex).convert("RGBA")
+        # Vary gradient color balance noticeably across scenes while staying cohesive with brand/template
+        if is_light:
+            scene_stops = [
+                ("#FFFFFF", "#E2E8F0"),
+                ("#F1F5F9", "#DBEAFE"),
+                ("#ECFEFF", "#E2E8F0"),
+                ("#F8FAFC", "#CBD5E1"),
+            ]
+            bg_top, bg_bot = scene_stops[scene_idx % 4]
+        else:
+            base_top = bg_hex
+            base_bot = template["bg_bottom"]
+            scene_stops = [
+                (_shift_hex(base_top, 0.85), _blend_hex(base_bot, eff_accent, 0.24)),
+                (_blend_hex(base_top, eff_accent, 0.22), _shift_hex(base_bot, 0.90)),
+                (_blend_hex(base_top, eff_secondary, 0.20), _blend_hex(base_bot, "#060D1A", 0.35)),
+                (_blend_hex(base_top, eff_accent, 0.16), _blend_hex(base_bot, eff_secondary, 0.28)),
+            ]
+            bg_top, bg_bot = scene_stops[scene_idx % 4]
+        plate = _create_premium_backdrop(BG_W, BG_H, bg_top, bg_bot, eff_accent, eff_secondary).convert("RGBA")
 
     # Sharp architectural graphics layer (not heavily blurred, so scenes read crisp & distinct)
     sharp = Image.new("RGBA", (BG_W, BG_H), (0, 0, 0, 0))
@@ -245,7 +262,7 @@ def _draw_template_background_plate(
     return combined.convert("RGBA")
 
 
-def _prepare_subject_layer(
+def _prepare_subject_and_shadow_layers(
     *,
     image_path: Path | None,
     shadow_path: Path | None,
@@ -254,11 +271,13 @@ def _prepare_subject_layer(
     accent_hex: str,
     secondary_hex: str,
     scene_idx: int = 0,
-) -> Image.Image:
-    """Create high-impact transparent 1080x1920 product hero layer with rim light & realistic shadows."""
-    layer = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
+    composition: str = "editorial_hero",
+) -> tuple[Image.Image, Image.Image]:
+    """Return independent (subject_layer, shadow_layer) at 1080x1920 preserving product colors & aspect."""
+    subj_layer = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
+    shd_layer = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     if not image_path or not image_path.exists():
-        return layer
+        return subj_layer, shd_layer
 
     x0, y0, x1, y1 = target_box
     bw = max(64, x1 - x0)
@@ -266,84 +285,130 @@ def _prepare_subject_layer(
     is_light = bool(template.get("is_light"))
     acc_rgb = _hex_to_rgb(accent_hex, (59, 130, 246))
     sec_rgb = _hex_to_rgb(secondary_hex, (16, 185, 129))
+    dramatic_shadow = composition == "shadow_theatre"
 
     with Image.open(image_path) as raw:
         subj = raw.convert("RGBA")
 
     has_alpha = subj.getchannel("A").getextrema()[0] < 245
-    # Fill target zone prominently (96% fit) without distorting product proportions
-    ratio = min((bw * 0.96) / max(1, subj.width), (bh * 0.96) / max(1, subj.height))
+    fit_ratio = 0.88 if composition in ("reflection_floor", "pedestal_stage") else 0.96
+    ratio = min((bw * fit_ratio) / max(1, subj.width), (bh * fit_ratio) / max(1, subj.height))
     nw = max(1, int(round(subj.width * ratio)))
     nh = max(1, int(round(subj.height * ratio)))
     resized = subj.resize((nw, nh), Image.Resampling.LANCZOS)
 
     px = x0 + (bw - nw) // 2
-    py = y0 + (bh - nh) // 2
+    py = y0 + (bh - nh) // 2 - (24 if composition in ("reflection_floor", "pedestal_stage") else 0)
+
+    # Luxury Pedestal illuminated studio plinth strictly on shadow/stage layer (never alters product)
+    if composition == "pedestal_stage":
+        pl_d = ImageDraw.Draw(shd_layer)
+        pl_w = int(min(REEL_W - 140, max(nw * 1.12, 420)))
+        pl_h = 46
+        pl_x0 = px + (nw - pl_w) // 2
+        pl_y0 = min(REEL_H - 220, py + nh - 8)
+        pl_d.ellipse(
+            [pl_x0, pl_y0, pl_x0 + pl_w, pl_y0 + pl_h],
+            fill=(255, 255, 255, 68) if is_light else (*acc_rgb, 84),
+            outline=(*sec_rgb, 185),
+            width=3,
+        )
+        pl_d.ellipse(
+            [pl_x0 + 26, pl_y0 + 10, pl_x0 + pl_w - 26, pl_y0 + pl_h - 8],
+            fill=(0, 0, 0, 90 if is_light else 150),
+        )
 
     if has_alpha:
-        # 1. Soft colored rim backlight behind transparent product cutout for commercial pop
         rim = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
         rim_d = ImageDraw.Draw(rim)
         pad_r = 28
         rim_color = sec_rgb if scene_idx % 2 == 1 else acc_rgb
         rim_d.ellipse(
             [px - pad_r, py - pad_r // 2, px + nw + pad_r, py + nh + pad_r // 2],
-            fill=(*rim_color, 72 if not is_light else 36),
+            fill=(*rim_color, 76 if not is_light else 38),
         )
-        # Soft elliptical studio contact shadow directly under product base
-        sh_w = int(nw * 0.78)
-        sh_h = max(24, min(68, int(nh * 0.10)))
-        sh_x0 = px + (nw - sh_w) // 2
+        sh_w = int(nw * (0.92 if dramatic_shadow else 0.78))
+        sh_h = max(24, min(86 if dramatic_shadow else 68, int(nh * 0.11)))
+        sh_x0 = px + (nw - sh_w) // 2 + (18 if dramatic_shadow else 0)
         sh_y0 = min(REEL_H - 12, py + nh - sh_h // 3)
-        rim_d.ellipse([sh_x0, sh_y0, sh_x0 + sh_w, sh_y0 + sh_h], fill=(0, 0, 0, 145 if not is_light else 95))
-        rim = rim.filter(ImageFilter.GaussianBlur(radius=28))
-        layer = Image.alpha_composite(layer, rim)
+        rim_d.ellipse(
+            [sh_x0, sh_y0, sh_x0 + sh_w, sh_y0 + sh_h],
+            fill=(0, 0, 0, 195 if dramatic_shadow else (145 if not is_light else 95)),
+        )
+        rim = rim.filter(ImageFilter.GaussianBlur(radius=30))
+        shd_layer = Image.alpha_composite(shd_layer, rim)
 
-        # 2. Silhouette drop shadow
         if shadow_path and shadow_path.exists():
             with Image.open(shadow_path) as sh_raw:
                 sh_res = sh_raw.convert("RGBA").resize((nw, nh), Image.Resampling.LANCZOS)
-                layer.paste(sh_res, (px + 4, py + 24), sh_res)
+                shd_layer.paste(sh_res, (px + (26 if dramatic_shadow else 6), py + (28 if dramatic_shadow else 22)), sh_res)
         else:
-            sh_mask = resized.getchannel("A").filter(ImageFilter.GaussianBlur(radius=20))
-            sh_fill = Image.new("RGBA", (nw, nh), (0, 0, 0, 130))
-            layer.paste(sh_fill, (px + 4, py + 22), sh_mask)
+            sh_mask = resized.getchannel("A").filter(ImageFilter.GaussianBlur(radius=24 if dramatic_shadow else 20))
+            sh_fill = Image.new("RGBA", (nw, nh), (0, 0, 0, 180 if dramatic_shadow else 130))
+            shd_layer.paste(sh_fill, (px + (28 if dramatic_shadow else 6), py + (30 if dramatic_shadow else 22)), sh_mask)
 
-        # 3. Crisp product cutout
-        layer.paste(resized, (px, py), resized)
+        # Optional real mirror reflection strictly from the authorized cutout pixels
+        if composition == "reflection_floor":
+            refl_h = max(36, min(180, int(nh * 0.30)))
+            flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
+            grad = Image.new("L", (1, refl_h), 0)
+            for ry in range(refl_h):
+                grad.putpixel((0, ry), max(0, int(115 * (1.0 - ry / max(1, refl_h)) ** 1.6)))
+            grad_mask = grad.resize((nw, refl_h))
+            orig_a = flipped.getchannel("A")
+            combined_a = Image.composite(grad_mask, Image.new("L", (nw, refl_h), 0), orig_a)
+            flipped.putalpha(combined_a)
+            subj_layer.paste(flipped, (px, min(REEL_H - refl_h - 4, py + nh + 2)), flipped)
+
+        subj_layer.paste(resized, (px, py), resized)
     else:
-        # Elevated framed photographic showcase card for opaque authorized product photos
-        # (never stretches, never alters pixels when allow_modification=False)
         frame_pad = 16
         fx0, fy0 = max(20, px - frame_pad), max(20, py - frame_pad)
         fx1, fy1 = min(REEL_W - 20, px + nw + frame_pad), min(REEL_H - 20, py + nh + frame_pad)
 
-        # Backlight glow under the framed card
         glow = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
         glow_col = sec_rgb if scene_idx % 2 == 1 else acc_rgb
         ImageDraw.Draw(glow).rounded_rectangle(
-            [fx0 - 12, fy0 - 8, fx1 + 12, fy1 + 18],
+            [fx0 - (18 if dramatic_shadow else 12), fy0 - 6, fx1 + (28 if dramatic_shadow else 12), fy1 + (28 if dramatic_shadow else 18)],
             radius=38,
-            fill=(*glow_col, 78 if not is_light else 38),
+            fill=(*glow_col, 82 if not is_light else 40),
         )
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=26))
-        layer = Image.alpha_composite(layer, glow)
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=28))
+        shd_layer = Image.alpha_composite(shd_layer, glow)
+
+        # Separate drop shadow under framed card onto independent shadow layer
+        sh_card = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
+        ImageDraw.Draw(sh_card).rounded_rectangle(
+            [fx0 + (22 if dramatic_shadow else 8), fy0 + (26 if dramatic_shadow else 16), fx1 + (26 if dramatic_shadow else 12), fy1 + (30 if dramatic_shadow else 22)],
+            radius=32,
+            fill=(0, 0, 0, 175 if dramatic_shadow else (120 if not is_light else 68)),
+        )
+        sh_card = sh_card.filter(ImageFilter.GaussianBlur(radius=22))
+        shd_layer = Image.alpha_composite(shd_layer, sh_card)
+
+        if composition == "reflection_floor":
+            refl_h = max(36, min(140, int(nh * 0.24)))
+            flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
+            grad = Image.new("L", (1, refl_h), 0)
+            for ry in range(refl_h):
+                grad.putpixel((0, ry), max(0, int(92 * (1.0 - ry / max(1, refl_h)) ** 1.7)))
+            flipped.putalpha(grad.resize((nw, refl_h)))
+            subj_layer.paste(flipped, (px, min(REEL_H - refl_h - 4, fy1 + 6)), flipped)
 
         _draw_rounded_card(
-            layer,
+            subj_layer,
             (fx0, fy0, fx1, fy1),
             radius=30,
             fill_rgba=(255, 255, 255, 248) if is_light else (10, 18, 36, 244),
             border_rgba=(*acc_rgb, 185),
             border_width=3,
-            shadow=True,
+            shadow=False,
         )
         mask = Image.new("L", (nw, nh), 0)
         ImageDraw.Draw(mask).rounded_rectangle([0, 0, nw, nh], radius=22, fill=255)
-        layer.paste(resized, (px, py), mask)
+        subj_layer.paste(resized, (px, py), mask)
 
-        # Subtle specular corner accent brackets on the frame
-        ad = ImageDraw.Draw(layer)
+        ad = ImageDraw.Draw(subj_layer)
         bk = 28
         b_col = (*sec_rgb, 235)
         for (bx, by, dx, dy) in (
@@ -355,7 +420,30 @@ def _prepare_subject_layer(
             ad.line([(bx, by), (bx + dx, by)], fill=b_col, width=4)
             ad.line([(bx, by), (bx, by + dy)], fill=b_col, width=4)
 
-    return layer
+    return subj_layer, shd_layer
+
+
+def _prepare_subject_layer(
+    *,
+    image_path: Path | None,
+    shadow_path: Path | None,
+    target_box: tuple[int, int, int, int],
+    template: dict[str, Any],
+    accent_hex: str,
+    secondary_hex: str,
+    scene_idx: int = 0,
+) -> Image.Image:
+    """Backward-compatible helper returning composited shadow+subject RGBA layer."""
+    subj, shd = _prepare_subject_and_shadow_layers(
+        image_path=image_path,
+        shadow_path=shadow_path,
+        target_box=target_box,
+        template=template,
+        accent_hex=accent_hex,
+        secondary_hex=secondary_hex,
+        scene_idx=scene_idx,
+    )
+    return Image.alpha_composite(shd, subj)
 
 
 def _draw_shadowed_mixed_text(
@@ -501,21 +589,53 @@ def render_cinematic_storyboard_layers(
     original_price_text: str | None = None,
     category: str | None = None,
     scene_overrides: dict[str, dict[str, str]] | None = None,
+    background_config: dict[str, Any] | None = None,
+    recent_background_ids: Iterable[str] = (),
+    motion_style: str = "cinematic_zoom",
+    product_image_paths: Iterable[str | Path] | None = None,
 ) -> dict[str, Any]:
-    """Generate 4 Premium Cinematic V2 RGBA commercial storyboard scenes (bg + subject + HUD)."""
+    """Generate 4 Premium Product Motion V3 RGBA storyboard scenes (bg + shadow + subject + HUD)."""
     if not has_media_rights and block_without_rights:
         raise PermissionError("Authorized product media is required to render a cinematic video.")
 
     tpl = resolve_cinematic_template(template_id)
+    resolved_motion = resolve_motion_style(motion_style)
+    composition = str(resolved_motion.get("composition") or "editorial_hero")
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    accent_hex = _safe_hex(brand_primary_color, tpl["accent"])
-    secondary_hex = _safe_hex(brand_secondary_color, tpl["secondary"])
+    bg_plan = resolve_scene_backgrounds(
+        background_config=background_config,
+        category=category,
+        recent_background_ids=list(recent_background_ids),
+        scene_count=4,
+    )
+    sc_bgs = bg_plan["scenes"]
+
+    def _scene_theme(i: int) -> dict[str, Any]:
+        sbg = sc_bgs[i % len(sc_bgs)]
+        eff_acc = _safe_hex(brand_primary_color, sbg["primary"]) if (background_config is None and brand_primary_color) else sbg["primary"]
+        eff_sec = _safe_hex(brand_secondary_color, sbg["secondary"]) if (background_config is None and brand_secondary_color) else sbg["secondary"]
+        return {
+            "bg_spec": sbg,
+            "tpl": {
+                **tpl,
+                "is_light": bool(sbg["is_light"]),
+                "text_primary": sbg["text_primary"],
+                "text_muted": sbg["text_muted"],
+            },
+            "is_light": bool(sbg["is_light"]),
+            "text_primary": sbg["text_primary"],
+            "text_muted": sbg["text_muted"],
+            "card_fill": tuple(sbg["card_fill_rgba"]),
+            "cta_text": sbg["cta_text"],
+            "accent_hex": eff_acc,
+            "secondary_hex": eff_sec,
+            "acc_rgb": _hex_to_rgb(eff_acc, (59, 130, 246)),
+            "sec_rgb": _hex_to_rgb(eff_sec, (16, 185, 129)),
+        }
+
     bg_hex = _safe_hex(brand_bg_color, tpl["bg_top"])
-    is_light = bool(tpl.get("is_light"))
-    text_primary = tpl["text_primary"]
-    text_muted = tpl["text_muted"]
     header_label = tpl["eyebrow"]
     if tpl["id"] in ("deal_of_the_day", "energetic_beat_sync") and not is_verified_deal:
         header_label = "FEATURED PRODUCT"
@@ -526,49 +646,62 @@ def render_cinematic_storyboard_layers(
         if (has_media_rights and product_closeup_path and Path(product_closeup_path).exists())
         else img_path
     )
+    authorized_paths: list[Path] = []
+    if has_media_rights:
+        for raw_p in (product_image_paths or []):
+            if raw_p and Path(raw_p).exists():
+                p_obj = Path(raw_p)
+                if p_obj not in authorized_paths:
+                    authorized_paths.append(p_obj)
+        if img_path and img_path not in authorized_paths:
+            authorized_paths.insert(0, img_path)
+    scene_img_paths = assign_real_multi_angle_paths(
+        authorized_paths,
+        scene_count=4,
+        closeup_fallback=closeup_path,
+    )
     shadow_path = Path(product_shadow_path) if (product_shadow_path and Path(product_shadow_path).exists()) else None
-    used_text_only = img_path is None
+    used_text_only = len(authorized_paths) == 0
 
     full_title = _clean_full_title(product_title, max_chars=180)
     spec_items = [s.strip() for s in (specs or []) if s and s.strip()][:5]
+    verified_counters = extract_verified_counters(spec_items, max_items=3)
     overrides = scene_overrides or {}
     content_w = REEL_W - IG_SAFE_LEFT - IG_SAFE_RIGHT
-    card_fill = (255, 255, 255, 238) if is_light else (10, 19, 38, 234)
-    acc_rgb = _hex_to_rgb(accent_hex, (59, 130, 246))
-    sec_rgb = _hex_to_rgb(secondary_hex, (16, 185, 129))
-
     scenes_out: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # SCENE 1 (0–3s): Large Hero Product Reveal + Full Bold Multiline Title
     # ------------------------------------------------------------------
+    t0 = _scene_theme(0)
     s1_ov = overrides.get("reveal", {})
     s1_hook_title = _clean_full_title(s1_ov.get("headline") or full_title, 180)
     s1_sub = s1_ov.get("subline") or ((merchant or "VERIFIED PICK").upper())
 
     bg1 = _draw_template_background_plate(
-        template=tpl, accent_hex=accent_hex, secondary_hex=secondary_hex, bg_hex=bg_hex, scene_idx=0
+        template=t0["tpl"], accent_hex=t0["accent_hex"], secondary_hex=t0["secondary_hex"], bg_hex=bg_hex, scene_idx=0, bg_spec=t0["bg_spec"]
     )
     hero_zone = (56, 212, 1024, 1140) if tpl["geometry"] != "swiss_editorial_rule" else (56, 445, 1024, 1310)
-    subj1 = _prepare_subject_layer(
-        image_path=img_path,
-        shadow_path=shadow_path,
+    subj1, shd1 = _prepare_subject_and_shadow_layers(
+        image_path=scene_img_paths[0],
+        shadow_path=shadow_path if scene_img_paths[0] == img_path else None,
         target_box=hero_zone,
-        template=tpl,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        template=t0["tpl"],
+        accent_hex=t0["accent_hex"],
+        secondary_hex=t0["secondary_hex"],
         scene_idx=0,
+        composition=composition,
     )
     hud1 = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     d1 = ImageDraw.Draw(hud1)
     bottom1 = _draw_hud_chrome(
         hud1,
         d1,
-        template=tpl,
+        template=t0["tpl"],
         header_label=header_label,
         brand_name=brand_name,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        accent_hex=t0["accent_hex"],
+        secondary_hex=t0["secondary_hex"],
         disclosure=disclosure,
         font_path=font_path,
         stage_index=0,
@@ -580,27 +713,26 @@ def render_cinematic_storyboard_layers(
         )
         ty = IG_SAFE_TOP + 68
         for ln in t_lines:
-            _draw_shadowed_mixed_text(d1, (IG_SAFE_LEFT, ty), ln, fill=text_primary, latin_font=t_lat, tamil_font=t_ta, is_light=is_light)
+            _draw_shadowed_mixed_text(d1, (IG_SAFE_LEFT, ty), ln, fill=t0["text_primary"], latin_font=t_lat, tamil_font=t_ta, is_light=t0["is_light"])
             ty += int(t_sz * 1.18)
-        d1.rounded_rectangle([IG_SAFE_LEFT, ty + 8, IG_SAFE_LEFT + 160, ty + 16], radius=4, fill=secondary_hex)
+        d1.rounded_rectangle([IG_SAFE_LEFT, ty + 8, IG_SAFE_LEFT + 160, ty + 16], radius=4, fill=t0["secondary_hex"])
         m_lat, m_ta = _load_font_pair(font_path, 28, bold=True)
-        _draw_centered_mixed_text(d1, REEL_W // 2, min(bottom1 - 62, hero_zone[3] + 34), f"{s1_sub}  ·  {price_text}", fill=secondary_hex, latin_font=m_lat, tamil_font=m_ta)
+        _draw_centered_mixed_text(d1, REEL_W // 2, min(bottom1 - 62, hero_zone[3] + 34), f"{s1_sub}  ·  {price_text}", fill=t0["secondary_hex"], latin_font=m_lat, tamil_font=m_ta)
     else:
-        # Elevated lower-third showcase dock reducing blank vertical space
         dock_top = 1172
         dock_bot = bottom1
         _draw_rounded_card(
             hud1,
             (IG_SAFE_LEFT, dock_top, REEL_W - IG_SAFE_RIGHT, dock_bot),
             radius=28,
-            fill_rgba=card_fill,
-            border_rgba=(*acc_rgb, 155),
+            fill_rgba=t0["card_fill"],
+            border_rgba=(*t0["acc_rgb"], 155),
             border_width=2,
             shadow=True,
         )
-        d1.rounded_rectangle([IG_SAFE_LEFT + 32, dock_top + 26, IG_SAFE_LEFT + 116, dock_top + 33], radius=4, fill=secondary_hex)
+        d1.rounded_rectangle([IG_SAFE_LEFT + 32, dock_top + 26, IG_SAFE_LEFT + 116, dock_top + 33], radius=4, fill=t0["secondary_hex"])
         m_lat, m_ta = _load_font_pair(font_path, 24, bold=True)
-        _draw_mixed_text(d1, (IG_SAFE_LEFT + 132, dock_top + 16), s1_sub, fill=secondary_hex, latin_font=m_lat, tamil_font=m_ta)
+        _draw_mixed_text(d1, (IG_SAFE_LEFT + 132, dock_top + 16), s1_sub, fill=t0["secondary_hex"], latin_font=m_lat, tamil_font=m_ta)
 
         t_lat, t_ta, t_lines, t_sz = _fit_font_lines(
             d1, s1_hook_title, font_path=font_path, max_width=content_w - 64, max_lines=4, start_size=56, min_size=30
@@ -611,47 +743,48 @@ def render_cinematic_storyboard_layers(
             if y1 + line_h > dock_bot - 16:
                 break
             _draw_shadowed_mixed_text(
-                d1, (IG_SAFE_LEFT + 32, y1), ln, fill=text_primary, latin_font=t_lat, tamil_font=t_ta, is_light=is_light
+                d1, (IG_SAFE_LEFT + 32, y1), ln, fill=t0["text_primary"], latin_font=t_lat, tamil_font=t_ta, is_light=t0["is_light"]
             )
             y1 += line_h
 
-        # Crisp inline price highlight chip anchored inside bottom-right of Scene 1 dock
         if price_text and y1 + 36 <= dock_bot:
             p_lat, p_ta = _load_font_pair(font_path, 32, bold=True)
-            _draw_mixed_text(d1, (IG_SAFE_LEFT + 32, dock_bot - 56), price_text, fill=accent_hex, latin_font=p_lat, tamil_font=p_ta)
+            _draw_mixed_text(d1, (IG_SAFE_LEFT + 32, dock_bot - 56), price_text, fill=t0["accent_hex"], latin_font=p_lat, tamil_font=p_ta)
 
     # ------------------------------------------------------------------
     # SCENE 2 (3–8s): Macro Product Detail + Bold Feature Spotlight Card
     # ------------------------------------------------------------------
+    t1 = _scene_theme(1)
     s2_ov = overrides.get("feature", {})
     main_feature = s2_ov.get("headline") or (spec_items[0] if spec_items else full_title)
     s2_eyebrow = s2_ov.get("subline") or (
         "முக்கிய சிறப்பம்சம்" if (language == "ta" and spec_items) else "KEY VERIFIED HIGHLIGHT" if spec_items else "LISTING SPOTLIGHT"
     )
-    s2_box = (60, 208, 1020, 1018)
+    s2_box = (56, 210, 560, 1018) if composition == "split_features" else (60, 208, 1020, 1018)
 
     bg2 = _draw_template_background_plate(
-        template=tpl, accent_hex=accent_hex, secondary_hex=secondary_hex, bg_hex=bg_hex, scene_idx=1
+        template=t1["tpl"], accent_hex=t1["accent_hex"], secondary_hex=t1["secondary_hex"], bg_hex=bg_hex, scene_idx=1, bg_spec=t1["bg_spec"]
     )
-    subj2 = _prepare_subject_layer(
-        image_path=closeup_path,
-        shadow_path=shadow_path if closeup_path == img_path else None,
+    subj2, shd2 = _prepare_subject_and_shadow_layers(
+        image_path=scene_img_paths[1],
+        shadow_path=shadow_path if scene_img_paths[1] == img_path else None,
         target_box=s2_box,
-        template=tpl,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        template=t1["tpl"],
+        accent_hex=t1["accent_hex"],
+        secondary_hex=t1["secondary_hex"],
         scene_idx=1,
+        composition=composition,
     )
     hud2 = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     d2 = ImageDraw.Draw(hud2)
     bottom2 = _draw_hud_chrome(
         hud2,
         d2,
-        template=tpl,
+        template=t1["tpl"],
         header_label=header_label,
         brand_name=brand_name,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        accent_hex=t1["accent_hex"],
+        secondary_hex=t1["secondary_hex"],
         disclosure=disclosure,
         font_path=font_path,
         stage_index=1,
@@ -663,20 +796,19 @@ def render_cinematic_storyboard_layers(
         hud2,
         (IG_SAFE_LEFT, feat_card_top, REEL_W - IG_SAFE_RIGHT, feat_card_bot),
         radius=32,
-        fill_rgba=card_fill,
-        border_rgba=(*sec_rgb, 175),
+        fill_rgba=t1["card_fill"],
+        border_rgba=(*t1["sec_rgb"], 175),
         border_width=3,
         shadow=True,
     )
-    # Left luminous vertical accent bar inside spotlight card
     d2.rounded_rectangle(
         [IG_SAFE_LEFT + 22, feat_card_top + 38, IG_SAFE_LEFT + 34, feat_card_bot - 38],
         radius=6,
-        fill=secondary_hex,
+        fill=t1["secondary_hex"],
     )
-    _draw_check_icon(d2, IG_SAFE_LEFT + 82, feat_card_top + 68, 22, secondary_hex)
+    _draw_check_icon(d2, IG_SAFE_LEFT + 82, feat_card_top + 68, 22, t1["secondary_hex"])
     eb_lat, eb_ta = _load_font_pair(font_path, 25, bold=True)
-    _draw_mixed_text(d2, (IG_SAFE_LEFT + 122, feat_card_top + 52), s2_eyebrow, fill=accent_hex, latin_font=eb_lat, tamil_font=eb_ta)
+    _draw_mixed_text(d2, (IG_SAFE_LEFT + 122, feat_card_top + 52), s2_eyebrow, fill=t1["accent_hex"], latin_font=eb_lat, tamil_font=eb_ta)
 
     f_lat, f_ta, f_lines, f_sz = _fit_font_lines(
         d2, main_feature, font_path=font_path, max_width=content_w - 108, max_lines=5, start_size=54, min_size=30
@@ -686,20 +818,20 @@ def render_cinematic_storyboard_layers(
         if fy + int(f_sz * 1.24) > feat_card_bot - 22:
             break
         _draw_shadowed_mixed_text(
-            d2, (IG_SAFE_LEFT + 58, fy), ln, fill=text_primary, latin_font=f_lat, tamil_font=f_ta, is_light=is_light
+            d2, (IG_SAFE_LEFT + 58, fy), ln, fill=t1["text_primary"], latin_font=f_lat, tamil_font=f_ta, is_light=t1["is_light"]
         )
         fy += int(f_sz * 1.24)
 
-    # Secondary verified context strip inside Scene 2 card footer (no dead space)
     if len(spec_items) > 1 and fy + 44 <= feat_card_bot - 16:
         sub2_lat, sub2_ta = _load_font_pair(font_path, 26, bold=False)
         sub2_lines = wrap_mixed_text(d2, spec_items[1], sub2_lat, sub2_ta, content_w - 108, max_lines=1)
         if sub2_lines:
-            _draw_mixed_text(d2, (IG_SAFE_LEFT + 58, feat_card_bot - 56), f"+ {sub2_lines[0]}", fill=text_muted, latin_font=sub2_lat, tamil_font=sub2_ta)
+            _draw_mixed_text(d2, (IG_SAFE_LEFT + 58, feat_card_bot - 56), f"+ {sub2_lines[0]}", fill=t1["text_muted"], latin_font=sub2_lat, tamil_font=sub2_ta)
 
     # ------------------------------------------------------------------
     # SCENE 3 (8–14s): Hero Product Anchored + Bold Numbered Specification Cards
     # ------------------------------------------------------------------
+    t2 = _scene_theme(2)
     s3_ov = overrides.get("specs", {})
     s3_heading = s3_ov.get("headline") or ("சரிபார்க்கப்பட்ட விவரங்கள்" if language == "ta" else "Verified Specifications")
     visible_specs = spec_items[1:4] if len(spec_items) > 1 else spec_items[:3]
@@ -707,27 +839,28 @@ def render_cinematic_storyboard_layers(
         visible_specs = [x.strip() for x in str(s3_ov["subline"]).split("|") if x.strip()][:3] or visible_specs
 
     bg3 = _draw_template_background_plate(
-        template=tpl, accent_hex=accent_hex, secondary_hex=secondary_hex, bg_hex=bg_hex, scene_idx=2
+        template=t2["tpl"], accent_hex=t2["accent_hex"], secondary_hex=t2["secondary_hex"], bg_hex=bg_hex, scene_idx=2, bg_spec=t2["bg_spec"]
     )
-    subj3 = _prepare_subject_layer(
-        image_path=img_path,
-        shadow_path=shadow_path,
+    subj3, shd3 = _prepare_subject_and_shadow_layers(
+        image_path=scene_img_paths[2],
+        shadow_path=shadow_path if scene_img_paths[2] == img_path else None,
         target_box=(110, 204, 970, 740),
-        template=tpl,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        template=t2["tpl"],
+        accent_hex=t2["accent_hex"],
+        secondary_hex=t2["secondary_hex"],
         scene_idx=2,
+        composition=composition,
     )
     hud3 = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     d3 = ImageDraw.Draw(hud3)
     bottom3 = _draw_hud_chrome(
         hud3,
         d3,
-        template=tpl,
+        template=t2["tpl"],
         header_label=header_label,
         brand_name=brand_name,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        accent_hex=t2["accent_hex"],
+        secondary_hex=t2["secondary_hex"],
         disclosure=disclosure,
         font_path=font_path,
         stage_index=2,
@@ -735,14 +868,35 @@ def render_cinematic_storyboard_layers(
 
     spec_start_y = 776
     hl_lat, hl_ta = _load_font_pair(font_path, 46, bold=True)
-    _draw_shadowed_mixed_text(d3, (IG_SAFE_LEFT, spec_start_y), s3_heading, fill=text_primary, latin_font=hl_lat, tamil_font=hl_ta, is_light=is_light)
-    d3.rounded_rectangle([IG_SAFE_LEFT, spec_start_y + 62, IG_SAFE_LEFT + 180, spec_start_y + 70], radius=4, fill=secondary_hex)
+    _draw_shadowed_mixed_text(d3, (IG_SAFE_LEFT, spec_start_y), s3_heading, fill=t2["text_primary"], latin_font=hl_lat, tamil_font=hl_ta, is_light=t2["is_light"])
+    d3.rounded_rectangle([IG_SAFE_LEFT, spec_start_y + 62, IG_SAFE_LEFT + 180, spec_start_y + 70], radius=4, fill=t2["secondary_hex"])
 
     cy = spec_start_y + 92
+    if verified_counters:
+        cnt_gap = 16
+        cnt_w = (content_w - cnt_gap * (len(verified_counters) - 1)) // len(verified_counters)
+        cnt_h = 112
+        cv_lat, cv_ta = _load_font_pair(font_path, 40, bold=True)
+        cl_lat, cl_ta = _load_font_pair(font_path, 19, bold=True)
+        for ci, c_item in enumerate(verified_counters):
+            cx0 = IG_SAFE_LEFT + ci * (cnt_w + cnt_gap)
+            _draw_rounded_card(
+                hud3,
+                (cx0, cy, cx0 + cnt_w, cy + cnt_h),
+                radius=20,
+                fill_rgba=t2["card_fill"],
+                border_rgba=(*t2["acc_rgb"], 165),
+                border_width=2,
+                shadow=True,
+            )
+            _draw_centered_mixed_text(d3, cx0 + cnt_w // 2, cy + 20, c_item["value"], fill=t2["accent_hex"], latin_font=cv_lat, tamil_font=cv_ta)
+            _draw_centered_mixed_text(d3, cx0 + cnt_w // 2, cy + 72, c_item["label"][:18], fill=t2["text_muted"], latin_font=cl_lat, tamil_font=cl_ta)
+        cy += cnt_h + 22
+
     if visible_specs:
         gap = 20
         avail = bottom3 - cy
-        card_h = min(215, max(140, (avail - gap * (len(visible_specs) - 1)) // len(visible_specs)))
+        card_h = min(215, max(124, (avail - gap * (len(visible_specs) - 1)) // len(visible_specs)))
         sp_lat, sp_ta = _load_font_pair(font_path, 35, bold=True)
         num_lat, num_ta = _load_font_pair(font_path, 42, bold=True)
         for idx, spec_item in enumerate(visible_specs[:3], start=1):
@@ -750,18 +904,18 @@ def render_cinematic_storyboard_layers(
                 hud3,
                 (IG_SAFE_LEFT, cy, REEL_W - IG_SAFE_RIGHT, cy + card_h),
                 radius=24,
-                fill_rgba=card_fill,
-                border_rgba=(*acc_rgb, 130) if idx % 2 == 0 else (*sec_rgb, 140),
+                fill_rgba=t2["card_fill"],
+                border_rgba=(*t2["acc_rgb"], 130) if idx % 2 == 0 else (*t2["sec_rgb"], 140),
                 border_width=2,
                 shadow=True,
             )
-            stripe_col = accent_hex if idx % 2 == 0 else secondary_hex
+            stripe_col = t2["accent_hex"] if idx % 2 == 0 else t2["secondary_hex"]
             d3.rounded_rectangle([IG_SAFE_LEFT, cy + 16, IG_SAFE_LEFT + 10, cy + card_h - 16], radius=4, fill=stripe_col)
             _draw_mixed_text(d3, (IG_SAFE_LEFT + 34, cy + (card_h - 52) // 2), f"0{idx}", fill=stripe_col, latin_font=num_lat, tamil_font=num_ta)
             lines = wrap_mixed_text(d3, spec_item, sp_lat, sp_ta, content_w - 150, max_lines=3)
             ty = cy + max(18, (card_h - len(lines) * 44) // 2 - 2)
             for ln in lines:
-                _draw_mixed_text(d3, (IG_SAFE_LEFT + 116, ty), ln, fill=text_primary, latin_font=sp_lat, tamil_font=sp_ta)
+                _draw_mixed_text(d3, (IG_SAFE_LEFT + 116, ty), ln, fill=t2["text_primary"], latin_font=sp_lat, tamil_font=sp_ta)
                 ty += 44
             cy += card_h + gap
     else:
@@ -769,21 +923,22 @@ def render_cinematic_storyboard_layers(
             hud3,
             (IG_SAFE_LEFT, cy, REEL_W - IG_SAFE_RIGHT, min(bottom3, cy + 440)),
             radius=30,
-            fill_rgba=card_fill,
-            border_rgba=(*acc_rgb, 150),
+            fill_rgba=t2["card_fill"],
+            border_rgba=(*t2["acc_rgb"], 150),
             border_width=2,
             shadow=True,
         )
-        _draw_spark_icon(d3, REEL_W // 2, cy + 100, 30, accent_hex)
+        _draw_spark_icon(d3, REEL_W // 2, cy + 100, 30, t2["accent_hex"])
         m3_lat, m3_ta = _load_font_pair(font_path, 44, bold=True)
-        _draw_centered_mixed_text(d3, REEL_W // 2, cy + 164, merchant, fill=text_primary, latin_font=m3_lat, tamil_font=m3_ta)
+        _draw_centered_mixed_text(d3, REEL_W // 2, cy + 164, merchant, fill=t2["text_primary"], latin_font=m3_lat, tamil_font=m3_ta)
         sub3 = "விலை மற்றும் இருப்பு அதிகாரப்பூர்வ தளத்தில் சரிபார்க்கவும்." if language == "ta" else "Verified listing details available on storefront."
         s3_lat, s3_ta = _load_font_pair(font_path, 28, bold=False)
-        _draw_centered_mixed_text(d3, REEL_W // 2, cy + 236, sub3, fill=text_muted, latin_font=s3_lat, tamil_font=s3_ta)
+        _draw_centered_mixed_text(d3, REEL_W // 2, cy + 236, sub3, fill=t2["text_muted"], latin_font=s3_lat, tamil_font=s3_ta)
 
     # ------------------------------------------------------------------
     # SCENE 4 (14–20s): Elevated Closing Hero + Price Block + Bold CTA
     # ------------------------------------------------------------------
+    t3 = _scene_theme(3)
     s4_ov = overrides.get("cta", {})
     cta_label = s4_ov.get("headline") or (
         "இணைப்பு வழியே விவரங்களைப் பார்க்க  →" if language == "ta" else "Check Verified Offer  →"
@@ -791,27 +946,28 @@ def render_cinematic_storyboard_layers(
     cta_sub = s4_ov.get("subline") or full_title
 
     bg4 = _draw_template_background_plate(
-        template=tpl, accent_hex=accent_hex, secondary_hex=secondary_hex, bg_hex=bg_hex, scene_idx=3
+        template=t3["tpl"], accent_hex=t3["accent_hex"], secondary_hex=t3["secondary_hex"], bg_hex=bg_hex, scene_idx=3, bg_spec=t3["bg_spec"]
     )
-    subj4 = _prepare_subject_layer(
-        image_path=img_path,
-        shadow_path=shadow_path,
+    subj4, shd4 = _prepare_subject_and_shadow_layers(
+        image_path=scene_img_paths[3],
+        shadow_path=shadow_path if scene_img_paths[3] == img_path else None,
         target_box=(96, 200, 984, 790),
-        template=tpl,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        template=t3["tpl"],
+        accent_hex=t3["accent_hex"],
+        secondary_hex=t3["secondary_hex"],
         scene_idx=3,
+        composition=composition,
     )
     hud4 = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     d4 = ImageDraw.Draw(hud4)
     bottom4 = _draw_hud_chrome(
         hud4,
         d4,
-        template=tpl,
+        template=t3["tpl"],
         header_label=header_label,
         brand_name=brand_name,
-        accent_hex=accent_hex,
-        secondary_hex=secondary_hex,
+        accent_hex=t3["accent_hex"],
+        secondary_hex=t3["secondary_hex"],
         disclosure=disclosure,
         font_path=font_path,
         stage_index=3,
@@ -823,20 +979,19 @@ def render_cinematic_storyboard_layers(
         hud4,
         (IG_SAFE_LEFT, recap_top, REEL_W - IG_SAFE_RIGHT, recap_bot),
         radius=34,
-        fill_rgba=card_fill,
-        border_rgba=(*acc_rgb, 175),
+        fill_rgba=t3["card_fill"],
+        border_rgba=(*t3["acc_rgb"], 175),
         border_width=3,
         shadow=True,
     )
-    # Specular top accent stripe inside closing CTA deck
-    d4.rounded_rectangle([IG_SAFE_LEFT + 220, recap_top, REEL_W - IG_SAFE_RIGHT - 220, recap_top + 8], radius=4, fill=secondary_hex)
+    d4.rounded_rectangle([IG_SAFE_LEFT + 220, recap_top, REEL_W - IG_SAFE_RIGHT - 220, recap_top + 8], radius=4, fill=t3["secondary_hex"])
 
     rt_lat, rt_ta, rt_lines, rt_sz = _fit_font_lines(
         d4, cta_sub, font_path=font_path, max_width=content_w - 76, max_lines=3, start_size=46, min_size=28
     )
     ry = recap_top + 38
     for ln in rt_lines:
-        _draw_centered_mixed_text(d4, REEL_W // 2, ry, ln, fill=text_primary, latin_font=rt_lat, tamil_font=rt_ta)
+        _draw_centered_mixed_text(d4, REEL_W // 2, ry, ln, fill=t3["text_primary"], latin_font=rt_lat, tamil_font=rt_ta)
         ry += int(rt_sz * 1.22)
 
     ry += 22
@@ -849,12 +1004,11 @@ def render_cinematic_storyboard_layers(
         price_text=price_text,
         original_price_text=original_price_text,
         is_verified_deal=is_verified_deal,
-        secondary_hex=secondary_hex,
+        secondary_hex=t3["secondary_hex"],
         font_path=font_path,
         large=True,
     )
 
-    # Bold high-contrast commercial CTA button with top specular sheen
     cta_lat, cta_ta = _load_font_pair(font_path, 34, bold=True)
     cta_w = min(content_w - 68, max(540, int(_measure_mixed_width(d4, cta_label, cta_lat, cta_ta) + 96)))
     cta_h = 98
@@ -864,12 +1018,11 @@ def render_cinematic_storyboard_layers(
         hud4,
         (cta_x0, cta_y0, cta_x0 + cta_w, cta_y0 + cta_h),
         radius=22,
-        fill_rgba=(*acc_rgb, 250),
-        border_rgba=(*sec_rgb, 210),
+        fill_rgba=(*t3["acc_rgb"], 250),
+        border_rgba=(*t3["sec_rgb"], 210),
         border_width=3,
         shadow=True,
     )
-    # Specular sheen along upper third of CTA button
     sheen = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
     ImageDraw.Draw(sheen).rounded_rectangle(
         [cta_x0 + 6, cta_y0 + 5, cta_x0 + cta_w - 6, cta_y0 + cta_h // 2],
@@ -878,33 +1031,36 @@ def render_cinematic_storyboard_layers(
     )
     hud4 = Image.alpha_composite(hud4, sheen)
     d4 = ImageDraw.Draw(hud4)
-    _draw_centered_mixed_text(d4, REEL_W // 2, cta_y0 + 27, cta_label, fill="#FFFFFF", latin_font=cta_lat, tamil_font=cta_ta)
+    _draw_centered_mixed_text(d4, REEL_W // 2, cta_y0 + 27, cta_label, fill=t3["cta_text"], latin_font=cta_lat, tamil_font=cta_ta)
 
-    # Save layer stacks + crisp preview composites + SHA-256 layer hashes for diagnostics
+    # Save 4 independent RGBA layers + crisp preview composites + SHA-256 diagnostics
     scene_specs = [
-        ("reveal", "0-3s", bg1, subj1, hud1),
-        ("hero_feature", "3-8s", bg2, subj2, hud2),
-        ("specs", "8-14s", bg3, subj3, hud3),
-        ("cta", "14-20s", bg4, subj4, hud4),
+        ("reveal", "0-3s", bg1, shd1, subj1, hud1, t0["bg_spec"]),
+        ("hero_feature", "3-8s", bg2, shd2, subj2, hud2, t1["bg_spec"]),
+        ("specs", "8-14s", bg3, shd3, subj3, hud3, t2["bg_spec"]),
+        ("cta", "14-20s", bg4, shd4, subj4, hud4, t3["bg_spec"]),
     ]
     layer_hashes: dict[str, str] = {}
-    for idx, (name, window, bg_im, subj_im, hud_im) in enumerate(scene_specs, start=1):
-        bg_p = out_dir / f"v2_layer_{idx:02d}_bg.png"
-        subj_p = out_dir / f"v2_layer_{idx:02d}_subj.png"
-        hud_p = out_dir / f"v2_layer_{idx:02d}_hud.png"
-        prev_p = out_dir / f"v2_showcase_{idx:02d}_{name}.png"
+    for idx, (name, window, bg_im, shd_im, subj_im, hud_im, sbg) in enumerate(scene_specs, start=1):
+        bg_p = out_dir / f"v3_layer_{idx:02d}_bg.png"
+        shd_p = out_dir / f"v3_layer_{idx:02d}_shadow.png"
+        subj_p = out_dir / f"v3_layer_{idx:02d}_subj.png"
+        hud_p = out_dir / f"v3_layer_{idx:02d}_hud.png"
+        prev_p = out_dir / f"v3_showcase_{idx:02d}_{name}.png"
 
         bg_im.save(bg_p, format="PNG")
+        shd_im.save(shd_p, format="PNG")
         subj_im.save(subj_p, format="PNG")
         hud_im.save(hud_p, format="PNG")
 
-        # Flattened preview crop matching exact 1080x1920 composition for UI & visual regression
         bg_crop = bg_im.resize((REEL_W, REEL_H), Image.Resampling.BILINEAR)
-        comp = Image.alpha_composite(bg_crop, subj_im)
+        comp = Image.alpha_composite(bg_crop, shd_im)
+        comp = Image.alpha_composite(comp, subj_im)
         comp = Image.alpha_composite(comp, hud_im).convert("RGB")
         comp.save(prev_p, format="PNG", optimize=True)
 
         layer_hashes[f"scene_{idx}_bg"] = _sha256_prefix(bg_p)
+        layer_hashes[f"scene_{idx}_shadow"] = _sha256_prefix(shd_p)
         layer_hashes[f"scene_{idx}_subj"] = _sha256_prefix(subj_p)
         layer_hashes[f"scene_{idx}_hud"] = _sha256_prefix(hud_p)
 
@@ -914,8 +1070,10 @@ def render_cinematic_storyboard_layers(
                 "window": window,
                 "path": str(prev_p),
                 "bg_path": str(bg_p),
+                "shadow_path": str(shd_p),
                 "subject_path": str(subj_p),
                 "hud_path": str(hud_p),
+                "bg_spec": sbg,
             }
         )
 
@@ -926,6 +1084,22 @@ def render_cinematic_storyboard_layers(
         "template_id": tpl["id"],
         "template_label": tpl["label"],
         "template_geometry": tpl["geometry"],
+        "motion_style": resolved_motion["id"],
+        "motion_composition": composition,
+        "multi_angle_count": len(authorized_paths),
+        "verified_counters_count": len(verified_counters),
+        "background_engine": {
+            "mode": bg_plan["mode"],
+            "preset_id": bg_plan["preset_id"],
+            "preset_label": bg_plan["preset_label"],
+            "primary_color": bg_plan["primary_color"],
+            "secondary_color": bg_plan["secondary_color"],
+            "gradient_intensity": bg_plan["gradient_intensity"],
+            "spotlight_position": bg_plan["spotlight_position"],
+            "bg_blur": bg_plan["bg_blur"],
+            "is_light": bg_plan["is_light"],
+            "scene_background_ids": bg_plan["scene_background_ids"],
+        },
         "used_text_only_fallback": used_text_only,
         "raqm_enabled": check_raqm_support(),
         "header_label": header_label,

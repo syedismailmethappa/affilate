@@ -41,7 +41,9 @@ from apps.commerce.discovery import (
 from apps.commerce.models import Product
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.content.services.gemini_service import append_affiliate_disclosure, generate_marketing_content
+from apps.media_pipeline.background_engine import select_background_preset
 from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+from apps.media_pipeline.motion_engine import select_motion_style
 from apps.media_pipeline.image_renderer import PRESET_PALETTES
 from apps.media_pipeline.media_acquisition import mark_product_media_required
 from apps.media_pipeline.music_library import BUILTIN_TRACKS, MUSIC_STYLES
@@ -142,6 +144,7 @@ def _choose_music_and_animation(
     used_track_ids: list[str],
     used_animations: list[str],
     rng: random.Random | None = None,
+    used_backgrounds: list[str] | None = None,
 ) -> dict[str, Any]:
     """Randomize commercial/original music track and animation style for music-only Reels."""
     rand = rng or random.SystemRandom()
@@ -183,9 +186,9 @@ def _choose_music_and_animation(
         if (v.codec_info or {}).get("music_track_id")
     ]
     recent_anims = [
-        str((v.codec_info or {}).get("animation_style") or "")
+        str((v.codec_info or {}).get("motion_style") or (v.codec_info or {}).get("animation_style") or "")
         for v in recent_videos
-        if (v.codec_info or {}).get("animation_style")
+        if (v.codec_info or {}).get("motion_style") or (v.codec_info or {}).get("animation_style")
     ]
 
     avoid_tracks = set(used_track_ids + recent_tracks[:3])
@@ -196,9 +199,13 @@ def _choose_music_and_animation(
     ]
     chosen_track = rand.choice(category_matched or fresh_tracks or track_pool)
 
-    avoid_anims = set(used_animations[-2:] + recent_anims[:2])
-    fresh_anims = [a for a in CAMPAIGN_ANIMATION_STYLES if a not in avoid_anims] or CAMPAIGN_ANIMATION_STYLES
-    chosen_anim = rand.choice(fresh_anims)
+    avoid_anims = list(used_animations[-8:]) + recent_anims[:6]
+    chosen_motion = select_motion_style(
+        category=category,
+        recent_styles=avoid_anims,
+        randomize=True,
+    )
+    chosen_anim = str(chosen_motion["id"])
 
     music_style = str(chosen_track.get("style") or "upbeat_tech")
     if music_style not in MUSIC_STYLES:
@@ -213,6 +220,16 @@ def _choose_music_and_animation(
         category=category,
         recent_template_ids=recent_templates[:5],
     )
+    recent_bgs = list(used_backgrounds or []) + [
+        str((v.codec_info or {}).get("background_preset_id") or "")
+        for v in recent_videos
+        if (v.codec_info or {}).get("background_preset_id")
+    ]
+    chosen_bg = select_background_preset(
+        category=category,
+        recent_background_ids=recent_bgs[:8],
+        randomize=True,
+    )
 
     return {
         "music_only": True,
@@ -220,7 +237,22 @@ def _choose_music_and_animation(
         "music_track_title": chosen_track["title"],
         "music_style": music_style,
         "animation_style": chosen_anim,
+        "motion_style": chosen_anim,
+        "motion_config": {
+            "mode": "auto",
+            "style": chosen_anim,
+            "speed": 1.0,
+            "intensity": 0.78,
+        },
         "template_id": chosen_template["id"],
+        "background_preset_id": chosen_bg["id"],
+        "background_config": {
+            "mode": "auto",
+            "preset_id": chosen_bg["id"],
+            "gradient_intensity": 0.78,
+            "spotlight_position": chosen_bg["spotlight_default"],
+            "bg_blur": chosen_bg["blur_default"],
+        },
         "layered_composition": True,
         "renderer_version": CINEMATIC_RENDERER_VERSION,
     }
@@ -584,6 +616,7 @@ def prepare_daily_campaign(
     used_presets: list[str] = []
     used_tracks: list[str] = []
     used_anims: list[str] = []
+    used_backgrounds: list[str] = []
     created_posts: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
@@ -613,9 +646,12 @@ def prepare_daily_campaign(
                 product.category,
                 used_tracks,
                 used_anims,
+                used_backgrounds=used_backgrounds,
             )
             used_tracks.append(reel_meta["music_track_id"])
             used_anims.append(reel_meta["animation_style"])
+            if reel_meta.get("background_preset_id"):
+                used_backgrounds.append(str(reel_meta["background_preset_id"]))
 
         try:
             draft = _generate_campaign_draft(
@@ -746,6 +782,7 @@ def prepare_daily_campaign(
                             "duration_target_seconds": 20,
                             "preset_key": preset_key,
                             "template_id": reel_meta["template_id"],
+                            "background_config": reel_meta["background_config"],
                             "layered_composition": True,
                             "renderer_version": reel_meta["renderer_version"],
                             "stage": "queued",

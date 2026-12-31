@@ -982,6 +982,8 @@ def render_promotional_graphic(
     language: str = "en",
     original_price_text: str | None = None,
     category: str | None = None,
+    background_config: dict | None = None,
+    recent_background_ids: Iterable[str] = (),
 ) -> dict:
     """Render a modern e-commerce PNG enforcing media rights, mixed Tamil/English fonts, and verified facts."""
     if not has_media_rights and block_without_rights:
@@ -999,11 +1001,38 @@ def render_promotional_graphic(
     if preset_key == "deal_of_the_day" and not is_verified_deal:
         header_label = "FEATURED PRODUCT"
 
-    accent_hex = _safe_hex(brand_primary_color, default_accent)
-    secondary_hex = _safe_hex(brand_secondary_color, "#10B981")
-    top_hex = _safe_hex(brand_bg_color, bg_top)
+    bg_meta: dict | None = None
+    if background_config:
+        from .background_engine import render_dynamic_background_plate, resolve_scene_backgrounds
 
-    canvas = _create_premium_backdrop(width, height, top_hex, bg_bottom, accent_hex, secondary_hex)
+        bg_plan = resolve_scene_backgrounds(
+            background_config=background_config,
+            category=category,
+            recent_background_ids=list(recent_background_ids),
+            scene_count=1,
+        )
+        lead_bg = bg_plan["scenes"][0]
+        accent_hex = lead_bg["primary"]
+        secondary_hex = lead_bg["secondary"]
+        canvas = render_dynamic_background_plate(
+            width, height, lead_bg, scene_idx=0, include_particles=True
+        ).convert("RGB")
+        bg_meta = {
+            "mode": bg_plan["mode"],
+            "preset_id": bg_plan["preset_id"],
+            "preset_label": bg_plan["preset_label"],
+            "primary_color": lead_bg["primary"],
+            "secondary_color": lead_bg["secondary"],
+            "gradient_intensity": lead_bg["gradient_intensity"],
+            "spotlight_position": lead_bg["spotlight_position"],
+            "bg_blur": lead_bg["bg_blur"],
+            "is_light": lead_bg["is_light"],
+        }
+    else:
+        accent_hex = _safe_hex(brand_primary_color, default_accent)
+        secondary_hex = _safe_hex(brand_secondary_color, "#10B981")
+        top_hex = _safe_hex(brand_bg_color, bg_top)
+        canvas = _create_premium_backdrop(width, height, top_hex, bg_bottom, accent_hex, secondary_hex)
     draw = ImageDraw.Draw(canvas)
 
     margin = 64
@@ -1077,6 +1106,11 @@ def render_promotional_graphic(
     )
     cursor_y += 38
 
+    is_light_bg = bool(bg_meta and bg_meta.get("is_light"))
+    title_fill = "#0F172A" if is_light_bg else "#F8FAFC"
+    spec_card_fill = (255, 255, 255, 232) if is_light_bg else (18, 30, 54, 224)
+    spec_text_fill = "#0F172A" if is_light_bg else "#E2E8F0"
+
     title_size = 44 if len(product_title or "") < 46 else 38
     t_lat, t_ta = _load_font_pair(font_path, title_size, bold=True)
     title_lines = wrap_mixed_text(draw, product_title, t_lat, t_ta, content_width, max_lines=3 if is_tall else 2)
@@ -1084,7 +1118,7 @@ def render_promotional_graphic(
     for line in title_lines:
         if cursor_y + title_line_h > disc_top_y - 120:
             break
-        _draw_mixed_text(draw, (margin, cursor_y), line, fill="#F8FAFC", latin_font=t_lat, tamil_font=t_ta)
+        _draw_mixed_text(draw, (margin, cursor_y), line, fill=title_fill, latin_font=t_lat, tamil_font=t_ta)
         cursor_y += title_line_h
     cursor_y += 18
 
@@ -1124,8 +1158,8 @@ def render_promotional_graphic(
                     canvas,
                     (cx0, cy0, cx0 + col_w, cy0 + 64),
                     radius=14,
-                    fill_rgba=(18, 30, 54, 224),
-                    border_rgba=(148, 163, 184, 52),
+                    fill_rgba=spec_card_fill,
+                    border_rgba=(148, 163, 184, 72 if is_light_bg else 52),
                     border_width=1,
                     shadow=False,
                 )
@@ -1136,7 +1170,7 @@ def render_promotional_graphic(
                         draw,
                         (cx0 + 48, cy0 + 17),
                         clipped[0],
-                        fill="#E2E8F0",
+                        fill=spec_text_fill,
                         latin_font=sp_lat,
                         tamil_font=sp_ta,
                     )
@@ -1148,8 +1182,8 @@ def render_promotional_graphic(
                     canvas,
                     (margin, cursor_y, width - margin, cursor_y + 64),
                     radius=14,
-                    fill_rgba=(18, 30, 54, 224),
-                    border_rgba=(148, 163, 184, 52),
+                    fill_rgba=spec_card_fill,
+                    border_rgba=(148, 163, 184, 72 if is_light_bg else 52),
                     border_width=1,
                     shadow=False,
                 )
@@ -1160,7 +1194,7 @@ def render_promotional_graphic(
                         draw,
                         (margin + 50, cursor_y + 17),
                         clipped[0],
-                        fill="#E2E8F0",
+                        fill=spec_text_fill,
                         latin_font=sp_lat,
                         tamil_font=sp_ta,
                     )
@@ -1179,6 +1213,7 @@ def render_promotional_graphic(
         "is_verified_deal": bool(is_verified_deal),
         "header_label": header_label,
         "font_diagnostics": diag,
+        **({"background_engine": bg_meta} if bg_meta else {}),
     }
 
 

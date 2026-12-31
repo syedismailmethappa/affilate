@@ -1,9 +1,11 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from .views import (
+    BackgroundPresetListView,
     ContentDraftViewSet,
     ContentTemplateViewSet,
     MediaAssetViewSet,
+    MotionStyleListView,
     MusicTrackDeleteView,
     MusicTrackListView,
     MusicTrackUploadView,
@@ -30,5 +32,7 @@ urlpatterns = [
     path("music-tracks/", MusicTrackListView.as_view(), name="music-track-list"),
     path("music-tracks/upload/", MusicTrackUploadView.as_view(), name="music-track-upload"),
     path("music-tracks/<uuid:pk>/", MusicTrackDeleteView.as_view(), name="music-track-delete"),
+    path("backgrounds/", BackgroundPresetListView.as_view(), name="background-preset-list"),
+    path("motions/", MotionStyleListView.as_view(), name="motion-style-list"),
     path("", include(router.urls)),
 ]

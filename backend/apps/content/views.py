@@ -840,7 +840,16 @@ class StudioRenderImageView(APIView):
             if not ContentDraft.objects.filter(id=draft_id, workspace=ws).exists():
                 return Response({"detail": "Draft not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
 
-        dedupe_key = f"render_image:{ws.id}:{product.id}:{format_type}:{preset_key}:{language}"
+        from apps.media_pipeline.background_engine import (
+            background_config_hash,
+            normalize_background_config,
+        )
+
+        raw_bg = request.data.get("background_config")
+        bg_config = normalize_background_config(raw_bg) if isinstance(raw_bg, dict) else None
+        bg_hash = background_config_hash(bg_config) if bg_config else "default"
+
+        dedupe_key = f"render_image:{ws.id}:{product.id}:{format_type}:{preset_key}:{language}:{bg_hash}"
         existing = find_duplicate_active_render_job(ws, AutomationJob.JobType.RENDER_IMAGE, dedupe_key)
         if existing:
             return Response(
@@ -866,6 +875,7 @@ class StudioRenderImageView(APIView):
                 "format_type": format_type,
                 "preset_key": preset_key,
                 "language": language,
+                **({"background_config": bg_config} if bg_config else {}),
                 "stage": "queued",
                 "progress_pct": 0,
                 "has_authorized_media": has_rights,
@@ -1014,13 +1024,34 @@ class StudioRenderReelView(APIView):
         script = ""
         normalized = ""
 
+        from apps.media_pipeline.background_engine import (
+            background_config_hash,
+            normalize_background_config,
+        )
         from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+        from apps.media_pipeline.motion_engine import (
+            motion_config_hash,
+            normalize_motion_config,
+            resolve_motion_style,
+        )
         from apps.media_pipeline.templates_library import resolve_cinematic_template
 
         resolved_template = resolve_cinematic_template(
             str(request.data.get("template_id") or preset_key).strip()
         )
         template_id = str(resolved_template["id"])
+        raw_bg = request.data.get("background_config")
+        bg_config = normalize_background_config(raw_bg) if isinstance(raw_bg, dict) else None
+        bg_hash = background_config_hash(bg_config) if bg_config else "default"
+
+        raw_motion = request.data.get("motion_config")
+        motion_config = normalize_motion_config(raw_motion) if isinstance(raw_motion, dict) else None
+        if motion_config and motion_config.get("style"):
+            animation_style = str(motion_config["style"])
+        else:
+            animation_style = str(resolve_motion_style(animation_style)["id"])
+        motion_hash = motion_config_hash(motion_config) if motion_config else "default"
+
         raw_force = request.data.get("force_rerender", False)
         force_rerender = (
             raw_force
@@ -1032,7 +1063,7 @@ class StudioRenderReelView(APIView):
             duration_target = max(15, min(duration_target, 25))
             dedupe_key = (
                 f"render_video:{ws.id}:{product.id}:music:{language}:"
-                f"{CINEMATIC_RENDERER_VERSION}:{template_id}:"
+                f"{CINEMATIC_RENDERER_VERSION}:{template_id}:{bg_hash}:{motion_hash}:"
                 f"{music_style}:{music_track_id or 'auto'}:{animation_style}:{duration_target}:{preset_key}"
             )
         else:
@@ -1134,6 +1165,8 @@ class StudioRenderReelView(APIView):
                 "renderer_version": renderer_version,
                 "brand_primary_color": brand_primary_color,
                 "scene_overrides": scene_overrides,
+                **({"background_config": bg_config} if bg_config else {}),
+                **({"motion_config": motion_config} if motion_config else {}),
                 "music_volume": music_volume,
                 "duration_target_seconds": duration_target,
                 "preset_key": preset_key,
@@ -1649,3 +1682,49 @@ class StudioSchedulePostView(APIView):
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
+
+
+class BackgroundPresetListView(APIView):
+    """Read-only catalog of the 12 Dynamic Cinematic Background Engine presets & controls."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from apps.media_pipeline.background_engine import (
+            BACKGROUND_MODES,
+            SPOTLIGHT_POSITIONS,
+            list_background_presets,
+        )
+
+        return Response(
+            {
+                "presets": list_background_presets(),
+                "modes": list(BACKGROUND_MODES),
+                "spotlight_positions": list(SPOTLIGHT_POSITIONS),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class MotionStyleListView(APIView):
+    """Read-only catalog of the 12 Premium Product Motion V3 animation styles & modes."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from apps.media_pipeline.motion_engine import (
+            MOTION_MODES,
+            MOTION_RENDERER_VERSION,
+            list_motion_styles,
+        )
+
+        return Response(
+            {
+                "renderer_version": MOTION_RENDERER_VERSION,
+                "styles": list_motion_styles(),
+                "modes": list(MOTION_MODES),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+

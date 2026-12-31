@@ -1,6 +1,8 @@
 // Typed Django 5.2 REST Framework API client.
 // Tokens are kept strictly in JS memory rather than localStorage.
 
+import type { BackgroundConfig } from './backgroundPresets';
+import type { MotionConfig } from './motionPresets';
 import type {
   AutomationJobRecord,
   BulkReviewResponse,
@@ -918,6 +920,7 @@ export function enqueueImageRender(
     format_type: '1080x1080' | '1080x1350' | '1080x1920';
     preset_key: string;
     language: 'en' | 'ta';
+    background_config?: BackgroundConfig;
   }
 ): Promise<{
   duplicate: boolean;
@@ -979,6 +982,8 @@ export function enqueueReelRender(
     layered_composition?: boolean;
     renderer_version?: string;
     force_rerender?: boolean;
+    background_config?: BackgroundConfig;
+    motion_config?: MotionConfig;
     ugc_spec?: {
       outfit_style?: string;
       room_setting?: string;
