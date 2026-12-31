@@ -245,35 +245,37 @@ def test_real_ffmpeg_dynamic_background_presets_preserve_product_colors():
     def _sample_rgb(video_path: str, ts: float, x: int, y: int) -> tuple[int, int, int]:
         raw = subprocess.check_output(
             [
-                "ffmpeg", "-v", "error", "-ss", f"{ts:.2f}", "-i", video_path,
+                "ffmpeg", "-nostdin", "-v", "error", "-ss", f"{ts:.2f}", "-i", video_path,
                 "-frames:v", "1", "-vf", f"crop=16:16:{x}:{y}",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ]
+            ],
+            stdin=subprocess.DEVNULL, timeout=30,
         )
         n = len(raw) // 3
         return (sum(raw[0::3]) // n, sum(raw[1::3]) // n, sum(raw[2::3]) // n)
 
     with tempfile.TemporaryDirectory() as td:
+        run_kw = dict(check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         audio = str(Path(td) / "track.m4a")
         subprocess.run(
-            ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:a", "aac", audio],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:a", "aac", audio],
+            **run_kw,
         )
         subj = str(Path(td) / "subj.png")
         hud = str(Path(td) / "hud.png")
         subprocess.run(
             [
-                "ffmpeg", "-y",
+                "ffmpeg", "-nostdin", "-y",
                 "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba",
                 "-f", "lavfi", "-i", "color=c=0x00FF00@1.0:s=540x960:d=1,format=rgba",
                 "-filter_complex", "[0:v][1:v]overlay=x=270:y=480:format=auto",
                 "-frames:v", "1", subj,
             ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **run_kw,
         )
         subprocess.run(
-            ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba", "-frames:v", "1", hud],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba", "-frames:v", "1", hud],
+            **run_kw,
         )
 
         sampled: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {}
@@ -284,8 +286,8 @@ def test_real_ffmpeg_dynamic_background_presets_preserve_product_colors():
         ):
             bg = str(Path(td) / f"bg_{preset_id}.png")
             subprocess.run(
-                ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={bg_hex}:s=1240x2204:d=1,format=rgba", "-frames:v", "1", bg],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", f"color=c={bg_hex}:s=1240x2204:d=1,format=rgba", "-frames:v", "1", bg],
+                **run_kw,
             )
             resolved = resolve_scene_backgrounds(
                 background_config={

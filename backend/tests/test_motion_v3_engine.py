@@ -156,43 +156,44 @@ def _make_test_assets(td: Path) -> tuple[str, str, str, str, str]:
     shd = str(td / "shd.png")
     subj = str(td / "subj.png")
     hud = str(td / "hud.png")
+    run_kw = dict(check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:a", "aac", audio],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:a", "aac", audio],
+        **run_kw,
     )
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x04122B:s=1240x2204:d=1,format=rgba", "-frames:v", "1", bg],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "color=c=0x04122B:s=1240x2204:d=1,format=rgba", "-frames:v", "1", bg],
+        **run_kw,
     )
     subprocess.run(
         [
-            "ffmpeg", "-y",
+            "ffmpeg", "-nostdin", "-y",
             "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba",
             "-f", "lavfi", "-i", "color=c=0x000000@0.65:s=580x120:d=1,format=rgba",
             "-filter_complex", "[0:v][1:v]overlay=x=250:y=1380:format=auto",
             "-frames:v", "1", shd,
         ],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **run_kw,
     )
     subprocess.run(
         [
-            "ffmpeg", "-y",
+            "ffmpeg", "-nostdin", "-y",
             "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba",
             "-f", "lavfi", "-i", "color=c=0x00FF00@1.0:s=540x960:d=1,format=rgba",
             "-filter_complex", "[0:v][1:v]overlay=x=270:y=480:format=auto",
             "-frames:v", "1", subj,
         ],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **run_kw,
     )
     subprocess.run(
         [
-            "ffmpeg", "-y",
+            "ffmpeg", "-nostdin", "-y",
             "-f", "lavfi", "-i", "color=c=black@0.0:s=1080x1920:d=1,format=rgba",
             "-f", "lavfi", "-i", "color=c=0xFFFFFF@0.95:s=700x80:d=1,format=rgba",
             "-filter_complex", "[0:v][1:v]overlay=x=190:y=1540:format=auto",
             "-frames:v", "1", hud,
         ],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **run_kw,
     )
     return audio, bg, shd, subj, hud
 
@@ -230,31 +231,38 @@ def test_real_ffmpeg_all_12_styles_parse_and_render_frames():
                 preset="ultrafast",
             )
             assert meta["valid"] is True, f"Invalid FFprobe output for {style['id']}"
+            assert meta["pipeline"] == "staged_v3"
             assert meta["width"] == 270 and meta["height"] == 480
             assert meta["video_codec"] == "h264" and meta["audio_codec"] == "aac"
             assert meta["motion_style"] == style["id"]
             assert meta["independent_shadow_layer"] is True
             assert meta["render_elapsed_seconds"] < 30.0
+            assert 1.6 <= meta["duration_seconds"] <= 2.3
+            for off in meta["xfade_offsets"]:
+                assert 0.0 <= off < meta["duration_seconds"]
             style_diagnostics[style["id"]] = {
                 "elapsed_s": meta["render_elapsed_seconds"],
                 "duration_s": meta["duration_seconds"],
                 "size_bytes": meta["file_size_bytes"],
                 "has_transitions": meta["has_transitions"],
+                "stages": meta["stage_timings_seconds"],
             }
         assert len(style_diagnostics) == 12
 
         # Confirm two distinct motion styles produce visibly different frame bytes
         f_float = subprocess.check_output(
             [
-                "ffmpeg", "-v", "error", "-ss", "0.4", "-i", str(td / "check_floating_reveal.mp4"),
+                "ffmpeg", "-nostdin", "-v", "error", "-ss", "0.4", "-i", str(td / "check_floating_reveal.mp4"),
                 "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ]
+            ],
+            stdin=subprocess.DEVNULL, timeout=30,
         )
         f_diag = subprocess.check_output(
             [
-                "ffmpeg", "-v", "error", "-ss", "0.4", "-i", str(td / "check_diagonal_product_entry.mp4"),
+                "ffmpeg", "-nostdin", "-v", "error", "-ss", "0.4", "-i", str(td / "check_diagonal_product_entry.mp4"),
                 "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ]
+            ],
+            stdin=subprocess.DEVNULL, timeout=30,
         )
         avg_diff = sum(abs(a - b) for a, b in zip(f_float, f_diag)) / len(f_float)
         assert avg_diff > 2.0, f"Expected visibly distinct motion frames, got avg_diff={avg_diff:.3f}"
@@ -285,20 +293,25 @@ def test_real_ffmpeg_full_hd_1080x1920_end_to_end():
             motion_config={"mode": "manual", "style": "floating_reveal", "speed": 1.0, "intensity": 0.85},
         )
         assert meta["valid"] is True
+        assert meta["pipeline"] == "staged_v3"
         assert meta["renderer_version"] == MOTION_RENDERER_VERSION
         assert meta["independent_shadow_layer"] is True
         assert meta["width"] == 1080 and meta["height"] == 1920
         assert meta["fps"] == 30.0
         assert meta["video_codec"] == "h264" and meta["audio_codec"] == "aac"
         assert meta["render_elapsed_seconds"] > 0
+        assert 4.5 <= meta["duration_seconds"] <= 5.4
+        for off in meta["xfade_offsets"]:
+            assert 0.0 <= off < meta["duration_seconds"]
 
         # Extract center product RGB and verify original green product pixels stay unaltered
         raw_subj = subprocess.check_output(
             [
-                "ffmpeg", "-v", "error", "-ss", "0.5", "-i", out_hd,
+                "ffmpeg", "-nostdin", "-v", "error", "-ss", "0.5", "-i", out_hd,
                 "-frames:v", "1", "-vf", "crop=16:16:530:950",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ]
+            ],
+            stdin=subprocess.DEVNULL, timeout=30,
         )
         r, g, b = sum(raw_subj[0::3]) // 256, sum(raw_subj[1::3]) // 256, sum(raw_subj[2::3]) // 256
         assert g > 180 and g > r + 120 and g > b + 120, f"Product color altered: {(r, g, b)}"
