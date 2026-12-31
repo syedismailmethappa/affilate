@@ -56,6 +56,43 @@ _BLOCKED_MUSIC_HOSTS = (
     "soundcloud.com",
 )
 
+_MODULE_DIR = Path(__file__).resolve().parent
+_REPO_FONTS_DIR = _MODULE_DIR.parent.parent / "assets" / "fonts"
+_ROOT_FONTS_DIR = _MODULE_DIR.parent.parent.parent / "assets" / "fonts"
+repo_fonts_dir = _REPO_FONTS_DIR
+
+
+def _resolve_worker_fonts_dir() -> Path | None:
+    """Resolve valid font directory relative to module/repository or system."""
+    for candidate in (_REPO_FONTS_DIR, _ROOT_FONTS_DIR):
+        if candidate.exists() and candidate.is_dir():
+            return candidate
+    try:
+        from apps.media_pipeline.image_renderer import get_resolved_fonts_dir
+        resolved = get_resolved_fonts_dir()
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return _REPO_FONTS_DIR if _REPO_FONTS_DIR.exists() else None
+
+
+def _resolve_worker_font_path(script: str = "ta") -> str | None:
+    """Resolve primary font path for cinematic rendering across Ubuntu and Windows."""
+    try:
+        from apps.media_pipeline.image_renderer import get_default_font_path
+        font = get_default_font_path(script, bold=False)
+        if font:
+            return font
+    except Exception:
+        pass
+    for fdir in (_REPO_FONTS_DIR, _ROOT_FONTS_DIR):
+        if fdir.exists():
+            target = fdir / ("NotoSansTamil-Regular.ttf" if script == "ta" else "NotoSans-Regular.ttf")
+            if target.exists():
+                return str(target)
+    return None
+
 
 def _bootstrap_django() -> None:
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -647,7 +684,7 @@ def execute_video_render(
                         product_image_path=image_path,
                         product_closeup_path=closeup_path,
                         product_shadow_path=shadow_path,
-                        font_path=repo_fonts_dir / "NotoSansTamil-Regular.ttf" if (repo_fonts_dir / "NotoSansTamil-Regular.ttf").exists() else None,
+                        font_path=_resolve_worker_font_path("ta"),
                         brand_name=brand["store_name"],
                         brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
                         brand_secondary_color=brand["secondary_color"],
@@ -774,7 +811,7 @@ def execute_video_render(
                     ass_subtitle_path=ass_path,
                     output_mp4_path=mp4_path,
                     total_duration=actual_duration,
-                    fonts_dir=repo_fonts_dir if repo_fonts_dir.exists() else None,
+                    fonts_dir=_resolve_worker_fonts_dir(),
                 )
                 extra_codec_info = {
                     "music_only": False,

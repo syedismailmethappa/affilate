@@ -54,7 +54,9 @@ PRESET_PALETTES: dict[str, tuple[str, str, str, str, str]] = {
 }
 
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-_REPO_FONTS_DIR = Path(__file__).resolve().parent.parent.parent / "assets" / "fonts"
+_MODULE_DIR = Path(__file__).resolve().parent
+_REPO_FONTS_DIR = _MODULE_DIR.parent.parent / "assets" / "fonts"
+_ROOT_FONTS_DIR = _MODULE_DIR.parent.parent.parent / "assets" / "fonts"
 
 
 def check_raqm_support() -> bool:
@@ -197,6 +199,8 @@ def _candidate_font_paths(script: str, bold: bool) -> list[str]:
         static = [
             str(_REPO_FONTS_DIR / f"NotoSansTamil-{weight}.ttf"),
             str(_REPO_FONTS_DIR / "NotoSansTamil-Regular.ttf"),
+            str(_ROOT_FONTS_DIR / f"NotoSansTamil-{weight}.ttf"),
+            str(_ROOT_FONTS_DIR / "NotoSansTamil-Regular.ttf"),
             f"/usr/share/fonts/truetype/noto/NotoSansTamil-{weight}.ttf",
             f"/usr/share/fonts/opentype/noto/NotoSansTamil-{weight}.otf",
             f"/usr/share/fonts/truetype/noto/NotoSansTamilUI-{weight}.ttf",
@@ -214,6 +218,8 @@ def _candidate_font_paths(script: str, bold: bool) -> list[str]:
         static = [
             str(_REPO_FONTS_DIR / f"NotoSans-{weight}.ttf"),
             str(_REPO_FONTS_DIR / "NotoSans-Regular.ttf"),
+            str(_ROOT_FONTS_DIR / f"NotoSans-{weight}.ttf"),
+            str(_ROOT_FONTS_DIR / "NotoSans-Regular.ttf"),
             f"/usr/share/fonts/truetype/noto/NotoSans-{weight}.ttf",
             f"/usr/share/fonts/opentype/noto/NotoSans-{weight}.otf",
             f"/usr/share/fonts/truetype/dejavu/DejaVuSans-{weight}.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -249,6 +255,27 @@ def get_font_diagnostics() -> dict[str, object]:
         "latin_bold_font": lat_bold[0] if lat_bold else None,
         "fonts_ready": bool(ta_reg and lat_reg),
     }
+
+
+def get_resolved_fonts_dir() -> Path | None:
+    """Resolve font directory relative to module or repository for FFmpeg/subtitles."""
+    for candidate in (_REPO_FONTS_DIR, _ROOT_FONTS_DIR):
+        if candidate.exists() and candidate.is_dir():
+            return candidate
+    diag = get_font_diagnostics()
+    ta = diag.get("tamil_font")
+    if ta and Path(str(ta)).exists():
+        return Path(str(ta)).parent
+    lat = diag.get("latin_font")
+    if lat and Path(str(lat)).exists():
+        return Path(str(lat)).parent
+    return _REPO_FONTS_DIR if _REPO_FONTS_DIR.exists() else None
+
+
+def get_default_font_path(script: str = "ta", bold: bool = False) -> str | None:
+    """Return the primary discovered font path for the specified script."""
+    candidates = _candidate_font_paths(script, bold=bold)
+    return candidates[0] if candidates else None
 
 
 def _load_font_for_script(

@@ -93,3 +93,93 @@ def test_local_cutout_permission_gate(tmp_path: Path):
     out_path = tmp_path / "cutout.png"
     res = remove_product_background_locally(im_path, out_path, allow_modification=False)
     assert res["cutout_applied"] is False
+
+
+def test_cinematic_storyboard_generation_with_authorized_image(tmp_path: Path):
+    """Execute actual unmocked cinematic storyboard generation with an authorized image."""
+    from PIL import Image
+
+    prod_img = tmp_path / "authorized_product.png"
+    im = Image.new("RGBA", (500, 500), (30, 100, 220, 255))
+    im.save(prod_img, format="PNG")
+
+    out_dir = tmp_path / "storyboard_layers"
+    storyboard = render_cinematic_storyboard_layers(
+        output_dir=out_dir,
+        template_id="cinematic_tech_reveal",
+        product_title="Sony WH-1000XM5 Wireless Headphones",
+        merchant="Amazon India",
+        price_text="₹26,990",
+        original_price_text="₹34,990",
+        disclosure="விளம்பரம்: தகுதிபெறும் வாங்குதல்களில் கமிஷன் பெறப்படுகிறது.",
+        has_media_rights=True,
+        block_without_rights=True,
+        product_image_path=prod_img,
+        font_path=None,
+        brand_name="TechDeals AI",
+        specs=["Active Noise Cancelling", "30H Battery Life", "Multipoint Pairing"],
+        is_verified_deal=True,
+        language="ta",
+    )
+
+    assert storyboard["scene_count"] == 4
+    assert len(storyboard["scenes"]) == 4
+    assert storyboard["template_id"] == "cinematic_tech_reveal"
+    assert storyboard["used_text_only_fallback"] is False
+    assert storyboard["layered_composition"] is True
+    assert storyboard["is_verified_deal"] is True
+
+    expected_scenes = ["reveal", "hero_feature", "specs", "cta"]
+    for idx, scene in enumerate(storyboard["scenes"]):
+        assert scene["name"] == expected_scenes[idx]
+        assert Path(scene["bg_path"]).exists()
+        assert Path(scene["subject_path"]).exists()
+        assert Path(scene["hud_path"]).exists()
+        assert Path(scene["path"]).exists()
+
+        with Image.open(scene["path"]) as comp_img:
+            assert comp_img.size == (1080, 1920)
+        with Image.open(scene["bg_path"]) as bg_img:
+            assert bg_img.size == (1240, 2204)
+        with Image.open(scene["hud_path"]) as hud_img:
+            assert hud_img.size == (1080, 1920)
+        with Image.open(scene["subject_path"]) as subj_img:
+            assert subj_img.size == (1080, 1920)
+
+
+def test_cinematic_storyboard_permission_safeguard_without_media_rights(tmp_path: Path):
+    """Verify missing authorized media strictly blocks render when required."""
+    with pytest.raises(PermissionError, match="Authorized product media is required"):
+        render_cinematic_storyboard_layers(
+            output_dir=tmp_path / "blocked",
+            template_id="cinematic_tech_reveal",
+            product_title="Unauthorized Product",
+            merchant="Amazon",
+            price_text="₹999",
+            disclosure="Affiliate link",
+            has_media_rights=False,
+            block_without_rights=True,
+        )
+
+
+def test_worker_font_resolution_and_no_undefined_repo_fonts_dir():
+    """Verify font directory and path resolution without NameError or undefined references."""
+    from apps.media_pipeline import worker
+    from apps.media_pipeline.image_renderer import get_default_font_path, get_resolved_fonts_dir
+
+    assert hasattr(worker, "repo_fonts_dir")
+    assert isinstance(worker.repo_fonts_dir, Path)
+
+    # Resolution helpers must execute without raising NameError or unhandled exceptions
+    fonts_dir = worker._resolve_worker_fonts_dir()
+    assert fonts_dir is None or isinstance(fonts_dir, Path)
+
+    ta_font_path = worker._resolve_worker_font_path("ta")
+    assert ta_font_path is None or isinstance(ta_font_path, str)
+
+    renderer_fonts_dir = get_resolved_fonts_dir()
+    assert renderer_fonts_dir is None or isinstance(renderer_fonts_dir, Path)
+
+    renderer_font_path = get_default_font_path("ta")
+    assert renderer_font_path is None or isinstance(renderer_font_path, str)
+
