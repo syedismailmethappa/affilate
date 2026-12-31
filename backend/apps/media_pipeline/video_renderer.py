@@ -633,7 +633,7 @@ def render_cinematic_layered_reel(
             )
 
             filter_parts.append(
-                f"[{hud_i}:v]scale=1080:1920:force_original_aspect_ratio=exact,"
+                f"[{hud_i}:v]scale=1080:1920,"
                 f"setsar=1,format=rgba[hud{idx}]"
             )
 
