@@ -465,7 +465,7 @@ def test_media_publish_http_400_records_sanitized_diagnostics_and_flags_reconcil
 
     error_body = {
         "error": {
-            "message": f"Media ID is not available (token={RAW_TEST_TOKEN})",
+            "message": f"Media ID is not available (token={RAW_TEST_TOKEN}, code=OAUTH_SECRET_CODE_777)",
             "type": "OAuthException",
             "code": 9007,
             "error_subcode": 2207027,
@@ -518,10 +518,19 @@ def test_media_publish_http_400_records_sanitized_diagnostics_and_flags_reconcil
 
     # Strict credential leakage protection across DB payload, job error, post, AuditLog, and Telegram.
     assert RAW_TEST_TOKEN not in str(diag)
+    assert "OAUTH_SECRET_CODE_777" not in str(diag)
     assert RAW_TEST_TOKEN not in job.failure_reason
+    assert "OAUTH_SECRET_CODE_777" not in job.failure_reason
     assert RAW_TEST_TOKEN not in post.skip_reason
-    assert telegram_texts and "9007" in telegram_texts[0] and "AZtrace_12345_XYZ" in telegram_texts[0]
-    assert RAW_TEST_TOKEN not in telegram_texts[0]
+    assert "OAUTH_SECRET_CODE_777" not in post.skip_reason
+    assert telegram_texts
+    tg_msg = telegram_texts[0]
+    assert "Meta error 9007" in tg_msg and "9007" in tg_msg
+    assert "2207027" in tg_msg
+    assert "OAuthException" in tg_msg
+    assert "AZtrace_12345_XYZ" in tg_msg
+    assert RAW_TEST_TOKEN not in tg_msg
+    assert "OAUTH_SECRET_CODE_777" not in tg_msg
     audit = AuditLog.objects.filter(
         workspace=workspace_a, action="automation.publish.reconciliation_required"
     ).first()

@@ -10,6 +10,7 @@ Safeguards:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone as dt_timezone
+import re
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -91,6 +92,18 @@ def _scrub_secret_value(val: Any, *, access_token: str = "", max_len: int = 320)
     return sanitize_error_message(text, max_length=max_len)
 
 
+def _validated_meta_numeric_code(val: Any) -> int | None:
+    """Validate numeric Meta Graph error codes/subcodes so strings cannot smuggle secrets."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    text = str(val).strip()
+    if re.fullmatch(r"-?\d{1,10}", text):
+        return int(text)
+    return None
+
+
 def parse_meta_error_response(resp, stage: str, *, access_token: str = "") -> dict[str, Any]:
     """Parse Meta Graph JSON error responses into sanitized, actionable diagnostics without leaking tokens."""
     http_status = getattr(resp, "status_code", None)
@@ -114,8 +127,8 @@ def parse_meta_error_response(resp, stage: str, *, access_token: str = "") -> di
         "stage": stage,
         "http_status": http_status,
         "message": _scrub_secret_value(raw_message, access_token=access_token, max_len=320),
-        "code": err.get("code"),
-        "error_subcode": err.get("error_subcode"),
+        "code": _validated_meta_numeric_code(err.get("code")),
+        "error_subcode": _validated_meta_numeric_code(err.get("error_subcode")),
         "type": _scrub_secret_value(err.get("type"), access_token=access_token, max_len=80)
         if err.get("type")
         else None,
@@ -141,10 +154,12 @@ def format_meta_diagnostic_summary(diag: dict[str, Any]) -> str:
         prefix += f" HTTP {http_status}"
 
     parts: list[str] = []
-    if diag.get("code") is not None:
-        parts.append(f"code={diag['code']}")
-    if diag.get("error_subcode") is not None:
-        parts.append(f"subcode={diag['error_subcode']}")
+    numeric_code = _validated_meta_numeric_code(diag.get("code"))
+    if numeric_code is not None:
+        parts.append(f"Meta error {numeric_code}")
+    numeric_subcode = _validated_meta_numeric_code(diag.get("error_subcode"))
+    if numeric_subcode is not None:
+        parts.append(f"subcode={numeric_subcode}")
     if diag.get("type"):
         parts.append(f"type={diag['type']}")
     if diag.get("fbtrace_id"):

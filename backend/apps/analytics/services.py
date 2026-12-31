@@ -183,9 +183,13 @@ def send_workspace_telegram_message(workspace, text: str) -> bool:
     if not token or not chat_id:
         return False
 
+    from apps.core.security import sanitize_error_message
+
+    cleaned_text = (text or "").replace(token, "[REDACTED]")
+    safe_text = sanitize_error_message(cleaned_text, max_length=3500)
     resp = requests.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": f"[{workspace.name}]\n{text}"},
+        json={"chat_id": chat_id, "text": f"[{workspace.name}]\n{safe_text}"},
         timeout=15,
     )
     return resp.status_code == 200
