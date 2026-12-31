@@ -1092,3 +1092,82 @@ class DiscoveryV2GoogleTrendsSyncView(APIView):
         )
         resp["Cache-Control"] = "no-store"
         return resp
+
+
+class DiscoveryV3OverviewView(APIView):
+    """Live Intelligent Product Research V3 overview (zero fabricated products/metrics)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .research_v3 import build_research_v3_overview
+
+        workspace, err = _resolve_member_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        category_slug = (request.query_params.get("category") or "").strip()
+        resp = Response(build_research_v3_overview(workspace, category_slug=category_slug))
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class DiscoveryV3CalendarView(APIView):
+    """Read or update configurable Indian festival & seasonal shopping calendar (editor+)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .research_v3 import get_workspace_seasonal_calendar_v3
+
+        workspace, err = _resolve_member_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        return Response({"events": get_workspace_seasonal_calendar_v3(workspace)})
+
+    def patch(self, request):
+        from .research_v3 import save_workspace_seasonal_calendar_v3
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        updated = save_workspace_seasonal_calendar_v3(workspace, request.data, actor=request.user)
+        return Response({"events": updated})
+
+
+class DiscoveryV3TelegramSendView(APIView):
+    """Send up to 10 combined daily research opportunities via Telegram (editor+)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .research_v3 import send_daily_research_v3_telegram_batch
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        raw_max = request.data.get("max_to_send")
+        if raw_max in (None, ""):
+            max_to_send = 10
+        else:
+            try:
+                max_to_send = int(raw_max)
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "max_to_send must be an integer between 1 and 10."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        res = send_daily_research_v3_telegram_batch(
+            workspace,
+            actor=request.user,
+            max_to_send=max_to_send,
+        )
+        return Response(res)
+

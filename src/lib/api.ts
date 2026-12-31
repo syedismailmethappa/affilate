@@ -1879,3 +1879,137 @@ export function rejectDiscoveryV2Product(
     }
   );
 }
+
+// ---------------------------------------------------------------------------
+// Intelligent Product Research V3 Client API
+// ---------------------------------------------------------------------------
+export interface ResearchV3SeasonalEvent {
+  slug: string;
+  name: string;
+  enabled: boolean;
+  start_month: number;
+  start_day: number;
+  end_month: number;
+  end_day: number;
+  lead_days: number;
+  categories: string[];
+  keywords: string[];
+  phase: 'active' | 'advance_prep' | 'upcoming' | 'inactive' | 'disabled';
+  is_actionable: boolean;
+  days_until_start: number;
+  window_start: string;
+  window_end: string;
+}
+
+export interface ResearchV3OpportunityItem {
+  opportunity_id: string;
+  query: string;
+  category_v2: string | null;
+  category_v2_label: string | null;
+  evidence_type: 'trending_search_interest' | 'seasonal_heuristic' | 'heuristic_suggestion';
+  evidence_label: string;
+  is_verified_trend: boolean;
+  sales_verified: false;
+  recommendation_reason: string;
+  amazon_search_url: string;
+  source_url?: string;
+  approx_traffic_label?: string | null;
+  event_name?: string;
+  event_phase?: string;
+  days_until_start?: number;
+  category_performance_status?: string;
+  asin: null;
+  affiliate_link_required: boolean;
+  content_generation_blocked: boolean;
+}
+
+export interface ResearchV3TopProduct extends DiscoveryV2ProductCard {
+  ig_posts: number;
+  ig_impressions: number | null;
+  ig_reach: number | null;
+  recent_promotion_count: number;
+  repetitive_promotion_warning: boolean;
+  performance_measured: boolean;
+  performance_rank_score: number;
+}
+
+export interface ResearchV3CategoryPerformance {
+  category_v2: string;
+  category_v2_label: string;
+  product_count: number;
+  tracked_clicks: number;
+  reported_conversions: number;
+  ig_live_posts: number;
+  ig_impressions: number;
+  ig_reach: number;
+  has_ig_metrics: boolean;
+  has_click_data: boolean;
+  performance_status: 'measured' | 'insufficient_data';
+  priority_boost: number;
+}
+
+export interface ResearchV3TelegramQuota {
+  daily_cap: number;
+  sent_today: number;
+  remaining_today: number;
+  date_ist: string;
+}
+
+export interface ResearchV3OverviewResponse {
+  version: string;
+  workspace_id: string;
+  google_trends_health: GoogleTrendsFeedHealth;
+  live_trends: ResearchV3OpportunityItem[];
+  seasonal_calendar: ResearchV3SeasonalEvent[];
+  seasonal_opportunities: ResearchV3OpportunityItem[];
+  recommended_keywords: ResearchV3OpportunityItem[];
+  top_performing_products: ResearchV3TopProduct[];
+  affiliate_links_required: DiscoveryV2ProductCard[];
+  category_performance: ResearchV3CategoryPerformance[];
+  telegram_daily_quota: ResearchV3TelegramQuota;
+  safeguards: Record<string, boolean | number>;
+}
+
+export function fetchResearchV3Overview(
+  baseUrl: string,
+  workspaceId: string,
+  category?: string
+): Promise<ResearchV3OverviewResponse> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (category && category !== 'all') params.set('category', category);
+  return apiRequest<ResearchV3OverviewResponse>(
+    baseUrl,
+    `/commerce/discovery/v3/overview/?${params.toString()}`,
+    { method: 'GET' }
+  );
+}
+
+export function updateResearchV3Calendar(
+  baseUrl: string,
+  workspaceId: string,
+  events: Array<Partial<ResearchV3SeasonalEvent> & { slug: string }>
+): Promise<{ events: ResearchV3SeasonalEvent[] }> {
+  return apiRequest(baseUrl, '/commerce/discovery/v3/calendar/', {
+    method: 'PATCH',
+    body: JSON.stringify({ workspace: workspaceId, events }),
+  });
+}
+
+export function sendResearchV3TelegramBatch(
+  baseUrl: string,
+  workspaceId: string,
+  maxToSend = 10
+): Promise<{
+  ok: boolean;
+  sent: number;
+  delivered_telegram: number;
+  skipped_cap: boolean;
+  quota: ResearchV3TelegramQuota;
+  reason?: string;
+}> {
+  return apiRequest(baseUrl, '/commerce/discovery/v3/telegram-send/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, max_to_send: maxToSend }),
+  });
+}
+

@@ -34,6 +34,7 @@ import {
   updateDiscoveryV2Config,
 } from '../lib/api';
 import { AppRoute, Product } from '../types';
+import { ResearchV3Panel } from './ResearchV3Panel';
 import { ErrorBanner, SafeImage } from './ui';
 
 interface DiscoveryPanelProps {
@@ -147,6 +148,7 @@ export function DiscoveryDashboardPanel({
   const invalidateAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['discovery-v2-overview'], refetchType: 'active' }),
+      queryClient.invalidateQueries({ queryKey: ['research-v3-overview'], refetchType: 'active' }),
       queryClient.invalidateQueries({ queryKey: ['discovery-overview'], refetchType: 'active' }),
       queryClient.invalidateQueries({ queryKey: ['workspace-products'], refetchType: 'active' }),
     ]);
@@ -667,6 +669,27 @@ export function DiscoveryDashboardPanel({
             </p>
           )}
         </div>
+      )}
+
+      {/* Intelligent Product Research V3: 5 Tabs + Seasonal Calendar + 10/day Telegram */}
+      {isLive && (
+        <ResearchV3Panel
+          apiBaseUrl={apiBaseUrl!}
+          workspaceId={liveWorkspaceId!}
+          category={v2Category}
+          onAddProductKeyword={(keyword, reason) => {
+            setUrlForm((prev) => ({ ...prev, title: keyword, description: reason }));
+            setAddUrlOpen(true);
+          }}
+          onSelectProduct={onSelectProduct}
+          onMessage={(tone, text) => {
+            setPanelMsg({ tone, text });
+            if (tone === 'ok') onNotify?.(text);
+          }}
+          onDataChanged={() => {
+            void invalidateAll();
+          }}
+        />
       )}
 
       {/* Status Tabs + Category Filter */}

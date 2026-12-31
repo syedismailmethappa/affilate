@@ -1671,13 +1671,28 @@ def run_product_research_v2(
             "sales_verified": False,
         }
 
+    # Send up to 10 combined daily Research V3 recommendations (Google Trends + seasonal + category heuristics).
+    research_v3_summary: dict[str, Any] = {"ok": True, "sent": 0, "skipped_cap": False}
+    if config.get("telegram_link_requests_enabled", True):
+        try:
+            from apps.commerce.research_v3 import send_daily_research_v3_telegram_batch
+
+            research_v3_summary = send_daily_research_v3_telegram_batch(
+                workspace,
+                actor=actor,
+                max_to_send=10,
+            )
+        except Exception as exc:
+            research_v3_summary = {"ok": False, "sent": 0, "error": str(exc)[:200]}
+
     duplicate_groups = find_workspace_duplicate_groups(products)
     summary_text = (
         f"Discovery V2 ({slot_label} IST via {source}): {len(products)} analyzed, "
         f"{ready_count} ready for content, {affiliate_required_count} need affiliate link, "
         f"{media_required_flagged} need media, {exclusions['expired_excluded']} expired / "
         f"{exclusions['unavailable_excluded']} unavailable excluded; "
-        f"Google Trends RSS: {google_trends_summary['new_opportunities_count']} new research opp(s)."
+        f"Google Trends RSS: {google_trends_summary['new_opportunities_count']} new research opp(s); "
+        f"Research V3 Telegram sent: {research_v3_summary.get('sent', 0)}."
     )
     AuditLog.objects.create(
         workspace=workspace,
@@ -1697,6 +1712,7 @@ def run_product_research_v2(
             "link_requests_sent": link_requests_sent,
             "duplicate_groups": len(duplicate_groups),
             "google_trends": google_trends_summary,
+            "research_v3_telegram": research_v3_summary,
             **exclusions,
         },
     )
@@ -1710,6 +1726,7 @@ def run_product_research_v2(
         "media_required_flagged": media_required_flagged,
         "link_requests_sent": link_requests_sent,
         "google_trends": google_trends_summary,
+        "research_v3_telegram": research_v3_summary,
         "exclusions": exclusions,
         "duplicate_groups": duplicate_groups,
         "next_research_at_ist": compute_next_research_slot_ist(config["research_slots_ist"]),
