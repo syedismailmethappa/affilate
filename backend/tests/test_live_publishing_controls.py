@@ -1,4 +1,5 @@
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from django.utils import timezone
@@ -9,6 +10,23 @@ from apps.automation.models import AutomationJob, ScheduledPost
 from apps.automation.queue import get_workspace_publishing_safeguards, is_live_publishing_allowed
 from apps.commerce.models import Product
 from apps.content.models import ContentDraft, MediaAsset
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def _next_ist_morning(hour: int = 10, minute: int = 0):
+    """Return a deterministic future timestamp safely inside one IST day (away from 00:00 IST)."""
+    now_ist = timezone.now().astimezone(IST)
+    target_date = now_ist.date() + timedelta(days=1)
+    return now_ist.replace(
+        year=target_date.year,
+        month=target_date.month,
+        day=target_date.day,
+        hour=hour,
+        minute=minute,
+        second=0,
+        microsecond=0,
+    )
 
 
 def _make_client(user):
@@ -473,7 +491,7 @@ def test_cancelled_dry_run_reels_do_not_consume_daily_quota_and_preserve_real_li
 
     product, draft, _ = _seed_approved_content(workspace_a, amazon_network, title="Wireless Mic Reel")
     reel = _seed_reel_asset(workspace_a, product)
-    base_time = timezone.now() + timedelta(hours=2)
+    base_time = _next_ist_morning(hour=10, minute=0)
 
     # Seed two pre-existing dry-run Reel posts stuck in READY/PLANNED with CANCELLED jobs
     for idx, st in enumerate((ScheduledPost.Status.READY, ScheduledPost.Status.PLANNED)):
@@ -575,8 +593,8 @@ def test_job_and_post_cancellation_stay_synchronized_and_free_quota(
     viewer_client = _make_client(viewer)
     other_client = _make_client(user_b)
 
-    t1 = (timezone.now() + timedelta(hours=3)).replace(second=0, microsecond=0)
-    t2 = (timezone.now() + timedelta(hours=4)).replace(second=0, microsecond=0)
+    t1 = _next_ist_morning(hour=10, minute=0)
+    t2 = t1 + timedelta(hours=1)
 
     r1 = owner_client.post(
         "/api/v1/content/studio/schedule-post/",
@@ -595,16 +613,9 @@ def test_job_and_post_cancellation_stay_synchronized_and_free_quota(
     assert r1.status_code == 201
     post1_id = r1.data["scheduled_post"]["id"]
     job1_id = r1.data["automation_job"]["id"]
+    assert check_daily_quota(workspace_a, "reel", target_dt=t1) == (True, 1, 2)
 
-    # Cancelling job syncs linked ScheduledPost -> SKIPPED and frees quota
-    jc = owner_client.post(f"/api/v1/automation/jobs/{job1_id}/cancel/")
-    assert jc.status_code == 200
-    post1 = ScheduledPost.objects.get(id=post1_id)
-    assert post1.status == ScheduledPost.Status.SKIPPED
-    assert "cancel" in post1.skip_reason.lower()
-    assert check_daily_quota(workspace_a, "reel", target_dt=t1) == (True, 0, 2)
-
-    # Schedule second Reel, verify viewer/other workspace cannot cancel it
+    # Schedule second Reel on the same IST day to confirm cancelling job1 only frees post1's quota
     r2 = owner_client.post(
         "/api/v1/content/studio/schedule-post/",
         {
@@ -622,11 +633,25 @@ def test_job_and_post_cancellation_stay_synchronized_and_free_quota(
     assert r2.status_code == 201
     post2_id = r2.data["scheduled_post"]["id"]
     job2_id = r2.data["automation_job"]["id"]
+    assert check_daily_quota(workspace_a, "reel", target_dt=t2) == (False, 2, 2)
 
+    # Cancelling job1 syncs linked post1 -> SKIPPED, frees only post1's quota, leaves post2 active
+    jc = owner_client.post(f"/api/v1/automation/jobs/{job1_id}/cancel/")
+    assert jc.status_code == 200
+    post1 = ScheduledPost.objects.get(id=post1_id)
+    assert post1.status == ScheduledPost.Status.SKIPPED
+    assert "cancel" in post1.skip_reason.lower()
+    post2 = ScheduledPost.objects.get(id=post2_id)
+    job2 = AutomationJob.objects.get(id=job2_id)
+    assert post2.status != ScheduledPost.Status.SKIPPED
+    assert job2.status == AutomationJob.Status.QUEUED
+    assert check_daily_quota(workspace_a, "reel", target_dt=t1) == (True, 1, 2)
+
+    # Verify viewer/other workspace cannot cancel post2
     assert viewer_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/").status_code == 403
     assert other_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/").status_code == 404
 
-    # Cancelling ScheduledPost cancels linked queued job and frees quota
+    # Cancelling ScheduledPost cancels linked queued job and frees remaining quota
     pc = owner_client.post(f"/api/v1/automation/scheduled-posts/{post2_id}/cancel/")
     assert pc.status_code == 200
     assert pc.data["cancelled_jobs"] == 1
