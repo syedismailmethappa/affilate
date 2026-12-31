@@ -66,14 +66,32 @@ def append_affiliate_disclosure(text: str, language: str, workspace) -> str:
 
 
 def generate_marketing_content(product, language: str = "en", model: str | None = None) -> dict[str, Any]:
-    """Generate structured Tamil or English affiliate marketing content via Gemini API."""
+    """Generate structured Tamil or English affiliate marketing content via Gemini free-tier API."""
+    from apps.automation.free_tier import (
+        check_free_tier_quota_for_generation,
+        validate_ai_model_for_free_mode,
+    )
+
+    workspace = getattr(product, "workspace", None)
+    chosen_model = validate_ai_model_for_free_mode(model, workspace=workspace)
+
+    quota_gate = check_free_tier_quota_for_generation(
+        workspace,
+        resource_scope="gemini",
+        record_alert=True,
+    )
+    if not quota_gate["allowed"]:
+        raise RuntimeError(
+            quota_gate["reason"]
+            or "Gemini generation auto-paused before exceeding the free-tier daily request quota."
+        )
+
     api_key = settings.GEMINI_API_KEY or os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
         raise RuntimeError(
             "GEMINI_API_KEY is not configured on the server. Set it in environment variables before generating content."
         )
 
-    chosen_model = model or settings.GEMINI_DEFAULT_MODEL or "gemini-helium"
     context = _build_product_context(product)
     lang_directive = (
         "Write all content strictly in natural Tamil script (do not mix Devanagari or Bengali characters)."

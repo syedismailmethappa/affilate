@@ -540,6 +540,149 @@ def render_music_showcase_reel(
     return probe
 
 
+def render_cinematic_layered_reel(
+    *,
+    scene_layers: Sequence[dict[str, str | Path]],
+    music_audio_path: str | Path,
+    output_mp4_path: str | Path,
+    total_duration: float = 20.0,
+    bpm: int = 120,
+    animation_style: str = "cinematic_zoom",
+    music_volume: float = 0.75,
+) -> dict:
+    """Render a professional international e-commerce commercial using independent RGBA layers (bg, subject, hud)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found on PATH.")
+
+    out = Path(output_mp4_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    n_scenes = len(scene_layers)
+    if n_scenes == 0:
+        raise ValueError("At least one scene layer specification is required.")
+
+    style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
+    durations, eff_trans, beat_cuts = compute_showcase_scene_timings(
+        total_duration=total_duration,
+        scene_count=n_scenes,
+        bpm=bpm,
+        transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]),
+    )
+
+    cmd = [ffmpeg, "-y"]
+    for s in scene_layers:
+        cmd.extend(["-i", str(s["bg_path"])])
+        cmd.extend(["-i", str(s["subject_path"])])
+        cmd.extend(["-i", str(s["hud_path"])])
+
+    audio_idx = n_scenes * 3
+    cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
+
+    filter_parts: list[str] = []
+    bg_labels: list[str] = []
+    subj_labels: list[str] = []
+    comp_labels: list[str] = []
+
+    for idx, s_dict in enumerate(scene_layers):
+        dur = durations[idx]
+        frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
+        bg_i = idx * 3
+        subj_i = idx * 3 + 1
+        hud_i = idx * 3 + 2
+
+        bg_motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
+        filter_parts.append(
+            f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
+            f"crop=1240:2204,{bg_motion},setsar=1,format=rgba,settb=AVTB[bg{idx}]"
+        )
+
+        subj_motion = (
+            f"zoompan=z='min(1.0+0.045*on/{frames},1.045)':"
+            f"x='iw/2-(iw/zoom/2+12*sin(2*PI*on/{frames}))':"
+            f"y='ih/2-(ih/zoom/2-8*cos(2*PI*on/{frames}))':"
+            f"d={frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+        )
+        filter_parts.append(
+            f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:{subj_motion},setsar=1,format=rgba,settb=AVTB[subj{idx}]"
+        )
+
+        filter_parts.append(
+            f"[{hud_i}:v]scale=1080:1920:force_original_aspect_ratio=exact,"
+            f"setsar=1,format=rgba,settb=AVTB[hud{idx}]"
+        )
+
+        # Composite background plate + floating subject + locked HUD overlay
+        filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
+        filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p,settb=AVTB[sc{idx}]")
+        comp_labels.append(f"sc{idx}")
+
+    # Transitions or concat
+    if n_scenes == 1:
+        merged_label = "sc0"
+    else:
+        prev = "sc0"
+        cum_offset = durations[0] - eff_trans
+        transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])
+        for idx in range(1, n_scenes):
+            trans_name = transitions[(idx - 1) % len(transitions)]
+            out_lbl = f"xf{idx}"
+            filter_parts.append(
+                f"[{prev}][sc{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
+                f"offset={max(0.0, cum_offset):.3f}[{out_lbl}]"
+            )
+            prev = out_lbl
+            cum_offset += durations[idx] - eff_trans
+        merged_label = prev
+
+    safe_dur = max(5.0, float(total_duration))
+    safe_vol = max(0.05, min(1.0, float(music_volume)))
+    filter_parts.append(
+        f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
+        f"volume={safe_vol:.2f},"
+        f"loudnorm=I=-16:LRA=11:TP=-1.5,"
+        f"afade=t=in:st=0:d=0.6,"
+        f"afade=t=out:st={max(0.0, safe_dur - 1.2):.3f}:d=1.2[aout]"
+    )
+
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", f"[{merged_label}]",
+        "-map", "[aout]",
+        "-t", f"{safe_dur:.3f}",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "20",
+        "-r", str(REEL_FPS),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "44100",
+        "-ac", "2",
+        "-movflags", "+faststart",
+        str(out),
+    ])
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+    if res.returncode != 0:
+        err_tail = (res.stderr or res.stdout or "FFmpeg failed")[-360:]
+        raise RuntimeError(f"FFmpeg layered cinematic render error: {err_tail}")
+
+    probe = probe_video(out)
+    dur = float(probe.get("duration_seconds") or 0)
+    probe["scene_count"] = n_scenes
+    probe["animation_style"] = style_key
+    probe["beat_synced"] = True
+    probe["beat_cut_points"] = beat_cuts
+    probe["bpm"] = bpm
+    probe["music_only"] = True
+    probe["subtitles_burned"] = False
+    probe["layered_cinematic"] = True
+    probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
+    return probe
+
+
+
 def build_dynamic_reel_ffmpeg_cmd(
     *,
     ffmpeg_bin: str,

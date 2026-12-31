@@ -22,6 +22,7 @@ class BaseAffiliateConnector:
     supports_api: bool = False
     supports_reporting_api: bool = False
     supports_csv_import: bool = True
+    is_optional_paid_integration: bool = False
     rate_limit_per_minute: int = 30
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -44,6 +45,7 @@ class AmazonIndiaConnector(BaseAffiliateConnector):
     name = "Amazon Associates India"
     supports_api = True
     supports_reporting_api = False
+    is_optional_paid_integration = True
     rate_limit_per_minute = 60
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -79,6 +81,7 @@ class CuelinksConnector(BaseAffiliateConnector):
     name = "Cuelinks"
     supports_api = True
     supports_reporting_api = True
+    is_optional_paid_integration = True
     rate_limit_per_minute = 40
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -102,6 +105,7 @@ class AdmitadConnector(BaseAffiliateConnector):
     name = "Admitad"
     supports_api = True
     supports_reporting_api = True
+    is_optional_paid_integration = True
     rate_limit_per_minute = 60
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -125,6 +129,7 @@ class VCommissionConnector(BaseAffiliateConnector):
     name = "vCommission"
     supports_api = True
     supports_reporting_api = True
+    is_optional_paid_integration = True
     rate_limit_per_minute = 30
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -143,6 +148,33 @@ class VCommissionConnector(BaseAffiliateConnector):
         )
 
 
+class AmazonCreatorsConnector(BaseAffiliateConnector):
+    slug = "amazon-creators-india"
+    name = "Amazon Creators API India"
+    supports_api = True
+    supports_reporting_api = False
+    is_optional_paid_integration = True
+    rate_limit_per_minute = 60
+
+    def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
+        from .amazon_creators import AmazonCreatorsConfig
+
+        cfg = AmazonCreatorsConfig.from_credentials(credentials_json)
+        if not cfg.is_configured:
+            return ConnectorVerificationResult(
+                connected=False,
+                status="pending_verification",
+                message="Provide Creators API credential_id, credential_secret, and partner_tag. Manual affiliate links remain available.",
+                capabilities=["csv_import", "manual_entry", "link_inbox"],
+            )
+        return ConnectorVerificationResult(
+            connected=False,
+            status="pending_verification",
+            message="Creators API credentials stored encrypted. Complete OAuth verification before marking connected.",
+            capabilities=["creators_api", "csv_import", "manual_entry"],
+        )
+
+
 class CustomNetworkConnector(BaseAffiliateConnector):
     slug = "custom"
     name = "Custom Affiliate Network"
@@ -154,6 +186,7 @@ class CustomNetworkConnector(BaseAffiliateConnector):
 CONNECTOR_REGISTRY: dict[str, BaseAffiliateConnector] = {
     c.slug: c
     for c in (
+        AmazonCreatorsConnector(),
         AmazonIndiaConnector(),
         EarnKaroConnector(),
         CuelinksConnector(),

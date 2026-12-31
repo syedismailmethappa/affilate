@@ -419,7 +419,9 @@ def get_render_dispatch_candidates(
     max_dispatches: int = 3,
     cooldown_seconds: int = DISPATCH_COOLDOWN_SECONDS,
 ) -> list[dict[str, Any]]:
-    """List eligible queued render jobs past retry backoff, pause gates, daily limits, and cooldown."""
+    """List eligible queued render jobs past retry backoff, pause gates, free quotas, daily limits, and cooldown."""
+    from .free_tier import check_free_tier_quota_for_generation
+
     now = timezone.now()
     cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
     jobs = (
@@ -436,8 +438,19 @@ def get_render_dispatch_candidates(
         .order_by("scheduled_for", "created_at")[: max(1, max_dispatches * 3)]
     )
 
+    quota_cache: dict[str, dict[str, Any]] = {}
     candidates: list[dict[str, Any]] = []
     for job in jobs:
+        ws_id = str(job.workspace_id)
+        if ws_id not in quota_cache:
+            quota_cache[ws_id] = check_free_tier_quota_for_generation(
+                job.workspace,
+                resource_scope="render",
+                record_alert=True,
+            )
+        if not quota_cache[ws_id]["allowed"]:
+            continue
+
         payload = job.payload or {}
         if job.attempt_count >= job.max_retries:
             continue
@@ -457,7 +470,7 @@ def get_render_dispatch_candidates(
         candidates.append(
             {
                 "job_id": str(job.id),
-                "workspace_id": str(job.workspace_id),
+                "workspace_id": ws_id,
                 "job_type": job.job_type,
                 "workflow": workflow,
                 "inputs": inputs,

@@ -9,6 +9,7 @@ import type {
   DailyCampaignStatusResponse,
   DashboardSummaryResponse,
   DjangoWorkspaceSummary,
+  FreeTierQuotaStatus,
   IntegrationsStatusResponse,
   MediaAssetRecord,
   MusicLibraryResponse,
@@ -1117,6 +1118,7 @@ export interface DiscoverySourceStatus {
   detail: string;
   item_count: number;
   supports_auto_sync: boolean;
+  optional_paid?: boolean;
 }
 
 export interface DiscoveryDuplicateGroup {
@@ -1160,6 +1162,12 @@ export interface DailySelectionPlan {
 export interface DiscoveryOverviewResponse {
   workspace_id: string;
   sources: DiscoverySourceStatus[];
+  unavailable_sources?: Array<{
+    id: string;
+    name: string;
+    status: string;
+    reason: string;
+  }>;
   scoring_config: DiscoveryScoringConfig;
   scored_products: DiscoveryScoredProduct[];
   recommended_products: DiscoveryScoredProduct[];
@@ -1171,7 +1179,11 @@ export interface DiscoveryOverviewResponse {
   safeguards: {
     amazon_scraping_blocked: boolean;
     no_fabricated_data: boolean;
+    no_fabricated_trending_products?: boolean;
     no_auto_live_publish: boolean;
+    strict_free_mode?: boolean;
+    monthly_paid_api_budget_inr?: number;
+    paid_integrations_disabled_by_default?: boolean;
   };
 }
 
@@ -1469,6 +1481,32 @@ export function sendDailyCampaignReport(
   return apiRequest(baseUrl, '/automation/campaign/daily-report/', {
     method: 'POST',
     body: JSON.stringify({ workspace: workspaceId, force }),
+  });
+}
+
+export function fetchFreeTierStatus(
+  baseUrl: string,
+  workspaceId: string,
+  probe = false
+): Promise<FreeTierQuotaStatus> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (probe) params.set('probe', '1');
+  return apiRequest<FreeTierQuotaStatus>(baseUrl, `/automation/free-tier/?${params.toString()}`, {
+    method: 'GET',
+  });
+}
+
+export function updateFreeTierConfig(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    auto_pause_before_quota?: boolean;
+    pause_at_pct?: number;
+  }
+): Promise<FreeTierQuotaStatus> {
+  return apiRequest<FreeTierQuotaStatus>(baseUrl, '/automation/free-tier/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

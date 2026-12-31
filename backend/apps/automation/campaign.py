@@ -42,8 +42,10 @@ from apps.commerce.models import Product
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.content.services.gemini_service import append_affiliate_disclosure, generate_marketing_content
 from apps.media_pipeline.image_renderer import PRESET_PALETTES
+from apps.media_pipeline.media_acquisition import mark_product_media_required
 from apps.media_pipeline.music_library import BUILTIN_TRACKS, MUSIC_STYLES
 from apps.media_pipeline.video_renderer import ANIMATION_STYLES
+from .free_tier import check_free_tier_quota_for_generation, get_free_tier_usage_summary
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
 from .queue import (
     count_active_scheduled_posts,
@@ -349,6 +351,19 @@ def _select_campaign_products(
                 0,
             )
             chosen = pool.pop(idx)
+            if prefer_media and not chosen["has_auth_media"]:
+                mark_product_media_required(
+                    workspace,
+                    chosen["product"],
+                    reason="Product lacks authorized media required for automated Reel generation.",
+                    source="campaign",
+                )
+                skipped_reasons.append({
+                    "product_id": chosen["pid"],
+                    "title": chosen["product"].title,
+                    "reason": "Media Required: Excluded from automated Reel generation due to missing authorized media.",
+                })
+                continue
             used_pids.add(chosen["pid"])
             last_cat = chosen["category"]
             picked.append(chosen["product"])
@@ -468,6 +483,24 @@ def prepare_daily_campaign(
             "target_date_ist": date_str,
             "skipped": True,
             "reason": "Workspace automation is paused or disabled.",
+            "planned_count": 0,
+            "posts": [],
+            "errors": [],
+        }
+
+    quota_gate = check_free_tier_quota_for_generation(
+        workspace,
+        resource_scope="campaign",
+        record_alert=True,
+    )
+    if not quota_gate["allowed"]:
+        return {
+            "workspace_id": str(workspace.id),
+            "target_date_ist": date_str,
+            "skipped": True,
+            "paused_by_free_quota": True,
+            "paused_resources": quota_gate["paused_resources"],
+            "reason": quota_gate["reason"] or "Generation auto-paused before exceeding free-tier quota.",
             "planned_count": 0,
             "posts": [],
             "errors": [],
@@ -1293,6 +1326,7 @@ def get_daily_campaign_status(workspace: Workspace) -> dict[str, Any]:
         "workspace_id": str(workspace.id),
         "now_ist": now_ist.isoformat(),
         "safeguards": get_workspace_publishing_safeguards(workspace),
+        "free_tier": get_free_tier_usage_summary(workspace),
         "telegram": get_telegram_workspace_status(workspace),
         "quotas": {
             "max_images_per_day": workspace.max_images_per_day,

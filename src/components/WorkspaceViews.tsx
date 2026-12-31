@@ -36,9 +36,11 @@ import {
 import { downloadCsvFile, formatCurrency } from '../lib/validators';
 import {
   fetchAutomationJobs,
+  fetchFreeTierStatus,
   fetchWorkspaceDetail,
   fetchWorkspaceProducts,
   probeDjangoBackend,
+  updateFreeTierConfig,
   updateWorkspacePublishingControls,
   HealthProbeResult,
 } from '../lib/api';
@@ -463,13 +465,30 @@ export function SettingsView({
   const role = wsRecord?.role ?? workspace.role ?? null;
   const isAdminOrOwner = role === 'owner' || role === 'admin';
 
+  const freeTierQuery = useQuery({
+    queryKey: ['free-tier-status', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchFreeTierStatus(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+  const freeTier = freeTierQuery.data ?? null;
+
   const [draftPreviewMode, setDraftPreviewMode] = useState<boolean>(workspace.previewMode ?? true);
   const [draftAutomationEnabled, setDraftAutomationEnabled] = useState<boolean>(workspace.automationEnabled);
   const [draftGlobalPause, setDraftGlobalPause] = useState<boolean>(workspace.globalPause);
   const [confirmLiveControls, setConfirmLiveControls] = useState(false);
   const [savingControls, setSavingControls] = useState(false);
+  const [savingFreeConfig, setSavingFreeConfig] = useState(false);
   const [controlError, setControlError] = useState<string | null>(null);
   const [controlNotice, setControlNotice] = useState<string | null>(null);
+  const [pauseThresholdPct, setPauseThresholdPct] = useState<number>(85);
+  const [autoPauseBeforeQuota, setAutoPauseBeforeQuota] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (freeTier) {
+      setPauseThresholdPct(freeTier.policy.pause_at_pct);
+      setAutoPauseBeforeQuota(freeTier.policy.auto_pause_before_quota);
+    }
+  }, [freeTier?.policy.pause_at_pct, freeTier?.policy.auto_pause_before_quota]);
 
   useEffect(() => {
     if (wsRecord) {
@@ -538,6 +557,32 @@ export function SettingsView({
       setControlError(err instanceof Error ? err.message : 'Unable to save publishing controls.');
     } finally {
       setSavingControls(false);
+    }
+  };
+
+  const saveFreeModeConfig = async () => {
+    if (!isLive || !liveWorkspaceId) {
+      setControlError('Sign in to a Django workspace in Integrations to persist free-mode quota guard settings.');
+      return;
+    }
+    setControlError(null);
+    setControlNotice(null);
+    setSavingFreeConfig(true);
+    try {
+      const updated = await updateFreeTierConfig(workspace.apiBaseUrl, {
+        workspace: liveWorkspaceId,
+        auto_pause_before_quota: autoPauseBeforeQuota,
+        pause_at_pct: Math.max(50, Math.min(95, Number(pauseThresholdPct) || 85)),
+      });
+      queryClient.setQueryData(['free-tier-status', workspace.apiBaseUrl, liveWorkspaceId], updated);
+      await queryClient.invalidateQueries({ queryKey: ['daily-campaign'] });
+      const msg = `Free-tier quota guard saved (auto-pause=${updated.policy.auto_pause_before_quota ? 'ON' : 'OFF'} at ${updated.policy.pause_at_pct}%, budget ₹0/mo).`;
+      setControlNotice(msg);
+      onNotify?.(msg);
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : 'Unable to save free-tier quota guard settings.');
+    } finally {
+      setSavingFreeConfig(false);
     }
   };
 
@@ -943,6 +988,86 @@ export function SettingsView({
                   : 'Connect to Django to read real server safeguards; safe defaults remain active.'}
               </p>
             </div>
+          </div>
+
+          <div className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-500" />
+                <h2 className="text-base font-semibold">Strict Free Mode & Zero-Cost Guardrails</h2>
+              </div>
+              <span className="text-xs font-mono px-2.5 py-1 rounded bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                Budget: ₹{freeTier?.policy.monthly_paid_api_budget_inr ?? 0} / mo
+              </span>
+            </div>
+
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-500 dark:text-slate-400">Video Animation</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">FFmpeg Only</p>
+              </div>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-500 dark:text-slate-400">Paid AI Video</p>
+                <p className="font-semibold text-amber-600 dark:text-amber-400 mt-0.5">Disabled</p>
+              </div>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-500 dark:text-slate-400">Gemini Text Model</p>
+                <p className="font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                  {freeTier?.policy.gemini_text_model || 'gemini-helium'}
+                </p>
+              </div>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800">
+                <p className="text-slate-500 dark:text-slate-400">Paid Integrations</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">Optional · Off by default</p>
+              </div>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-4 pt-1 items-end">
+              <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A]/70 cursor-pointer">
+                <div>
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Auto-pause before free quota limit
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Halts FFmpeg dispatch, Gemini calls, and campaign prep before hitting GitHub Actions / Cloudinary / Gemini free caps.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={autoPauseBeforeQuota}
+                  disabled={!isAdminOrOwner}
+                  onChange={(e) => setAutoPauseBeforeQuota(e.target.checked)}
+                  className="h-4 w-4 accent-emerald-600 shrink-0"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="flex-1 min-w-[160px]">
+                  <label className="block text-xs text-slate-500 mb-1">Auto-pause threshold (%)</label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={95}
+                    value={pauseThresholdPct}
+                    disabled={!isAdminOrOwner}
+                    onChange={(e) => setPauseThresholdPct(Math.max(50, Math.min(95, Number(e.target.value) || 85)))}
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={saveFreeModeConfig}
+                  disabled={!isLive || !isAdminOrOwner || savingFreeConfig}
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
+                >
+                  {savingFreeConfig ? 'Saving...' : 'Save Quota Guard'}
+                </button>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Billing activation and paid subscriptions remain permanently disabled in Strict Free Mode. Unavailable external research sources are reported instead of fabricating trending products.
+            </p>
           </div>
         </div>
       )}

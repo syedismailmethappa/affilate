@@ -41,6 +41,7 @@ import {
   CampaignPostItem,
   ContentDraft,
   DailyCampaignStatusResponse,
+  FreeTierQuotaStatus,
   MediaAssetRecord,
   Product,
   PublishingSlot,
@@ -57,6 +58,7 @@ import {
   deletePublishingSlot,
   fetchAutomationJobs,
   fetchDailyCampaign,
+  fetchFreeTierStatus,
   fetchMediaAssets,
   fetchPublishingSlots,
   fetchScheduledPosts,
@@ -1037,6 +1039,15 @@ export function AutomationCenterView({
     enabled: isLive,
   });
 
+  const freeTierQuery = useQuery({
+    queryKey: ['free-tier-status', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchFreeTierStatus(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
+  const freeTier: FreeTierQuotaStatus | null =
+    freeTierQuery.data ?? liveCampaignQuery.data?.free_tier ?? null;
+
   const wsRecord = liveWorkspaceQuery.data ?? null;
   const safeguards =
     liveCampaignQuery.data?.safeguards ?? wsRecord?.publishing_safeguards ?? workspace.publishingSafeguards ?? null;
@@ -1171,6 +1182,23 @@ export function AutomationCenterView({
   const activePlan =
     campaignData && (campaignDayTab === 'today' ? campaignData.today : campaignData.tomorrow);
 
+  const handleRefreshFreeTierProbe = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setCampaignBusy('probe-free');
+    try {
+      const fresh = await fetchFreeTierStatus(workspace.apiBaseUrl, liveWorkspaceId, true);
+      queryClient.setQueryData(['free-tier-status', workspace.apiBaseUrl, liveWorkspaceId], fresh);
+      onNotify?.('Updated GitHub Actions, Cloudinary, and Gemini free-tier usage.');
+    } catch (err) {
+      setCampaignFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to refresh free-tier usage.',
+      });
+    } finally {
+      setCampaignBusy(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -1266,6 +1294,98 @@ export function AutomationCenterView({
             Dismiss
           </button>
         </div>
+      )}
+
+      {/* Strict Free Mode & Infrastructure Quota Monitor */}
+      {isLive && freeTier && (
+        <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                <h2 className="text-sm font-semibold">Strict Free Mode &amp; Quota Guard</h2>
+                <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                  ₹{freeTier.policy.monthly_paid_api_budget_inr}/mo budget · FFmpeg only · Billing off
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Monitors GitHub Actions, Cloudinary, and Gemini free-tier text calls ({freeTier.policy.gemini_text_model}), auto-pausing generation at {freeTier.policy.pause_at_pct}% before exceeding free limits.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={campaignBusy !== null}
+              onClick={handleRefreshFreeTierProbe}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              {campaignBusy === 'probe-free' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              Check Free Quotas
+            </button>
+          </div>
+
+          {freeTier.generation_paused && (
+            <div className="p-3 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <span>
+                <strong>Auto-Paused Before Quota Limit:</strong> {freeTier.pause_reasons.join(' ')}
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">GitHub Actions</span>
+                <span className={`font-mono ${freeTier.quotas.github_actions.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {freeTier.quotas.github_actions.usage_pct}%
+                </span>
+              </div>
+              <ProgressBar
+                value={freeTier.quotas.github_actions.usage_pct}
+                tone={freeTier.quotas.github_actions.paused ? 'amber' : 'emerald'}
+              />
+              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {freeTier.quotas.github_actions.used} / {freeTier.quotas.github_actions.limit} min · {freeTier.quotas.github_actions.runs_this_month} run(s)
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Cloudinary Free Tier</span>
+                <span className={`font-mono ${freeTier.quotas.cloudinary.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {freeTier.quotas.cloudinary.usage_pct}%
+                </span>
+              </div>
+              <ProgressBar
+                value={freeTier.quotas.cloudinary.usage_pct}
+                tone={freeTier.quotas.cloudinary.paused ? 'amber' : 'blue'}
+              />
+              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {freeTier.quotas.cloudinary.storage_mb} / {freeTier.quotas.cloudinary.storage_limit_mb} MB · {freeTier.quotas.cloudinary.monthly_uploads}/{freeTier.quotas.cloudinary.monthly_uploads_limit} uploads
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Gemini Free Text (IST)</span>
+                <span className={`font-mono ${freeTier.quotas.gemini_free_tier.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {freeTier.quotas.gemini_free_tier.usage_pct}%
+                </span>
+              </div>
+              <ProgressBar
+                value={freeTier.quotas.gemini_free_tier.usage_pct}
+                tone={freeTier.quotas.gemini_free_tier.paused ? 'amber' : 'violet'}
+              />
+              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                {freeTier.quotas.gemini_free_tier.used} / {freeTier.quotas.gemini_free_tier.limit} reqs today · {freeTier.quotas.gemini_free_tier.model}
+              </p>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Daily Campaign Planner (Today & Tomorrow IST) */}

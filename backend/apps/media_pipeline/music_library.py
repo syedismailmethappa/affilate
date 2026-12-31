@@ -64,6 +64,71 @@ MUSIC_STYLES: dict[str, dict[str, Any]] = {
     },
 }
 
+VIDEO_MUSIC_MOODS: dict[str, dict[str, Any]] = {
+    "cinematic_tech": {
+        "label": "Cinematic Tech",
+        "description": "Deep sub-bass swells and futuristic synth pulses for flagship product reveals.",
+        "mapping_style": "cinematic_bass",
+        "default_bpm": 96,
+    },
+    "luxury_ambient": {
+        "label": "Luxury Ambient",
+        "description": "Warm evolving pads and crystalline tones for refined luxury branding.",
+        "mapping_style": "luxury_ambient",
+        "default_bpm": 84,
+    },
+    "corporate_electronic": {
+        "label": "Corporate Electronic",
+        "description": "Crisp arpeggiated highlights and clean modern electronic pulse.",
+        "mapping_style": "futuristic_electronic",
+        "default_bpm": 124,
+    },
+    "energetic_showcase": {
+        "label": "Energetic Showcase",
+        "description": "Driving percussion and plucked leads built for dynamic product launches.",
+        "mapping_style": "upbeat_tech",
+        "default_bpm": 120,
+    },
+    "minimal_chill": {
+        "label": "Minimal Chill",
+        "description": "Clean marimba-synth motifs with relaxed rhythmic clarity.",
+        "mapping_style": "minimal_electronic",
+        "default_bpm": 112,
+    },
+    "future_technology": {
+        "label": "Future Technology",
+        "description": "Cutting-edge pulse and rhythmic tech grooves for next-gen hardware.",
+        "mapping_style": "futuristic_electronic",
+        "default_bpm": 126,
+    },
+    "urban_instrumental": {
+        "label": "Urban Instrumental",
+        "description": "Smooth electric piano chords with everyday lifestyle rhythm.",
+        "mapping_style": "modern_chill",
+        "default_bpm": 100,
+    },
+    "premium_product_launch": {
+        "label": "Premium Product Launch",
+        "description": "Sophisticated sub-bass depth and refined instrumental shimmer.",
+        "mapping_style": "cinematic_bass",
+        "default_bpm": 92,
+    },
+}
+
+
+def list_video_music_moods() -> list[dict[str, Any]]:
+    return [{"key": k, **v} for k, v in VIDEO_MUSIC_MOODS.items()]
+
+
+def resolve_music_mood_to_style(mood_key: str | None) -> str:
+    cleaned = (mood_key or "").strip().lower()
+    if cleaned in VIDEO_MUSIC_MOODS:
+        return VIDEO_MUSIC_MOODS[cleaned]["mapping_style"]
+    if cleaned in MUSIC_STYLES:
+        return cleaned
+    return "upbeat_tech"
+
+
 CATEGORY_STYLE_PREFERENCES: dict[str, tuple[str, ...]] = {
     "smartphones": ("futuristic_electronic", "cinematic_bass", "upbeat_tech"),
     "computers": ("cinematic_bass", "futuristic_electronic", "minimal_electronic"),
@@ -75,6 +140,7 @@ CATEGORY_STYLE_PREFERENCES: dict[str, tuple[str, ...]] = {
     "books": ("minimal_electronic", "modern_chill", "luxury_ambient"),
     "other": ("upbeat_tech", "modern_chill", "futuristic_electronic"),
 }
+
 
 
 @dataclass(frozen=True)

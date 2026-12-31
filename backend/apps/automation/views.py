@@ -672,3 +672,76 @@ class WorkerMarkDispatchedView(APIView):
         if not ok:
             return Response({"detail": "Job not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response({"ok": True})
+
+
+class FreeTierStatusView(APIView):
+    """Workspace-scoped Strict Free Mode policy and live GitHub Actions / Cloudinary / Gemini quota usage."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _resolve_ws(self, request, ws_id: str | None, *, min_role: str = "viewer"):
+        from apps.accounts.models import Workspace
+        from apps.core.permissions import ROLE_RANK, get_workspace_role
+
+        cleaned = str(ws_id or "").strip()
+        if not cleaned:
+            return None, Response({"detail": "workspace is required."}, status=status.HTTP_400_BAD_REQUEST)
+        ws = Workspace.objects.filter(
+            id=cleaned,
+            memberships__user=request.user,
+            memberships__is_active=True,
+        ).first()
+        if not ws:
+            return None, Response({"detail": "Workspace not found."}, status=status.HTTP_404_NOT_FOUND)
+        role = get_workspace_role(request.user, str(ws.id))
+        if not role or ROLE_RANK.get(role, 0) < ROLE_RANK.get(min_role, 1):
+            return None, Response(
+                {"detail": f"{min_role.title()} permission required."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return ws, None
+
+    def get(self, request):
+        from .free_tier import get_free_tier_usage_summary
+
+        ws, err = self._resolve_ws(request, request.query_params.get("workspace"), min_role="viewer")
+        if err:
+            return err
+        include_probe = str(request.query_params.get("probe", "")).strip().lower() in ("1", "true", "yes")
+        return Response(get_free_tier_usage_summary(ws, include_live_probes=include_probe))
+
+    def post(self, request):
+        from apps.accounts.models import AuditLog
+        from .free_tier import get_free_tier_usage_summary, save_workspace_free_mode_config
+
+        ws, err = self._resolve_ws(request, request.data.get("workspace"), min_role="admin")
+        if err:
+            return err
+        # Explicitly reject attempts to enable paid AI video or non-zero budget when Strict Free Mode is active
+        if request.data.get("allow_paid_ai_video") is True:
+            return Response(
+                {
+                    "detail": (
+                        "Paid AI video generation is permanently disabled in Strict Free Mode (₹0 budget). "
+                        "Use FFmpeg animation styles for Reels."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if request.data.get("activate_billing") is True or request.data.get("purchase_subscription") is True:
+            return Response(
+                {"detail": "Billing activation and paid subscriptions are blocked in Strict Free Mode."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        updated = save_workspace_free_mode_config(ws, request.data)
+        AuditLog.objects.create(
+            workspace=ws,
+            actor=request.user,
+            action="automation.free_tier.updated",
+            resource_type="Workspace",
+            resource_id=str(ws.id),
+            summary=f"Updated free-tier quota guard (auto_pause={updated['auto_pause_before_quota']}, threshold={updated['pause_at_pct']}%).",
+            metadata=updated,
+        )
+        return Response(get_free_tier_usage_summary(ws))

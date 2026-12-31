@@ -651,10 +651,66 @@ export interface CampaignDayPlan {
   posts: CampaignPostItem[];
 }
 
+export interface FreeTierQuotaStatus {
+  policy: {
+    strict_free_mode: boolean;
+    monthly_paid_api_budget_inr: number;
+    allow_paid_ai_video: boolean;
+    allow_paid_integrations: boolean;
+    billing_enabled: boolean;
+    paid_subscriptions_enabled: boolean;
+    video_animation_engine: string;
+    gemini_text_model: string;
+    auto_pause_before_quota: boolean;
+    pause_at_pct: number;
+  };
+  checked_at_ist: string;
+  month_ist: string;
+  generation_paused: boolean;
+  paused_resources: string[];
+  pause_reasons: string[];
+  quotas: {
+    github_actions: {
+      label: string;
+      used: number;
+      limit: number;
+      unit: string;
+      runs_this_month: number;
+      workspace_runs_this_month: number;
+      usage_pct: number;
+      pause_at_pct: number;
+      paused: boolean;
+    };
+    cloudinary: {
+      label: string;
+      storage_mb: number;
+      storage_limit_mb: number;
+      monthly_uploads: number;
+      monthly_uploads_limit: number;
+      workspace_assets: number;
+      usage_pct: number;
+      pause_at_pct: number;
+      paused: boolean;
+      live_api?: Record<string, unknown> | null;
+    };
+    gemini_free_tier: {
+      label: string;
+      used: number;
+      limit: number;
+      unit: string;
+      model: string;
+      usage_pct: number;
+      pause_at_pct: number;
+      paused: boolean;
+    };
+  };
+}
+
 export interface DailyCampaignStatusResponse {
   workspace_id: string;
   now_ist: string;
   safeguards: PublishingSafeguards;
+  free_tier?: FreeTierQuotaStatus;
   telegram: TelegramIntegrationStatus;
   quotas: {
     max_images_per_day: number;

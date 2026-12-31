@@ -187,6 +187,25 @@ WORKER_SERVICE_TOKEN = os.environ.get("WORKER_SERVICE_TOKEN", "")
 GITHUB_ACTIONS_TOKEN = os.environ.get("GITHUB_ACTIONS_TOKEN", "")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "")
 
+# Strict Free Mode & Zero-Cost Infrastructure Guardrails (Default: ₹0/month paid budget)
+STRICT_FREE_MODE = env_bool("STRICT_FREE_MODE", True)
+MONTHLY_PAID_API_BUDGET_INR = max(0, int(os.environ.get("MONTHLY_PAID_API_BUDGET_INR", "0") or 0))
+ALLOW_PAID_AI_VIDEO = env_bool("ALLOW_PAID_AI_VIDEO", False)
+ALLOW_PAID_INTEGRATIONS = env_bool("ALLOW_PAID_INTEGRATIONS", False)
+FREE_GH_ACTIONS_MONTHLY_MINUTES_LIMIT = max(
+    60, int(os.environ.get("FREE_GH_ACTIONS_MONTHLY_MINUTES_LIMIT", "2000") or 2000)
+)
+FREE_CLOUDINARY_STORAGE_MB_LIMIT = max(
+    100, int(os.environ.get("FREE_CLOUDINARY_STORAGE_MB_LIMIT", "5000") or 5000)
+)
+FREE_CLOUDINARY_MONTHLY_UPLOADS_LIMIT = max(
+    20, int(os.environ.get("FREE_CLOUDINARY_MONTHLY_UPLOADS_LIMIT", "1000") or 1000)
+)
+FREE_GEMINI_DAILY_REQUEST_LIMIT = max(
+    10, int(os.environ.get("FREE_GEMINI_DAILY_REQUEST_LIMIT", "100") or 100)
+)
+FREE_QUOTA_PAUSE_PCT = max(50, min(98, int(os.environ.get("FREE_QUOTA_PAUSE_PCT", "85") or 85)))
+
 # Default daily publishing quotas (Asia/Kolkata)
 DEFAULT_MAX_IMAGES_PER_DAY = 6
 DEFAULT_MAX_REELS_PER_DAY = 2

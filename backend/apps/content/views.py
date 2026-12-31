@@ -30,7 +30,9 @@ from apps.media_pipeline.music_library import (
     MUSIC_STYLES,
     list_builtin_tracks,
     list_music_styles,
+    list_video_music_moods,
 )
+from apps.media_pipeline.templates_library import list_cinematic_templates
 from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .models import ContentDraft, ContentTemplate, MediaAsset, VideoProject
 from .serializers import (
@@ -314,8 +316,28 @@ class ContentDraftViewSet(viewsets.ModelViewSet):
         perm_err = self._require_role(request, str(product.workspace_id), "editor", "generate drafts")
         if perm_err:
             return perm_err
+        from apps.automation.free_tier import check_free_tier_quota_for_generation
+
+        quota_gate = check_free_tier_quota_for_generation(
+            product.workspace,
+            resource_scope="gemini",
+            record_alert=True,
+        )
+        if not quota_gate["allowed"]:
+            return Response(
+                {
+                    "detail": quota_gate["reason"],
+                    "paused_by_free_quota": True,
+                    "paused_resources": quota_gate["paused_resources"],
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        requested_model = request.data.get("model")
         try:
-            generated = generate_marketing_content(product, language=language)
+            generated = generate_marketing_content(product, language=language, model=requested_model)
+        except PermissionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
@@ -766,9 +788,22 @@ class StudioRenderImageView(APIView):
     required_role = "editor"
 
     def post(self, request):
+        from apps.automation.free_tier import check_free_tier_quota_for_generation
+
         ws, err = _resolve_studio_workspace(request, request.data.get("workspace"), min_role="editor")
         if err:
             return err
+
+        quota_gate = check_free_tier_quota_for_generation(ws, resource_scope="render", record_alert=True)
+        if not quota_gate["allowed"]:
+            return Response(
+                {
+                    "detail": quota_gate["reason"],
+                    "paused_by_free_quota": True,
+                    "paused_resources": quota_gate["paused_resources"],
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         product_id = request.data.get("product")
         product = (
@@ -864,9 +899,40 @@ class StudioRenderReelView(APIView):
     required_role = "editor"
 
     def post(self, request):
+        from apps.automation.free_tier import check_free_tier_quota_for_generation, get_server_free_mode_policy
+
         ws, err = _resolve_studio_workspace(request, request.data.get("workspace"), min_role="editor")
         if err:
             return err
+
+        policy = get_server_free_mode_policy()
+        raw_paid_video = request.data.get("use_paid_ai_video", False)
+        requested_engine = str(request.data.get("video_engine") or "ffmpeg").strip().lower()
+        if (
+            raw_paid_video is True
+            or str(raw_paid_video).strip().lower() in ("true", "1", "yes")
+            or requested_engine not in ("", "ffmpeg")
+        ) and not policy["allow_paid_ai_video"]:
+            return Response(
+                {
+                    "detail": (
+                        "Paid AI video generation is disabled in Strict Free Mode (₹0 budget). "
+                        "FFmpeg is enforced for all Reel animations."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        quota_gate = check_free_tier_quota_for_generation(ws, resource_scope="render", record_alert=True)
+        if not quota_gate["allowed"]:
+            return Response(
+                {
+                    "detail": quota_gate["reason"],
+                    "paused_by_free_quota": True,
+                    "paused_resources": quota_gate["paused_resources"],
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
 
         product_id = request.data.get("product")
         product = (
@@ -1022,6 +1088,12 @@ class StudioRenderReelView(APIView):
             else None
         )
 
+        template_id = str(request.data.get("template_id") or preset_key).strip()
+        music_mood = str(request.data.get("music_mood") or "").strip() or None
+        animation_intensity = str(request.data.get("animation_intensity") or "balanced").strip()
+        brand_primary_color = str(request.data.get("brand_primary_color") or "").strip() or None
+        scene_overrides = request.data.get("scene_overrides") if isinstance(request.data.get("scene_overrides"), dict) else None
+
         job, _ = enqueue_job(
             ws,
             AutomationJob.JobType.RENDER_VIDEO,
@@ -1031,8 +1103,13 @@ class StudioRenderReelView(APIView):
                 "manual_render": True,
                 "music_only": music_only,
                 "music_style": music_style,
+                "music_mood": music_mood,
                 "music_track_id": music_track_id,
                 "animation_style": animation_style,
+                "animation_intensity": animation_intensity,
+                "template_id": template_id,
+                "brand_primary_color": brand_primary_color,
+                "scene_overrides": scene_overrides,
                 "music_volume": music_volume,
                 "duration_target_seconds": duration_target,
                 "preset_key": preset_key,
@@ -1141,6 +1218,8 @@ class MusicTrackListView(APIView):
         return Response(
             {
                 "styles": list_music_styles(),
+                "music_moods": list_video_music_moods(),
+                "cinematic_templates": list_cinematic_templates(),
                 "animation_styles": [
                     {"key": k, "label": v["label"], "description": v["description"]}
                     for k, v in ANIMATION_STYLES.items()

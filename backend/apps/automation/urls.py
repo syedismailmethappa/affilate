@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     AutomationJobViewSet,
     DailyCampaignStatusView,
+    FreeTierStatusView,
     PublishedPostViewSet,
     PublishingSlotViewSet,
     RunDailyPreparationView,
@@ -23,6 +24,7 @@ router.register("scheduled-posts", ScheduledPostViewSet, basename="scheduled-pos
 router.register("published-posts", PublishedPostViewSet, basename="published-post")
 
 urlpatterns = [
+    path("free-tier/", FreeTierStatusView.as_view(), name="free-tier-status"),
     path("campaign/", DailyCampaignStatusView.as_view(), name="daily-campaign-status"),
     path("campaign/prepare/", RunDailyPreparationView.as_view(), name="daily-campaign-prepare"),
     path("campaign/daily-report/", SendDailyReportView.as_view(), name="daily-campaign-report"),

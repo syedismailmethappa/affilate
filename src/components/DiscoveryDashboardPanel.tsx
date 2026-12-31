@@ -91,30 +91,30 @@ export function DiscoveryDashboardPanel({
   const previewSources = [
     {
       id: 'official_api',
-      name: 'Official Affiliate APIs',
-      status: 'pending_setup',
-      detail: 'Sign in to Django to inspect connected API accounts.',
+      name: 'Optional Affiliate APIs',
+      status: 'disabled_by_default',
+      detail: 'Optional & disabled by default in Strict Free Mode (₹0 budget). Manual links stay active.',
       item_count: 0,
     },
     {
-      id: 'merchant_feeds',
-      name: 'Approved Merchant Feeds',
-      status: 'ready_manual',
-      detail: 'Upload approved CSV/JSON feeds with URL checks.',
+      id: 'external_trending',
+      name: 'External Trending Research',
+      status: 'unavailable',
+      detail: 'Unavailable without authorized free feeds — trending products are never fabricated.',
       item_count: 0,
     },
     {
       id: 'csv_import',
       name: 'CSV Product Imports',
       status: 'ready',
-      detail: 'Deduplicates by SKU, canonical URL, and title.',
+      detail: 'Free UTF-8 importer deduplicating by SKU, canonical URL, and title.',
       item_count: 0,
     },
     {
       id: 'manual_entry',
-      name: 'Manual Product Entry',
+      name: 'Manual Product & Link Entry',
       status: 'ready',
-      detail: 'Saves verified drafts with Cloudinary media.',
+      detail: 'Saves verified drafts and manual Amazon links with Cloudinary media.',
       item_count: products.length,
     },
   ];
@@ -165,10 +165,10 @@ export function DiscoveryDashboardPanel({
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
             <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0" />
-            <span>Safe Product Discovery & Daily 6 + 2 Selection Engine</span>
+            <span>Safe Product Discovery & Daily 6 + 2 Selection Engine (Strict Free Mode · ₹0/mo)</span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Amazon scraping disabled · No fabricated prices or discounts · Music-only Reels by default ·{' '}
+            Authorized free sources only · Unavailable research sources never fabricate trending products · FFmpeg music-only Reels ·{' '}
             <span className="font-mono">
               Next discovery:{' '}
               {data?.next_discovery_at_ist
@@ -222,7 +222,7 @@ export function DiscoveryDashboardPanel({
                 className={`text-[10px] font-medium whitespace-nowrap ${
                   src.status === 'connected' || src.status === 'ready'
                     ? 'text-emerald-600 dark:text-emerald-400'
-                    : src.status === 'pending_setup'
+                    : src.status === 'pending_setup' || src.status === 'unavailable'
                       ? 'text-amber-600 dark:text-amber-400'
                       : 'text-slate-500 dark:text-slate-400'
                 }`}
@@ -239,6 +239,20 @@ export function DiscoveryDashboardPanel({
           </div>
         ))}
       </div>
+
+      {isLive && (data?.unavailable_sources?.length ?? 0) > 0 && (
+        <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+          <div className="font-semibold inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span>Unavailable / Optional Paid Research Sources (Not Fabricated)</span>
+          </div>
+          {data!.unavailable_sources!.map((item) => (
+            <p key={item.id} className="text-[11px] opacity-90">
+              <strong>{item.name}:</strong> {item.reason}
+            </p>
+          ))}
+        </div>
+      )}
 
       {/* Daily 6-Image + 2-Music-Only-Reel Selection Plan + Duplicates + Recommended */}
       {isLive && data ? (

@@ -112,6 +112,16 @@ class ProductSerializer(serializers.ModelSerializer):
     is_amazon_product = serializers.BooleanField(read_only=True)
     is_price_authorized = serializers.BooleanField(read_only=True)
     public_price_display = serializers.CharField(read_only=True)
+    has_authorized_media = serializers.SerializerMethodField(read_only=True)
+    media_required = serializers.SerializerMethodField(read_only=True)
+
+    def get_has_authorized_media(self, obj) -> bool:
+        items = list(obj.media_items.all()) if hasattr(obj, "media_items") else []
+        return any(bool(m.can_use_in_render and (m.image_url or "").strip()) for m in items)
+
+    def get_media_required(self, obj) -> bool:
+        return not self.get_has_authorized_media(obj)
+
 
     class Meta:
         model = Product
@@ -145,6 +155,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "is_amazon_product",
             "is_price_authorized",
             "public_price_display",
+            "has_authorized_media",
+            "media_required",
             "is_preview_fixture",
             "media_items",
             "created_at",
@@ -157,6 +169,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "is_amazon_product",
             "is_price_authorized",
             "public_price_display",
+            "has_authorized_media",
+            "media_required",
             "is_preview_fixture",
             "created_at",
             "updated_at",

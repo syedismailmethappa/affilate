@@ -455,17 +455,25 @@ def execute_video_render(
     """
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.cloudinary_storage import upload_media_asset
+    from apps.media_pipeline.media_acquisition import (
+        download_and_verify_product_media,
+        mark_product_media_required,
+        select_authorized_media_item,
+    )
+    from apps.media_pipeline.cinematic_storyboard import render_cinematic_storyboard_layers
     from apps.media_pipeline.image_renderer import (
         render_reel_storyboard_frames,
         render_tech_showcase_frames,
     )
     from apps.media_pipeline.music_library import (
+        resolve_music_mood_to_style,
         select_soundtrack_for_product,
         synthesize_instrumental_wav,
     )
     from apps.media_pipeline.subtitles import build_ass, build_srt
     from apps.media_pipeline.tts_service import synthesize_narration
     from apps.media_pipeline.video_renderer import (
+        render_cinematic_layered_reel,
         render_dynamic_reel,
         render_music_showcase_reel,
     )
@@ -505,29 +513,34 @@ def execute_video_render(
         or (workspace.affiliate_disclosure_ta if language == "ta" else workspace.affiliate_disclosure_en)
     )
     brand = _get_brand_kit_dict(workspace)
-    media_item = _select_authorized_product_media(product)
-    if not media_item and workspace.block_render_without_media_rights:
-        project.render_status = VideoProject.RenderStatus.FAILED
-        project.error_reason = "Workspace policy blocks rendering without authorized product media."
-        project.save(update_fields=["render_status", "error_reason", "updated_at"])
-        raise PermissionError(project.error_reason)
+    media_item, media_diag = select_authorized_media_item(product)
+    if not media_item:
+        mark_product_media_required(workspace, product, reason=media_diag.get("reason", "Missing authorized product media."), source="worker")
+        if workspace.block_render_without_media_rights or payload.get("require_authorized_media", True):
+            project.render_status = VideoProject.RenderStatus.FAILED
+            project.error_reason = f"Media Required: {media_diag.get('reason', 'Missing authorized product media.')}"
+            project.save(update_fields=["render_status", "error_reason", "updated_at"])
+            raise PermissionError(project.error_reason)
 
     project.render_status = VideoProject.RenderStatus.RENDERING
     project.error_reason = ""
     project.save(update_fields=["render_status", "error_reason", "updated_at"])
 
     job_id_str = str(job.id) if job else None
-    repo_fonts_dir = Path(__file__).resolve().parent.parent.parent / "assets" / "fonts"
 
     try:
         with tempfile.TemporaryDirectory(prefix="affiliatepilot_reel_") as tmp_dir:
             tmp = Path(tmp_dir)
             _update_progress(job_id_str, worker_id, 15, "downloading_media")
-            image_path = _download_authorized_image(media_item.image_url, tmp) if media_item else None
+            
+            media_info = download_and_verify_product_media(media_item, tmp, apply_cutout=True) if media_item else None
+            image_path = Path(media_info["cutout_path"]) if media_info and media_info.get("cutout_path") else None
+            closeup_path = Path(media_info["closeup_path"]) if media_info and media_info.get("closeup_path") else None
+            shadow_path = Path(media_info["shadow_path"]) if media_info and media_info.get("shadow_path") else None
 
             if music_only:
                 # --------------------------------------------------------------
-                # MUSIC-ONLY TECH PRODUCT SHOWCASE (zero TTS calls, zero subtitles)
+                # MUSIC-ONLY CINEMATIC TECH PRODUCT SHOWCASE (layered RGBA compositor)
                 # --------------------------------------------------------------
                 _update_progress(job_id_str, worker_id, 30, "selecting_soundtrack")
                 uploaded_assets = list(
@@ -569,9 +582,11 @@ def execute_video_render(
                     else None
                 )
 
+                # Support music mood resolution
+                resolved_style = resolve_music_mood_to_style(payload.get("music_mood") or requested_music_style)
                 selected_track = select_soundtrack_for_product(
                     category=product.category,
-                    requested_style=requested_music_style,
+                    requested_style=resolved_style,
                     requested_track_id=requested_track_id,
                     uploaded_tracks=uploaded_tracks,
                     last_used_track_id=last_used_track_id,
@@ -581,13 +596,12 @@ def execute_video_render(
                 if selected_track.get("source") == "uploaded_licensed" and selected_track.get("storage_url"):
                     audio_path = _download_authorized_audio(str(selected_track["storage_url"]), tmp)
                 if audio_path is None:
-                    # Fall back cleanly to procedural original track (never downloads copyrighted audio)
                     synth_id = (
                         str(selected_track["id"])
                         if str(selected_track.get("id", "")).startswith("builtin:")
                         else select_soundtrack_for_product(
                             category=product.category,
-                            requested_style=selected_track.get("style") or requested_music_style,
+                            requested_style=selected_track.get("style") or resolved_style,
                             last_used_track_id=last_used_track_id,
                         )["id"]
                     )
@@ -607,10 +621,11 @@ def execute_video_render(
                         "source": "builtin_original",
                     }
 
-                _update_progress(job_id_str, worker_id, 50, "rendering_showcase_frames")
-                storyboard = render_tech_showcase_frames(
-                    output_dir=tmp / "showcase",
-                    preset_key=preset_key,
+                _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
+                template_id = str(payload.get("template_id") or preset_key)
+                storyboard = render_cinematic_storyboard_layers(
+                    output_dir=tmp / "cinematic_layers",
+                    template_id=template_id,
                     product_title=product.title,
                     merchant=product.merchant,
                     price_text=product.public_price_display,
@@ -619,21 +634,24 @@ def execute_video_render(
                     has_media_rights=bool(image_path is not None),
                     block_without_rights=bool(workspace.block_render_without_media_rights),
                     product_image_path=image_path,
+                    product_closeup_path=closeup_path,
+                    product_shadow_path=shadow_path,
+                    font_path=repo_fonts_dir / "NotoSansTamil-Regular.ttf" if (repo_fonts_dir / "NotoSansTamil-Regular.ttf").exists() else None,
                     brand_name=brand["store_name"],
-                    brand_primary_color=brand["primary_color"],
+                    brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
                     brand_secondary_color=brand["secondary_color"],
                     brand_bg_color=brand["background_color"],
                     specs=_extract_verified_specs(product, project.draft, max_items=5),
                     is_verified_deal=_is_verified_deal(product),
                     language=language,
                     category=product.get_category_display() if hasattr(product, "get_category_display") else product.category,
+                    scene_overrides=payload.get("scene_overrides"),
                 )
-                scene_paths = [s["path"] for s in storyboard["scenes"]]
 
-                _update_progress(job_id_str, worker_id, 72, "rendering_video")
+                _update_progress(job_id_str, worker_id, 72, "rendering_layered_video")
                 mp4_path = tmp / f"reel_{project.id}.mp4"
-                probe = render_music_showcase_reel(
-                    scene_paths=scene_paths,
+                probe = render_cinematic_layered_reel(
+                    scene_layers=storyboard["scenes"],
                     music_audio_path=audio_path,
                     output_mp4_path=mp4_path,
                     total_duration=target_duration,
@@ -655,6 +673,8 @@ def execute_video_render(
                     "music_volume": music_volume,
                     "bpm": selected_track.get("bpm"),
                     "animation_style": animation_style,
+                    "template_id": storyboard.get("template_id"),
+                    "layered_composition": True,
                     "structure": storyboard.get("structure"),
                     **(
                         {"ugc_prompt_spec": payload["ugc_prompt_spec"]}

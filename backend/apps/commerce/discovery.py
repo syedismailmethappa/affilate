@@ -725,7 +725,10 @@ def select_daily_content_plan(
 
 
 def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
-    """Report honest readiness for all supported product discovery sources."""
+    """Report honest readiness for all supported product discovery sources in Strict Free Mode."""
+    from apps.automation.free_tier import get_workspace_free_mode_config
+
+    free_cfg = get_workspace_free_mode_config(workspace)
     accounts = list(
         AffiliateAccount.objects.filter(workspace=workspace).select_related("network")
     )
@@ -733,43 +736,52 @@ def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
     products_qs = Product.objects.filter(workspace=workspace)
     approved_count = products_qs.filter(status=Product.Status.APPROVED).count()
     csv_runs = AuditLog.objects.filter(workspace=workspace, action="product.csv_imported").count()
+    paid_disabled = bool(free_cfg.get("strict_free_mode", True) or not free_cfg.get("allow_paid_integrations"))
 
     return [
         {
             "id": "official_api",
-            "name": "Official Affiliate APIs",
-            "status": "connected" if connected_api_count > 0 else "pending_setup",
+            "name": "Optional Affiliate APIs",
+            "status": "disabled_by_default" if paid_disabled and connected_api_count == 0 else ("connected" if connected_api_count > 0 else "pending_setup"),
             "detail": (
-                f"{connected_api_count} authorized account(s) connected."
+                "Optional and disabled by default in Strict Free Mode (₹0 budget). Manual Amazon & merchant affiliate links work without API keys."
+                if paid_disabled and connected_api_count == 0
+                else f"{connected_api_count} authorized account(s) connected."
                 if connected_api_count > 0
                 else "No live API credentials verified yet. Unauthorized Amazon scraping is disabled."
             ),
             "item_count": connected_api_count,
-            "supports_auto_sync": connected_api_count > 0,
+            "supports_auto_sync": connected_api_count > 0 and not paid_disabled,
+            "optional_paid": True,
         },
         {
-            "id": "merchant_feeds",
-            "name": "Approved Merchant Feeds",
-            "status": "ready_manual",
-            "detail": "Import approved merchant product feeds via CSV/JSON upload with URL and duplicate checks.",
+            "id": "external_trending",
+            "name": "External Trending Research",
+            "status": "unavailable",
+            "detail": (
+                "Unavailable in Strict Free Mode without authorized free feeds — AffiliatePilot AI reports this limitation instead of fabricating trending products."
+            ),
             "item_count": 0,
             "supports_auto_sync": False,
+            "optional_paid": True,
         },
         {
             "id": "csv_import",
             "name": "CSV Product Imports",
             "status": "ready",
-            "detail": "UTF-8 CSV importer with SSRF URL checks, tracking-param preservation, and duplicate skipping.",
+            "detail": "Free UTF-8 CSV importer with SSRF URL checks, tracking-param preservation, and duplicate skipping.",
             "item_count": csv_runs,
             "supports_auto_sync": False,
+            "optional_paid": False,
         },
         {
             "id": "manual_entry",
-            "name": "Manual Product Entry",
+            "name": "Manual Product & Link Entry",
             "status": "ready",
-            "detail": "Add single verified products directly as drafts with rights-checked Cloudinary media.",
+            "detail": "Add verified products and manual Amazon affiliate links directly as drafts with Cloudinary media.",
             "item_count": products_qs.count(),
             "supports_auto_sync": False,
+            "optional_paid": False,
         },
         {
             "id": "authorized_catalog",
@@ -778,6 +790,7 @@ def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
             "detail": f"{approved_count} approved product(s) eligible for scoring and daily content selection.",
             "item_count": approved_count,
             "supports_auto_sync": False,
+            "optional_paid": False,
         },
     ]
 

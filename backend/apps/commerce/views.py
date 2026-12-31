@@ -71,8 +71,26 @@ class AffiliateAccountViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="test-connection")
     def test_connection(self, request, pk=None):
+        from apps.automation.free_tier import get_workspace_free_mode_config
+
         account = self.get_object()
         connector = get_connector(account.network.slug)
+        free_cfg = get_workspace_free_mode_config(account.workspace)
+        if getattr(connector, "is_optional_paid_integration", False) and (
+            free_cfg.get("strict_free_mode", True) or not free_cfg.get("allow_paid_integrations", False)
+        ):
+            return Response(
+                {
+                    "connected": False,
+                    "status": "disabled_by_default",
+                    "optional_disabled": True,
+                    "message": (
+                        f"{connector.name} is an optional paid/API integration and remains disabled by default "
+                        "in Strict Free Mode (₹0 budget). Manual affiliate links and CSV import remain active."
+                    ),
+                    "capabilities": ["csv_import", "manual_entry"],
+                }
+            )
         raw_creds = account.get_credentials()
         creds_dict = json.loads(raw_creds) if raw_creds else {}
         result = connector.verify_credentials(creds_dict)
@@ -554,10 +572,23 @@ class DiscoveryOverviewView(APIView):
         duplicates = find_workspace_duplicate_groups(all_products)
         daily_plan = select_daily_content_plan(workspace, config=scoring_config)
 
+        sources = get_discovery_sources_status(workspace)
+        unavailable_sources = [
+            {
+                "id": s["id"],
+                "name": s["name"],
+                "status": s["status"],
+                "reason": s["detail"],
+            }
+            for s in sources
+            if s.get("status") in ("unavailable", "disabled_by_default")
+        ]
+
         return Response(
             {
                 "workspace_id": str(workspace.id),
-                "sources": get_discovery_sources_status(workspace),
+                "sources": sources,
+                "unavailable_sources": unavailable_sources,
                 "scoring_config": scoring_config,
                 "scored_products": scored_items,
                 "recommended_products": recommended,
@@ -569,7 +600,11 @@ class DiscoveryOverviewView(APIView):
                 "safeguards": {
                     "amazon_scraping_blocked": True,
                     "no_fabricated_data": True,
+                    "no_fabricated_trending_products": True,
                     "no_auto_live_publish": True,
+                    "strict_free_mode": True,
+                    "monthly_paid_api_budget_inr": 0,
+                    "paid_integrations_disabled_by_default": True,
                 },
             }
         )
