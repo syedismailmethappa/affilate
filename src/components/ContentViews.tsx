@@ -1652,6 +1652,58 @@ export function MediaStudioView({
     };
   }, [hasAuthorizedProductRef, selectedProduct?.imageUrl]);
 
+  const productVisualMetrics = useMemo(() => {
+    if (!loadedProductImg || loadedProductImg.naturalWidth <= 0 || loadedProductImg.naturalHeight <= 0) {
+      return null;
+    }
+    const iw = loadedProductImg.naturalWidth;
+    const ih = loadedProductImg.naturalHeight;
+    const fallback = { hasTransparency: false, sx: 0, sy: 0, sw: iw, sh: ih, aspect: iw / Math.max(1, ih) };
+    try {
+      const maxDim = 420;
+      const scale = Math.min(1, maxDim / Math.max(iw, ih));
+      const tw = Math.max(1, Math.round(iw * scale));
+      const th = Math.max(1, Math.round(ih * scale));
+      const probe = document.createElement('canvas');
+      probe.width = tw;
+      probe.height = th;
+      const pctx = probe.getContext('2d');
+      if (!pctx) return fallback;
+      pctx.drawImage(loadedProductImg, 0, 0, tw, th);
+      const data = pctx.getImageData(0, 0, tw, th).data;
+      let minX = tw;
+      let minY = th;
+      let maxX = -1;
+      let maxY = -1;
+      let hasTransparency = false;
+      for (let y = 0; y < th; y += 1) {
+        const rowOff = y * tw * 4;
+        for (let x = 0; x < tw; x += 1) {
+          const a = data[rowOff + x * 4 + 3];
+          if (a < 245) hasTransparency = true;
+          if (a > 0) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (!hasTransparency || maxX < minX || maxY < minY) {
+        return { ...fallback, hasTransparency };
+      }
+      const sx = Math.max(0, Math.floor(minX / scale));
+      const sy = Math.max(0, Math.floor(minY / scale));
+      const ex = Math.min(iw, Math.ceil((maxX + 1) / scale));
+      const ey = Math.min(ih, Math.ceil((maxY + 1) / scale));
+      const sw = Math.max(1, ex - sx);
+      const sh = Math.max(1, ey - sy);
+      return { hasTransparency: true, sx, sy, sw, sh, aspect: sw / sh };
+    } catch {
+      return fallback;
+    }
+  }, [loadedProductImg]);
+
   useEffect(() => {
     if (!isAuditioning || format !== '1080x1920') {
       setMotionTick(0);
@@ -1862,34 +1914,77 @@ export function MediaStudioView({
 
     const drawMediaBox = (x: number, y: number, bw: number, bh: number, scaleDelta = 1, dy = 0) => {
       ctx.save();
-      ctx.fillStyle = surfaceTint;
-      ctx.beginPath();
-      ctx.roundRect(x, y, bw, bh, 26);
-      ctx.fill();
-      ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.16)' : hexToRgba(accent, 0.45);
-      ctx.lineWidth = 2;
-      ctx.stroke();
+      const isReel = format === '1080x1920';
+      const hasAlpha = Boolean(productVisualMetrics?.hasTransparency);
 
       if (hasRights && loadedProductImg && loadedProductImg.naturalWidth > 0) {
-        const iw = loadedProductImg.naturalWidth;
-        const ih = loadedProductImg.naturalHeight;
-        const fit = Math.min((bw - 28) / iw, (bh - 28) / ih) * scaleDelta;
-        const dw = iw * fit;
-        const dh = ih * fit;
+        const srcX = productVisualMetrics ? productVisualMetrics.sx : 0;
+        const srcY = productVisualMetrics ? productVisualMetrics.sy : 0;
+        const srcW = productVisualMetrics ? productVisualMetrics.sw : loadedProductImg.naturalWidth;
+        const srcH = productVisualMetrics ? productVisualMetrics.sh : loadedProductImg.naturalHeight;
+
+        const isPedestalOrReflection =
+          activeMotionStyle.id === 'luxury_pedestal' || activeMotionStyle.id === 'animated_reflection';
+        const fitRatio = isReel
+          ? (hasAlpha ? (isPedestalOrReflection ? 0.93 : 0.96) : 0.94)
+          : 1;
+        const availW = isReel ? bw * fitRatio : bw - 28;
+        const availH = isReel ? bh * fitRatio : bh - 28;
+        const fit = Math.min(availW / Math.max(1, srcW), availH / Math.max(1, srcH)) * Math.max(1, scaleDelta);
+        const dw = srcW * fit;
+        const dh = srcH * fit;
         const dx = x + (bw - dw) / 2;
         const drawY = y + (bh - dh) / 2 + dy;
 
-        // Subtle contact pedestal shadow behind real authorized photo
-        ctx.fillStyle = isLight ? 'rgba(15,23,42,0.12)' : 'rgba(2,6,23,0.46)';
-        ctx.beginPath();
-        ctx.ellipse(x + bw / 2, Math.min(y + bh - 12, drawY + dh - 4), dw * 0.36, 14, 0, 0, Math.PI * 2);
-        ctx.fill();
+        if (isReel && hasAlpha) {
+          // Transparent cutout: ambient rim glow + grounded shadow matching server storyboard (no box frame)
+          const halo = ctx.createRadialGradient(
+            dx + dw / 2,
+            drawY + dh / 2,
+            20,
+            dx + dw / 2,
+            drawY + dh / 2,
+            Math.max(dw, dh) * 0.62
+          );
+          halo.addColorStop(0, hexToRgba(activeSceneIdx % 2 === 1 ? secondaryGlow : accent, isLight ? 0.16 : 0.30));
+          halo.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = halo;
+          ctx.fillRect(x, y, bw, bh);
 
-        ctx.beginPath();
-        ctx.roundRect(x + 6, y + 6, bw - 12, bh - 12, 20);
-        ctx.clip();
-        ctx.drawImage(loadedProductImg, dx, drawY, dw, dh);
+          ctx.fillStyle = isLight ? 'rgba(15,23,42,0.22)' : 'rgba(2,6,23,0.58)';
+          ctx.beginPath();
+          ctx.ellipse(x + bw / 2, Math.min(y + bh, drawY + dh - 4), dw * 0.39, Math.max(16, dh * 0.045), 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.drawImage(loadedProductImg, srcX, srcY, srcW, srcH, dx, drawY, dw, dh);
+        } else {
+          const pad = isReel ? 12 : 0;
+          const fx = isReel ? Math.max(20, dx - pad) : x;
+          const fy = isReel ? Math.max(194, drawY - pad) : y;
+          const fw = isReel ? Math.min(w - 40, dw + pad * 2) : bw;
+          const fh = isReel ? Math.min(bh + 8, dh + pad * 2) : bh;
+          ctx.fillStyle = surfaceTint;
+          ctx.beginPath();
+          ctx.roundRect(fx, fy, fw, fh, isReel ? 28 : 26);
+          ctx.fill();
+          ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.16)' : hexToRgba(accent, 0.55);
+          ctx.lineWidth = isReel ? 3 : 2;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.roundRect(isReel ? dx : x + 6, isReel ? drawY : y + 6, isReel ? dw : bw - 12, isReel ? dh : bh - 12, 22);
+          ctx.clip();
+          ctx.drawImage(loadedProductImg, srcX, srcY, srcW, srcH, dx, drawY, dw, dh);
+        }
       } else {
+        ctx.fillStyle = surfaceTint;
+        ctx.beginPath();
+        ctx.roundRect(x, y, bw, bh, 26);
+        ctx.fill();
+        ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.16)' : hexToRgba(accent, 0.45);
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
         ctx.fillStyle = textMuted;
         ctx.font = '500 22px "Inter", "Noto Sans Tamil", sans-serif';
         const lines = wrapCanvasText(ctx, frameText, bw - 48, 3);
@@ -1959,39 +2054,42 @@ export function MediaStudioView({
       ctx.font = '600 21px "Plus Jakarta Sans", sans-serif';
       ctx.fillText(storeLabel, w - igRight - storeW, tagY);
 
-      // Motion V3 preview pulse when auditioning
+      // Motion V3 preview pulse when auditioning (>= 1.0 so motion never shrinks the product)
       const speedMul = Math.max(0.5, motionSpeed);
       const amp = Math.max(0.01, (motionIntensity / 100) * 0.035);
-      const pulseScale = isAuditioning ? 1 + Math.sin(motionTick * 1.8 * speedMul) * amp : 1;
-      const floatY = isAuditioning ? Math.cos(motionTick * 1.4 * speedMul) * 8 : 0;
+      const pulseScale = isAuditioning ? 1 + ((Math.sin(motionTick * 1.8 * speedMul) + 1) * 0.5) * amp : 1;
+      const floatY = isAuditioning ? Math.cos(motionTick * 1.4 * speedMul) * 6 : 0;
 
-      // Usable height 204..1610 = ~1406px; 50-65% hero product zone across all 4 scenes!
+      const isSplitScene2 = tpl.layoutType === 'split' || activeMotionStyle.id === 'split_screen_features';
+      const useSideRail = isSplitScene2 && (productVisualMetrics?.aspect ?? 1) <= 0.72;
+
+      // Aligned with cinematic_storyboard.py target_boxes for 50-65% usable frame occupancy across all 4 scenes
       const heroBox = activeSceneIdx === 0
-        ? (tpl.layoutType === 'typography' ? { x: igLeft, y: 340, w: igW, h: 830 } : { x: igLeft, y: 210, w: igW, h: 880 })
+        ? (tpl.layoutType === 'typography' ? { x: igLeft, y: 312, w: igW, h: 884 } : { x: igLeft, y: 204, w: igW, h: 906 })
         : activeSceneIdx === 1
-          ? (tpl.layoutType === 'split' ? { x: igLeft, y: 208, w: 690, h: 800 } : { x: igLeft, y: 208, w: igW, h: 815 })
+          ? (useSideRail ? { x: igLeft, y: 204, w: 680, h: 880 } : { x: igLeft, y: 204, w: igW, h: 880 })
           : activeSceneIdx === 2
-            ? { x: igLeft, y: 204, w: igW, h: 740 }
-            : { x: igLeft, y: 204, w: igW, h: 755 };
+            ? { x: igLeft, y: 204, w: igW, h: 840 }
+            : { x: igLeft, y: 204, w: igW, h: 860 };
 
       drawMediaBox(heroBox.x, heroBox.y, heroBox.w, heroBox.h, pulseScale, floatY);
 
-      if (activeSceneIdx === 1 && tpl.layoutType === 'split') {
-        const rx = igLeft + 708;
-        const rw = igW - 708;
+      if (activeSceneIdx === 1 && useSideRail) {
+        const rx = igLeft + 698;
+        const rw = igW - 698;
         ctx.fillStyle = surfaceTint;
         ctx.beginPath();
-        ctx.roundRect(rx, 224, rw, 768, 22);
+        ctx.roundRect(rx, 212, rw, 864, 22);
         ctx.fill();
         ctx.strokeStyle = hexToRgba(accent, 0.55);
         ctx.stroke();
         ctx.fillStyle = secondaryGlow;
         ctx.font = `700 26px ${fontDisplay}`;
-        ctx.fillText('02', rx + rw / 2 - 16, 280);
+        ctx.fillText('02', rx + rw / 2 - 16, 268);
         ctx.fillStyle = textPrimary;
         ctx.font = `700 20px ${fontDisplay}`;
         const catTxt = (selectedProduct.category || 'PICK').toUpperCase().slice(0, 12);
-        ctx.fillText(catTxt, rx + Math.max(12, (rw - ctx.measureText(catTxt).width) / 2), 340);
+        ctx.fillText(catTxt, rx + Math.max(12, (rw - ctx.measureText(catTxt).width) / 2), 328);
       }
 
       const discLineArr = wrapCanvasText(ctx, footerText, igW - 36, 3);
@@ -2008,22 +2106,22 @@ export function MediaStudioView({
       if (activeSceneIdx === 0) {
         if (tpl.layoutType === 'typography') {
           ctx.fillStyle = textPrimary;
-          ctx.font = `700 44px ${fontDisplay}`;
+          ctx.font = `700 42px ${fontDisplay}`;
           let ty = igTop + 86;
           wrapCanvasText(ctx, selectedProduct.title, igW, 2).forEach((ln) => {
             ctx.fillText(ln, igLeft, ty);
-            ty += 52;
+            ty += 50;
           });
           ctx.fillStyle = surfaceTint;
           ctx.beginPath();
-          ctx.roundRect(igLeft, 1200, igW, deckBottom - 1200, 24);
+          ctx.roundRect(igLeft, 1212, igW, deckBottom - 1212, 24);
           ctx.fill();
           ctx.fillStyle = secondaryGlow;
           ctx.font = `700 28px ${fontDisplay}`;
           const subT = `${(selectedProduct.merchant || 'VERIFIED').toUpperCase()} · ${priceLabel}`;
-          ctx.fillText(subT.slice(0, 42), igLeft + 28, 1265);
+          ctx.fillText(subT.slice(0, 42), igLeft + 28, 1270);
         } else {
-          const dockTop = 1114;
+          const dockTop = 1126;
           ctx.fillStyle = surfaceTint;
           ctx.beginPath();
           ctx.roundRect(igLeft, dockTop, igW, deckBottom - dockTop, 28);
@@ -2051,7 +2149,7 @@ export function MediaStudioView({
           ctx.fillText(priceLabel, igLeft + 28, deckBottom - 28);
         }
       } else if (activeSceneIdx === 1) {
-        const cardTop = 1044;
+        const cardTop = 1100;
         ctx.fillStyle = surfaceTint;
         ctx.beginPath();
         ctx.roundRect(igLeft, cardTop, igW, deckBottom - cardTop, 30);
@@ -2059,20 +2157,52 @@ export function MediaStudioView({
         ctx.strokeStyle = hexToRgba(secondaryGlow, 0.65);
         ctx.lineWidth = 3;
         ctx.stroke();
-        ctx.fillStyle = accent;
-        ctx.font = `700 24px ${fontDisplay}`;
-        ctx.fillText('KEY VERIFIED HIGHLIGHT', igLeft + 36, cardTop + 56);
-        ctx.fillStyle = textPrimary;
-        ctx.font = `700 42px ${fontDisplay}`;
-        let fy = cardTop + 120;
-        wrapCanvasText(ctx, specLines[0] || selectedProduct.title, igW - 72, 4).forEach((ln) => {
-          if (fy < deckBottom - 36) {
-            ctx.fillText(ln, igLeft + 36, fy);
-            fy += 54;
-          }
-        });
+        if (isSplitScene2 && !useSideRail) {
+          const sbW = 248;
+          ctx.fillStyle = hexToRgba(accent, 0.11);
+          ctx.beginPath();
+          ctx.roundRect(igLeft + 18, cardTop + 18, sbW, deckBottom - cardTop - 36, 22);
+          ctx.fill();
+          ctx.strokeStyle = hexToRgba(accent, 0.5);
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.fillStyle = secondaryGlow;
+          ctx.font = `700 34px ${fontDisplay}`;
+          ctx.fillText('02', igLeft + 18 + sbW / 2 - 20, cardTop + 76);
+          ctx.fillStyle = textPrimary;
+          ctx.font = `700 20px ${fontDisplay}`;
+          const catTxt = (selectedProduct.category || 'PICK').toUpperCase().slice(0, 14);
+          ctx.fillText(catTxt, igLeft + 18 + Math.max(12, (sbW - ctx.measureText(catTxt).width) / 2), cardTop + 132);
+          const txtX = igLeft + sbW + 50;
+          const txtMaxW = igLeft + igW - 28 - txtX;
+          ctx.fillStyle = accent;
+          ctx.font = `700 23px ${fontDisplay}`;
+          ctx.fillText('KEY VERIFIED HIGHLIGHT', txtX, cardTop + 56);
+          ctx.fillStyle = textPrimary;
+          ctx.font = `700 38px ${fontDisplay}`;
+          let fy = cardTop + 114;
+          wrapCanvasText(ctx, specLines[0] || selectedProduct.title, txtMaxW, 4).forEach((ln) => {
+            if (fy < deckBottom - 36) {
+              ctx.fillText(ln, txtX, fy);
+              fy += 48;
+            }
+          });
+        } else {
+          ctx.fillStyle = accent;
+          ctx.font = `700 24px ${fontDisplay}`;
+          ctx.fillText('KEY VERIFIED HIGHLIGHT', igLeft + 36, cardTop + 56);
+          ctx.fillStyle = textPrimary;
+          ctx.font = `700 40px ${fontDisplay}`;
+          let fy = cardTop + 116;
+          wrapCanvasText(ctx, specLines[0] || selectedProduct.title, igW - 72, 4).forEach((ln) => {
+            if (fy < deckBottom - 36) {
+              ctx.fillText(ln, igLeft + 36, fy);
+              fy += 50;
+            }
+          });
+        }
       } else if (activeSceneIdx === 2) {
-        const sy = 964;
+        const sy = 1060;
         ctx.fillStyle = textPrimary;
         ctx.font = `700 38px ${fontDisplay}`;
         ctx.fillText(tpl.layoutType === 'comparison' ? 'Spec Breakdown' : 'Verified Specifications', igLeft, sy + 28);
@@ -2082,10 +2212,10 @@ export function MediaStudioView({
         ctx.fill();
         const cards = specLines.length > 0 ? specLines : ['Verified listing details on storefront'];
         const isGrid = tpl.layoutType === 'comparison' || tpl.layoutType === 'spec_grid';
-        let cy = sy + 72;
+        let cy = sy + 70;
         if (isGrid) {
           const tileW = (igW - 16) / 2;
-          const tileH = 175;
+          const tileH = Math.min(185, Math.floor((deckBottom - cy - 14) / 2));
           cards.slice(0, 4).forEach((sp, i) => {
             const tx = igLeft + (i % 2) * (tileW + 16);
             const ty = cy + Math.floor(i / 2) * (tileH + 14);
@@ -2103,14 +2233,14 @@ export function MediaStudioView({
               ctx.fillStyle = textPrimary;
               ctx.font = `600 24px ${fontDisplay}`;
               wrapCanvasText(ctx, sp, tileW - 36, 3).forEach((ln, li) => {
-                ctx.fillText(ln, tx + 18, ty + 76 + li * 30);
+                ctx.fillText(ln, tx + 18, ty + 74 + li * 28);
               });
             }
           });
         } else {
-          const cGap = 14;
+          const cGap = 12;
           const showCards = cards.slice(0, 3);
-          const cardH = Math.min(160, Math.floor((deckBottom - cy - cGap * (showCards.length - 1)) / showCards.length));
+          const cardH = Math.min(148, Math.floor((deckBottom - cy - cGap * (showCards.length - 1)) / showCards.length));
           showCards.forEach((sp, i) => {
             ctx.fillStyle = surfaceTint;
             ctx.beginPath();
@@ -2123,16 +2253,16 @@ export function MediaStudioView({
             ctx.font = `700 32px ${fontDisplay}`;
             ctx.fillText(`0${i + 1}`, igLeft + 26, cy + cardH / 2 + 10);
             ctx.fillStyle = textPrimary;
-            ctx.font = `600 28px ${fontDisplay}`;
+            ctx.font = `600 26px ${fontDisplay}`;
             wrapCanvasText(ctx, sp, igW - 120, 2).forEach((ln, li) => {
-              ctx.fillText(ln, igLeft + 96, cy + 48 + li * 36);
+              ctx.fillText(ln, igLeft + 96, cy + 44 + li * 34);
             });
             cy += cardH + cGap;
           });
         }
       } else {
         // Scene 4 CTA
-        const recapTop = 982;
+        const recapTop = 1082;
         ctx.fillStyle = surfaceTint;
         ctx.beginPath();
         ctx.roundRect(igLeft, recapTop, igW, deckBottom - recapTop, 30);
@@ -2356,8 +2486,10 @@ export function MediaStudioView({
   }, [
     selectedProduct,
     loadedProductImg,
+    productVisualMetrics,
     format,
     activeTemplate,
+    activeMotionStyle.id,
     activeBgPreset,
     activeBgContrast,
     bgGradientIntensity,

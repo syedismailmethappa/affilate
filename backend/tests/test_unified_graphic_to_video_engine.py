@@ -228,18 +228,191 @@ def test_four_scene_product_hero_size_50_to_65_percent_and_distinct_presets(tmp_
     assert res_cyber["graphic_template_id"] == "dark_cyber_tech"
     assert res_neon["layer_hashes"] != res_cyber["layer_hashes"]
 
-    # Check continuous 50-65% product occupancy in every one of the 4 scenes
+    # Check strict continuous 50-65% product occupancy in every one of the 4 scenes
     usable_h = (REEL_H - IG_SAFE_BOTTOM_CHROME) - (IG_SAFE_TOP + 60)  # ~1520px usable band
     for idx, sc in enumerate(res_neon["scenes"], start=1):
         with Image.open(sc["subject_path"]) as subj_im:
             bbox = subj_im.getchannel("A").getbbox()
             assert bbox is not None, f"Scene {idx} missing visible product subject!"
+            subj_w = bbox[2] - bbox[0]
             subj_h = bbox[3] - bbox[1]
             ratio = subj_h / usable_h
-            assert 0.45 <= ratio <= 0.72, (
+            assert 0.50 <= ratio <= 0.65, (
                 f"Scene {idx} product height {subj_h}px ({ratio:.2%}) out of 50-65% composition window"
             )
-            assert bbox[3] <= REEL_H - IG_SAFE_BOTTOM_CHROME
+            assert abs((subj_w / max(1, subj_h)) - 1.0) <= 0.02
+            assert bbox[0] >= 56 and bbox[2] <= 1024
+            assert bbox[1] >= IG_SAFE_TOP + 54 and bbox[3] <= REEL_H - IG_SAFE_BOTTOM_CHROME
+
+
+def test_all_15_templates_maintain_50_to_65_percent_with_transparent_padding(tmp_path: Path):
+    pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw
+    from apps.media_pipeline.cinematic_storyboard import (
+        IG_SAFE_BOTTOM_CHROME,
+        IG_SAFE_TOP,
+        REEL_H,
+        REEL_W,
+        render_cinematic_storyboard_layers,
+    )
+
+    # Heavy transparent border around visible 740x740 square subject
+    prod_img = tmp_path / "padded_square.png"
+    im = Image.new("RGBA", (1000, 1000), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle([130, 130, 870, 870], radius=48, fill=(14, 116, 144, 255))
+    im.save(prod_img, format="PNG")
+
+    usable_h = (REEL_H - IG_SAFE_BOTTOM_CHROME) - (IG_SAFE_TOP + 60)
+    for tpl in list_graphic_video_templates():
+        res = render_cinematic_storyboard_layers(
+            output_dir=tmp_path / tpl["id"],
+            template_id=tpl["cinematic_template_id"],
+            preset_key=tpl["id"],
+            motion_style=tpl["default_animation"],
+            product_title="SonicWave ANC Wireless Studio Headphones",
+            merchant="Verified Store",
+            price_text="INR 3,999",
+            disclosure="Affiliate disclosure: We may earn a commission.",
+            has_media_rights=True,
+            product_image_path=prod_img,
+            specs=["45dB ANC", "50h Battery", "USB-C Fast Charge", "Low Latency Mode"],
+            language="en",
+            category="electronics",
+        )
+        for idx, sc in enumerate(res["scenes"], start=1):
+            with Image.open(sc["subject_path"]) as subj_im:
+                bbox = subj_im.getchannel("A").getbbox()
+                assert bbox is not None, f"{tpl['id']} scene {idx} missing subject"
+                subj_h = bbox[3] - bbox[1]
+                ratio = subj_h / usable_h
+                assert 0.50 <= ratio <= 0.65, (
+                    f"{tpl['id']} scene {idx} hero height {subj_h}px ({ratio:.2%}) out of 50-65% window"
+                )
+                assert bbox[0] >= 56 and bbox[2] <= REEL_W - 56
+                assert bbox[1] >= IG_SAFE_TOP + 54 and bbox[3] <= REEL_H - IG_SAFE_BOTTOM_CHROME
+
+
+def test_aspect_ratio_preservation_tall_wide_and_opaque_products(tmp_path: Path):
+    pytest.importorskip("PIL")
+    from PIL import Image, ImageDraw
+    from apps.media_pipeline.cinematic_storyboard import (
+        IG_SAFE_BOTTOM_CHROME,
+        IG_SAFE_TOP,
+        REEL_H,
+        REEL_W,
+        render_cinematic_storyboard_layers,
+    )
+
+    usable_h = (REEL_H - IG_SAFE_BOTTOM_CHROME) - (IG_SAFE_TOP + 60)
+
+    # 1. Tall portrait cutout with asymmetric transparent padding (visible 320x860 -> aspect 0.372)
+    tall_img = tmp_path / "tall.png"
+    im_t = Image.new("RGBA", (600, 1200), (0, 0, 0, 0))
+    ImageDraw.Draw(im_t).rectangle([140, 180, 460, 1040], fill=(16, 185, 129, 255))
+    im_t.save(tall_img, format="PNG")
+    res_tall = render_cinematic_storyboard_layers(
+        output_dir=tmp_path / "tall_out",
+        template_id="modern_electronics_commercial",
+        preset_key="modern_unboxing",
+        product_title="HydroFlask Insulated Steel Flask 1L",
+        merchant="Verified Store",
+        price_text="INR 1,299",
+        disclosure="Affiliate disclosure: We may earn a commission.",
+        has_media_rights=True,
+        product_image_path=tall_img,
+        specs=["1L Capacity", "24h Cold"],
+        language="en",
+        category="fitness",
+    )
+    for idx, sc in enumerate(res_tall["scenes"], start=1):
+        with Image.open(sc["subject_path"]) as subj_im:
+            bbox = subj_im.getchannel("A").getbbox()
+            assert bbox is not None
+            sw, sh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            assert 0.50 <= (sh / usable_h) <= 0.65, f"Tall scene {idx} height {sh}px out of 50-65%"
+            assert abs((sw / sh) - (320 / 860)) <= 0.02
+
+    # 2. Wide landscape cutout with transparent padding (visible 1000x420 -> aspect 2.381)
+    wide_img = tmp_path / "wide.png"
+    im_w = Image.new("RGBA", (1200, 640), (0, 0, 0, 0))
+    ImageDraw.Draw(im_w).rectangle([100, 110, 1100, 530], fill=(245, 158, 11, 255))
+    im_w.save(wide_img, format="PNG")
+    res_wide = render_cinematic_storyboard_layers(
+        output_dir=tmp_path / "wide_out",
+        template_id="cinematic_tech_reveal",
+        preset_key="cinematic_tech",
+        product_title="ProSound Atmos 300W Soundbar",
+        merchant="Verified Store",
+        price_text="INR 12,999",
+        disclosure="Affiliate disclosure: We may earn a commission.",
+        has_media_rights=True,
+        product_image_path=wide_img,
+        specs=["300W Dolby Atmos", "Wireless Subwoofer"],
+        language="en",
+        category="electronics",
+    )
+    for idx, sc in enumerate(res_wide["scenes"], start=1):
+        with Image.open(sc["subject_path"]) as subj_im:
+            bbox = subj_im.getchannel("A").getbbox()
+            assert bbox is not None
+            sw, sh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            # Landscape hero should fill >= 90% of usable width (952px) cleanly without clipping or stretching
+            assert sw >= int(952 * 0.90), f"Wide scene {idx} width {sw}px shrunk unnecessarily"
+            assert bbox[0] >= 56 and bbox[2] <= REEL_W - 56
+            assert abs((sw / sh) - (1000 / 420)) <= 0.05
+
+    # 3. Opaque 800x800 RGB photo
+    opaque_img = tmp_path / "opaque.jpg"
+    Image.new("RGB", (800, 800), (37, 99, 235)).save(opaque_img, format="JPEG")
+    res_op = render_cinematic_storyboard_layers(
+        output_dir=tmp_path / "opaque_out",
+        template_id="clean_white_studio",
+        preset_key="clean_white_studio",
+        product_title="Nordic Brew Espresso Maker",
+        merchant="Verified Store",
+        price_text="INR 9,499",
+        disclosure="Affiliate disclosure: We may earn a commission.",
+        has_media_rights=True,
+        product_image_path=opaque_img,
+        specs=["15 Bar Pump", "Stainless Body"],
+        language="en",
+        category="home_kitchen",
+    )
+    for idx, sc in enumerate(res_op["scenes"], start=1):
+        with Image.open(sc["subject_path"]) as subj_im:
+            bbox = subj_im.getchannel("A").getbbox()
+            assert bbox is not None
+            sh = bbox[3] - bbox[1]
+            assert 0.50 <= (sh / usable_h) <= 0.65, f"Opaque scene {idx} height {sh}px out of 50-65%"
+
+
+def test_motion_subject_expressions_never_shrink_or_clip_product():
+    import re
+    from apps.media_pipeline.motion_engine import EXTRA_MOTION_STYLES, build_layer_motion_expr
+
+    all_styles = list(MOTION_STYLES) + list(EXTRA_MOTION_STYLES.values())
+    for style in all_styles:
+        for scene_idx in range(4):
+            expr = build_layer_motion_expr(
+                layer="subject",
+                scene_idx=scene_idx,
+                frames=120,
+                style_id=style["id"],
+                speed=1.4,
+                intensity=1.0,
+            )
+            assert "zoompan=" in expr
+            # Strip progress speed term (on*1.40/120) before checking zoom bounds [1.0, 1.07]
+            z_part = expr.split("z='", 1)[1].split("'", 1)[0]
+            z_clean = re.sub(r"min\(on\*[0-9.]+/\d+,1\)", "P", z_part)
+            nums = [float(x) for x in re.findall(r"\b\d+\.\d+\b", z_clean)]
+            assert nums, f"Missing bounded zoom expression in {style['id']}: {z_part}"
+            assert all((0.0 <= n <= 0.1) or (1.0 <= n <= 1.07) for n in nums), (
+                f"Subject zoom out of safe bounds [1.0, 1.07] for {style['id']}: {z_part}"
+            )
+            assert "0.9" not in z_clean
+
 
 
 @pytest.mark.django_db

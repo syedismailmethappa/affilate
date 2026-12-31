@@ -305,6 +305,33 @@ def _draw_template_background_plate(
     return combined.convert("RGBA")
 
 
+def _trim_transparent_subject(subj: Image.Image) -> tuple[Image.Image, tuple[int, int, int, int] | None, tuple[int, int]]:
+    """Crop transparent outer padding so scaling uses the actual visible product bounding box."""
+    orig_size = subj.size
+    alpha = subj.getchannel("A")
+    if alpha.getextrema()[0] >= 245:
+        return subj, None, orig_size
+    bbox = alpha.getbbox()
+    if not bbox or bbox == (0, 0, orig_size[0], orig_size[1]):
+        return subj, None, orig_size
+    if bbox[2] - bbox[0] < 8 or bbox[3] - bbox[1] < 8:
+        return subj, None, orig_size
+    return subj.crop(bbox), bbox, orig_size
+
+
+def _measure_visible_subject_aspect(image_path: Path | None) -> float:
+    """Return trimmed visible width/height ratio (1.0 when unavailable)."""
+    if not image_path or not image_path.exists():
+        return 1.0
+    try:
+        with Image.open(image_path) as raw:
+            subj = raw.convert("RGBA")
+        trimmed, _, _ = _trim_transparent_subject(subj)
+        return float(trimmed.width) / float(max(1, trimmed.height))
+    except Exception:
+        return 1.0
+
+
 def _prepare_subject_and_shadow_layers(
     *,
     image_path: Path | None,
@@ -334,21 +361,27 @@ def _prepare_subject_and_shadow_layers(
         subj = raw.convert("RGBA")
 
     has_alpha = subj.getchannel("A").getextrema()[0] < 245
-    fit_ratio = 0.90 if composition in ("reflection_floor", "pedestal_stage") else 0.96
+    subj, crop_bbox, orig_size = _trim_transparent_subject(subj)
+
+    if has_alpha:
+        fit_ratio = 0.93 if composition in ("reflection_floor", "pedestal_stage") else 0.96
+    else:
+        fit_ratio = 0.94
     ratio = min((bw * fit_ratio) / max(1, subj.width), (bh * fit_ratio) / max(1, subj.height))
     nw = max(1, int(round(subj.width * ratio)))
     nh = max(1, int(round(subj.height * ratio)))
     resized = subj.resize((nw, nh), Image.Resampling.LANCZOS)
 
     px = x0 + (bw - nw) // 2
-    py = y0 + (bh - nh) // 2 - (20 if composition in ("reflection_floor", "pedestal_stage") else 0)
+    y_offset = -12 if composition in ("reflection_floor", "pedestal_stage") else 0
+    py = max(y0, min(y1 - nh, y0 + (bh - nh) // 2 + y_offset))
 
     if composition == "pedestal_stage":
         pl_d = ImageDraw.Draw(shd_layer)
         pl_w = int(min(REEL_W - 140, max(nw * 1.12, 420)))
-        pl_h = 46
+        pl_h = 40
         pl_x0 = px + (nw - pl_w) // 2
-        pl_y0 = min(REEL_H - 220, py + nh - 8)
+        pl_y0 = min(y1 - pl_h + 10, py + nh - 8)
         pl_d.ellipse(
             [pl_x0, pl_y0, pl_x0 + pl_w, pl_y0 + pl_h],
             fill=(255, 255, 255, 68) if is_light else (*acc_rgb, 84),
@@ -363,102 +396,122 @@ def _prepare_subject_and_shadow_layers(
     if has_alpha:
         rim = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
         rim_d = ImageDraw.Draw(rim)
-        pad_r = 28
+        pad_r = 26
         rim_color = sec_rgb if scene_idx % 2 == 1 else acc_rgb
         rim_d.ellipse(
             [px - pad_r, py - pad_r // 2, px + nw + pad_r, py + nh + pad_r // 2],
             fill=(*rim_color, 76 if not is_light else 38),
         )
         sh_w = int(nw * (0.92 if dramatic_shadow else 0.78))
-        sh_h = max(24, min(86 if dramatic_shadow else 68, int(nh * 0.11)))
-        sh_x0 = px + (nw - sh_w) // 2 + (18 if dramatic_shadow else 0)
-        sh_y0 = min(REEL_H - 12, py + nh - sh_h // 3)
+        sh_h = max(22, min(72 if dramatic_shadow else 56, int(nh * 0.09)))
+        sh_x0 = px + (nw - sh_w) // 2 + (16 if dramatic_shadow else 0)
+        sh_y0 = min(y1 - sh_h + 8, py + nh - sh_h // 3)
         rim_d.ellipse(
             [sh_x0, sh_y0, sh_x0 + sh_w, sh_y0 + sh_h],
             fill=(0, 0, 0, 195 if dramatic_shadow else (145 if not is_light else 95)),
         )
-        rim = rim.filter(ImageFilter.GaussianBlur(radius=30))
+        rim = rim.filter(ImageFilter.GaussianBlur(radius=28))
         shd_layer = Image.alpha_composite(shd_layer, rim)
 
         if shadow_path and shadow_path.exists():
             with Image.open(shadow_path) as sh_raw:
-                sh_res = sh_raw.convert("RGBA").resize((nw, nh), Image.Resampling.LANCZOS)
+                sh_rgba = sh_raw.convert("RGBA")
+                if crop_bbox:
+                    if sh_rgba.size == orig_size:
+                        sh_rgba = sh_rgba.crop(crop_bbox)
+                    else:
+                        sx = sh_rgba.width / max(1, orig_size[0])
+                        sy = sh_rgba.height / max(1, orig_size[1])
+                        sh_box = (
+                            int(round(crop_bbox[0] * sx)),
+                            int(round(crop_bbox[1] * sy)),
+                            max(1, int(round(crop_bbox[2] * sx))),
+                            max(1, int(round(crop_bbox[3] * sy))),
+                        )
+                        if sh_box[2] > sh_box[0] and sh_box[3] > sh_box[1]:
+                            sh_rgba = sh_rgba.crop(sh_box)
+                sh_res = sh_rgba.resize((nw, nh), Image.Resampling.LANCZOS)
                 shd_layer.paste(
                     sh_res,
-                    (px + (26 if dramatic_shadow else 6), py + (28 if dramatic_shadow else 22)),
+                    (px + (22 if dramatic_shadow else 6), py + (24 if dramatic_shadow else 18)),
                     sh_res,
                 )
         else:
             sh_mask = resized.getchannel("A").filter(
-                ImageFilter.GaussianBlur(radius=24 if dramatic_shadow else 20)
+                ImageFilter.GaussianBlur(radius=22 if dramatic_shadow else 18)
             )
             sh_fill = Image.new("RGBA", (nw, nh), (0, 0, 0, 180 if dramatic_shadow else 130))
             shd_layer.paste(
                 sh_fill,
-                (px + (28 if dramatic_shadow else 6), py + (30 if dramatic_shadow else 22)),
+                (px + (24 if dramatic_shadow else 6), py + (26 if dramatic_shadow else 18)),
                 sh_mask,
             )
 
         if composition == "reflection_floor":
-            refl_h = max(36, min(160, int(nh * 0.28)))
-            flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
-            grad = Image.new("L", (1, refl_h), 0)
-            for ry in range(refl_h):
-                grad.putpixel((0, ry), max(0, int(115 * (1.0 - ry / max(1, refl_h)) ** 1.6)))
-            grad_mask = grad.resize((nw, refl_h))
-            orig_a = flipped.getchannel("A")
-            combined_a = Image.composite(grad_mask, Image.new("L", (nw, refl_h), 0), orig_a)
-            flipped.putalpha(combined_a)
-            subj_layer.paste(flipped, (px, min(REEL_H - refl_h - 4, py + nh + 2)), flipped)
+            # Render floor reflection onto shadow layer and cap strictly within target zone
+            max_refl_space = max(0, (y1 + 10) - (py + nh + 2))
+            refl_h = min(max_refl_space, max(20, min(96, int(nh * 0.16))))
+            if refl_h >= 18:
+                flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
+                grad = Image.new("L", (1, refl_h), 0)
+                for ry in range(refl_h):
+                    grad.putpixel((0, ry), max(0, int(105 * (1.0 - ry / max(1, refl_h)) ** 1.6)))
+                grad_mask = grad.resize((nw, refl_h))
+                orig_a = flipped.getchannel("A")
+                combined_a = Image.composite(grad_mask, Image.new("L", (nw, refl_h), 0), orig_a)
+                flipped.putalpha(combined_a)
+                shd_layer.paste(flipped, (px, py + nh + 2), flipped)
 
         subj_layer.paste(resized, (px, py), resized)
     else:
-        frame_pad = 16
-        fx0, fy0 = max(20, px - frame_pad), max(20, py - frame_pad)
-        fx1, fy1 = min(REEL_W - 20, px + nw + frame_pad), min(REEL_H - 20, py + nh + frame_pad)
+        frame_pad = 12
+        fx0, fy0 = max(20, px - frame_pad), max(IG_SAFE_TOP + 54, py - frame_pad)
+        fx1, fy1 = min(REEL_W - 20, px + nw + frame_pad), min(y1 + 4, py + nh + frame_pad)
 
         glow = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
         glow_col = sec_rgb if scene_idx % 2 == 1 else acc_rgb
         ImageDraw.Draw(glow).rounded_rectangle(
             [
-                fx0 - (18 if dramatic_shadow else 12),
+                fx0 - (16 if dramatic_shadow else 10),
                 fy0 - 6,
-                fx1 + (28 if dramatic_shadow else 12),
-                fy1 + (28 if dramatic_shadow else 18),
+                fx1 + (24 if dramatic_shadow else 10),
+                fy1 + (24 if dramatic_shadow else 14),
             ],
-            radius=38,
+            radius=36,
             fill=(*glow_col, 82 if not is_light else 40),
         )
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=28))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=26))
         shd_layer = Image.alpha_composite(shd_layer, glow)
 
         sh_card = Image.new("RGBA", (REEL_W, REEL_H), (0, 0, 0, 0))
         ImageDraw.Draw(sh_card).rounded_rectangle(
             [
-                fx0 + (22 if dramatic_shadow else 8),
-                fy0 + (26 if dramatic_shadow else 16),
-                fx1 + (26 if dramatic_shadow else 12),
-                fy1 + (30 if dramatic_shadow else 22),
+                fx0 + (20 if dramatic_shadow else 8),
+                fy0 + (22 if dramatic_shadow else 14),
+                fx1 + (22 if dramatic_shadow else 10),
+                fy1 + (24 if dramatic_shadow else 18),
             ],
-            radius=32,
+            radius=30,
             fill=(0, 0, 0, 175 if dramatic_shadow else (120 if not is_light else 68)),
         )
-        sh_card = sh_card.filter(ImageFilter.GaussianBlur(radius=22))
+        sh_card = sh_card.filter(ImageFilter.GaussianBlur(radius=20))
         shd_layer = Image.alpha_composite(shd_layer, sh_card)
 
         if composition == "reflection_floor":
-            refl_h = max(36, min(140, int(nh * 0.24)))
-            flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
-            grad = Image.new("L", (1, refl_h), 0)
-            for ry in range(refl_h):
-                grad.putpixel((0, ry), max(0, int(92 * (1.0 - ry / max(1, refl_h)) ** 1.7)))
-            flipped.putalpha(grad.resize((nw, refl_h)))
-            subj_layer.paste(flipped, (px, min(REEL_H - refl_h - 4, fy1 + 6)), flipped)
+            max_refl_space = max(0, (y1 + 10) - (fy1 + 4))
+            refl_h = min(max_refl_space, max(18, min(88, int(nh * 0.14))))
+            if refl_h >= 16:
+                flipped = resized.transpose(Image.Transpose.FLIP_TOP_BOTTOM).crop((0, 0, nw, refl_h))
+                grad = Image.new("L", (1, refl_h), 0)
+                for ry in range(refl_h):
+                    grad.putpixel((0, ry), max(0, int(92 * (1.0 - ry / max(1, refl_h)) ** 1.7)))
+                flipped.putalpha(grad.resize((nw, refl_h)))
+                shd_layer.paste(flipped, (px, fy1 + 4), flipped)
 
         _draw_rounded_card(
             subj_layer,
             (fx0, fy0, fx1, fy1),
-            radius=30,
+            radius=28,
             fill_rgba=(255, 255, 255, 248) if is_light else (10, 18, 36, 244),
             border_rgba=(*acc_rgb, 185),
             border_width=3,
@@ -469,13 +522,13 @@ def _prepare_subject_and_shadow_layers(
         subj_layer.paste(resized, (px, py), mask)
 
         ad = ImageDraw.Draw(subj_layer)
-        bk = 28
+        bk = 26
         b_col = (*sec_rgb, 235)
         for (bx, by, dx, dy) in (
-            (fx0 - 4, fy0 - 4, bk, bk),
-            (fx1 + 4, fy0 - 4, -bk, bk),
-            (fx0 - 4, fy1 + 4, bk, -bk),
-            (fx1 + 4, fy1 + 4, -bk, -bk),
+            (fx0 - 3, fy0 - 3, bk, bk),
+            (fx1 + 3, fy0 - 3, -bk, bk),
+            (fx0 - 3, fy1 + 3, bk, -bk),
+            (fx1 + 3, fy1 + 3, -bk, -bk),
         ):
             ad.line([(bx, by), (bx + dx, by)], fill=b_col, width=4)
             ad.line([(bx, by), (bx, by + dy)], fill=b_col, width=4)
@@ -873,7 +926,7 @@ def render_cinematic_storyboard_layers(
         bg_spec=t0["bg_spec"],
     )
     is_editorial_top = layout_type == "typography" or tpl.get("geometry") == "swiss_editorial_rule"
-    hero_zone_1 = (64, 344, 1016, 1184) if is_editorial_top else (64, 212, 1016, 1102)
+    hero_zone_1 = (64, 312, 1016, 1196) if is_editorial_top else (64, 204, 1016, 1110)
     subj1, shd1 = _prepare_subject_and_shadow_layers(
         image_path=scene_img_paths[0],
         shadow_path=shadow_path if scene_img_paths[0] == img_path else None,
@@ -902,17 +955,17 @@ def render_cinematic_storyboard_layers(
 
     if is_editorial_top:
         t_lat, t_ta, t_lines, t_sz = _fit_font_lines(
-            d1, s1_hook_title, font_path=font_path, max_width=content_w, max_lines=2, start_size=48, min_size=28
+            d1, s1_hook_title, font_path=font_path, max_width=content_w, max_lines=2, start_size=44, min_size=26
         )
-        ty = IG_SAFE_TOP + 62
+        ty = IG_SAFE_TOP + 58
         for ln in t_lines:
             _draw_shadowed_mixed_text(
                 d1, (IG_SAFE_LEFT, ty), ln, fill=t0["text_primary"], latin_font=t_lat, tamil_font=t_ta, is_light=t0["is_light"]
             )
-            ty += int(t_sz * 1.16)
+            ty += int(t_sz * 1.15)
         _draw_rounded_card(
             hud1,
-            (IG_SAFE_LEFT, 1210, REEL_W - IG_SAFE_RIGHT, bottom1),
+            (IG_SAFE_LEFT, 1212, REEL_W - IG_SAFE_RIGHT, bottom1),
             radius=24,
             fill_rgba=t0["card_fill"],
             border_rgba=(*t0["acc_rgb"], 145),
@@ -923,7 +976,7 @@ def render_cinematic_storyboard_layers(
         _draw_centered_mixed_text(
             d1,
             REEL_W // 2,
-            1242,
+            1248,
             f"{s1_sub}  ·  {safe_price}",
             fill=t0["secondary_hex"],
             latin_font=m_lat,
@@ -1006,8 +1059,10 @@ def render_cinematic_storyboard_layers(
         else "LISTING SPOTLIGHT"
     )
     is_split = layout_type == "split" or composition == "split_features"
-    # Keep even split mode tall enough so square/portrait products stay in 50-65% usable frame
-    s2_box = (56, 208, 760, 1018) if is_split else (64, 208, 1016, 1028)
+    s2_aspect = _measure_visible_subject_aspect(scene_img_paths[1])
+    use_side_rail = is_split and s2_aspect <= 0.72
+    # Keep 880px vertical target zone so all products (square/tall/wide) maintain 50-65% height without clipping
+    s2_box = (64, 204, 744, 1084) if use_side_rail else (64, 204, 1016, 1084)
 
     bg2 = _draw_template_background_plate(
         template=t1["tpl"],
@@ -1043,8 +1098,8 @@ def render_cinematic_storyboard_layers(
         brand_logo_path=logo_path,
     )
 
-    if is_split:
-        rail_x0, rail_y0, rail_x1, rail_y1 = 778, 224, REEL_W - IG_SAFE_RIGHT, 994
+    if use_side_rail:
+        rail_x0, rail_y0, rail_x1, rail_y1 = 762, 212, REEL_W - IG_SAFE_RIGHT, 1076
         _draw_rounded_card(
             hud2,
             (rail_x0, rail_y0, rail_x1, rail_y1),
@@ -1089,7 +1144,7 @@ def render_cinematic_storyboard_layers(
             tamil_font=c_ta,
         )
 
-    feat_card_top = 1044
+    feat_card_top = 1100
     feat_card_bot = bottom2
     _draw_rounded_card(
         hud2,
@@ -1100,58 +1155,155 @@ def render_cinematic_storyboard_layers(
         border_width=3,
         shadow=True,
     )
-    d2.rounded_rectangle(
-        [IG_SAFE_LEFT + 22, feat_card_top + 38, IG_SAFE_LEFT + 34, feat_card_bot - 38],
-        radius=6,
-        fill=t1["secondary_hex"],
-    )
-    _draw_check_icon(d2, IG_SAFE_LEFT + 82, feat_card_top + 68, 22, t1["secondary_hex"])
-    eb_lat, eb_ta = _load_font_pair(font_path, 25, bold=True)
-    _draw_mixed_text(
-        d2,
-        (IG_SAFE_LEFT + 122, feat_card_top + 52),
-        s2_eyebrow,
-        fill=t1["accent_hex"],
-        latin_font=eb_lat,
-        tamil_font=eb_ta,
-    )
 
-    f_lat, f_ta, f_lines, f_sz = _fit_font_lines(
-        d2,
-        main_feature,
-        font_path=font_path,
-        max_width=content_w - 108,
-        max_lines=5,
-        start_size=50,
-        min_size=28,
-    )
-    fy = feat_card_top + 114
-    for ln in f_lines:
-        if fy + int(f_sz * 1.24) > feat_card_bot - 22:
-            break
-        _draw_shadowed_mixed_text(
-            d2,
-            (IG_SAFE_LEFT + 58, fy),
-            ln,
-            fill=t1["text_primary"],
-            latin_font=f_lat,
-            tamil_font=f_ta,
-            is_light=t1["is_light"],
+    if is_split and not use_side_rail:
+        # Split deck in lower card preserves asymmetric editorial aesthetic while keeping 50-65% hero size
+        sidebar_w = 248
+        sb_x0 = IG_SAFE_LEFT + 18
+        sb_x1 = sb_x0 + sidebar_w
+        _draw_rounded_card(
+            hud2,
+            (sb_x0, feat_card_top + 18, sb_x1, feat_card_bot - 18),
+            radius=22,
+            fill_rgba=(*t1["acc_rgb"], 28),
+            border_rgba=(*t1["acc_rgb"], 130),
+            border_width=2,
+            shadow=False,
         )
-        fy += int(f_sz * 1.24)
-
-    if len(spec_items) > 1 and fy + 44 <= feat_card_bot - 16:
-        sub2_lat, sub2_ta = _load_font_pair(font_path, 25, bold=False)
-        sub2_lines = wrap_mixed_text(d2, spec_items[1], sub2_lat, sub2_ta, content_w - 108, max_lines=1)
-        if sub2_lines:
-            _draw_mixed_text(
+        r_lat, r_ta = _load_font_pair(font_path, 34, bold=True)
+        _draw_centered_mixed_text(
+            d2,
+            (sb_x0 + sb_x1) // 2,
+            feat_card_top + 46,
+            "02",
+            fill=t1["secondary_hex"],
+            latin_font=r_lat,
+            tamil_font=r_ta,
+        )
+        cat_lbl = (category or merchant or "VERIFIED")[:14].upper()
+        c_lat, c_ta = _load_font_pair(font_path, 21, bold=True)
+        c_lines = wrap_mixed_text(d2, cat_lbl, c_lat, c_ta, sidebar_w - 24, max_lines=2)
+        cy_sb = feat_card_top + 108
+        for ln in c_lines:
+            _draw_centered_mixed_text(
                 d2,
-                (IG_SAFE_LEFT + 58, feat_card_bot - 54),
-                f"+ {sub2_lines[0]}",
-                fill=t1["text_muted"],
-                latin_font=sub2_lat,
-                tamil_font=sub2_ta,
+                (sb_x0 + sb_x1) // 2,
+                cy_sb,
+                ln,
+                fill=t1["text_primary"],
+                latin_font=c_lat,
+                tamil_font=c_ta,
             )
+            cy_sb += 28
+        _draw_centered_mixed_text(
+            d2,
+            (sb_x0 + sb_x1) // 2,
+            feat_card_bot - 64,
+            tpl["label"][:14].upper(),
+            fill=t1["accent_hex"],
+            latin_font=c_lat,
+            tamil_font=c_ta,
+        )
+        txt_x = sb_x1 + 32
+        txt_max_w = (REEL_W - IG_SAFE_RIGHT - 28) - txt_x
+        _draw_check_icon(d2, txt_x + 14, feat_card_top + 56, 20, t1["secondary_hex"])
+        eb_lat, eb_ta = _load_font_pair(font_path, 23, bold=True)
+        _draw_mixed_text(
+            d2,
+            (txt_x + 48, feat_card_top + 41),
+            s2_eyebrow,
+            fill=t1["accent_hex"],
+            latin_font=eb_lat,
+            tamil_font=eb_ta,
+        )
+        f_lat, f_ta, f_lines, f_sz = _fit_font_lines(
+            d2,
+            main_feature,
+            font_path=font_path,
+            max_width=txt_max_w,
+            max_lines=5,
+            start_size=44,
+            min_size=26,
+        )
+        fy = feat_card_top + 96
+        for ln in f_lines:
+            if fy + int(f_sz * 1.22) > feat_card_bot - 22:
+                break
+            _draw_shadowed_mixed_text(
+                d2,
+                (txt_x, fy),
+                ln,
+                fill=t1["text_primary"],
+                latin_font=f_lat,
+                tamil_font=f_ta,
+                is_light=t1["is_light"],
+            )
+            fy += int(f_sz * 1.22)
+        if len(spec_items) > 1 and fy + 40 <= feat_card_bot - 16:
+            sub2_lat, sub2_ta = _load_font_pair(font_path, 23, bold=False)
+            sub2_lines = wrap_mixed_text(d2, spec_items[1], sub2_lat, sub2_ta, txt_max_w, max_lines=1)
+            if sub2_lines:
+                _draw_mixed_text(
+                    d2,
+                    (txt_x, feat_card_bot - 48),
+                    f"+ {sub2_lines[0]}",
+                    fill=t1["text_muted"],
+                    latin_font=sub2_lat,
+                    tamil_font=sub2_ta,
+                )
+    else:
+        d2.rounded_rectangle(
+            [IG_SAFE_LEFT + 22, feat_card_top + 34, IG_SAFE_LEFT + 34, feat_card_bot - 34],
+            radius=6,
+            fill=t1["secondary_hex"],
+        )
+        _draw_check_icon(d2, IG_SAFE_LEFT + 82, feat_card_top + 60, 22, t1["secondary_hex"])
+        eb_lat, eb_ta = _load_font_pair(font_path, 24, bold=True)
+        _draw_mixed_text(
+            d2,
+            (IG_SAFE_LEFT + 122, feat_card_top + 45),
+            s2_eyebrow,
+            fill=t1["accent_hex"],
+            latin_font=eb_lat,
+            tamil_font=eb_ta,
+        )
+
+        f_lat, f_ta, f_lines, f_sz = _fit_font_lines(
+            d2,
+            main_feature,
+            font_path=font_path,
+            max_width=content_w - 108,
+            max_lines=5,
+            start_size=46,
+            min_size=26,
+        )
+        fy = feat_card_top + 102
+        for ln in f_lines:
+            if fy + int(f_sz * 1.22) > feat_card_bot - 22:
+                break
+            _draw_shadowed_mixed_text(
+                d2,
+                (IG_SAFE_LEFT + 58, fy),
+                ln,
+                fill=t1["text_primary"],
+                latin_font=f_lat,
+                tamil_font=f_ta,
+                is_light=t1["is_light"],
+            )
+            fy += int(f_sz * 1.22)
+
+        if len(spec_items) > 1 and fy + 40 <= feat_card_bot - 16:
+            sub2_lat, sub2_ta = _load_font_pair(font_path, 24, bold=False)
+            sub2_lines = wrap_mixed_text(d2, spec_items[1], sub2_lat, sub2_ta, content_w - 108, max_lines=1)
+            if sub2_lines:
+                _draw_mixed_text(
+                    d2,
+                    (IG_SAFE_LEFT + 58, feat_card_bot - 50),
+                    f"+ {sub2_lines[0]}",
+                    fill=t1["text_muted"],
+                    latin_font=sub2_lat,
+                    tamil_font=sub2_ta,
+                )
 
     # ------------------------------------------------------------------
     # SCENE 3 (8–14s): 50–65% Hero Anchored + Verified Specs / Comparison Deck
@@ -1175,11 +1327,11 @@ def render_cinematic_storyboard_layers(
         scene_idx=2,
         bg_spec=t2["bg_spec"],
     )
-    # 740px tall target box guarantees square/portrait products stay at 50-65% of usable height!
+    # 840px tall target box keeps trimmed square/portrait products at 51-56% of usable height
     subj3, shd3 = _prepare_subject_and_shadow_layers(
         image_path=scene_img_paths[2],
         shadow_path=shadow_path if scene_img_paths[2] == img_path else None,
-        target_box=(64, 204, 1016, 944),
+        target_box=(64, 204, 1016, 1044),
         template=t2["tpl"],
         accent_hex=t2["accent_hex"],
         secondary_hex=t2["secondary_hex"],
@@ -1202,8 +1354,8 @@ def render_cinematic_storyboard_layers(
         brand_logo_path=logo_path,
     )
 
-    spec_start_y = 964
-    hl_lat, hl_ta = _load_font_pair(font_path, 40, bold=True)
+    spec_start_y = 1060
+    hl_lat, hl_ta = _load_font_pair(font_path, 38, bold=True)
     _draw_shadowed_mixed_text(
         d3,
         (IG_SAFE_LEFT, spec_start_y),
@@ -1214,18 +1366,18 @@ def render_cinematic_storyboard_layers(
         is_light=t2["is_light"],
     )
     d3.rounded_rectangle(
-        [IG_SAFE_LEFT, spec_start_y + 52, IG_SAFE_LEFT + 180, spec_start_y + 59],
+        [IG_SAFE_LEFT, spec_start_y + 48, IG_SAFE_LEFT + 180, spec_start_y + 55],
         radius=4,
         fill=t2["secondary_hex"],
     )
 
-    cy = spec_start_y + 76
+    cy = spec_start_y + 70
     if verified_counters:
         cnt_gap = 14
         cnt_w = (content_w - cnt_gap * (len(verified_counters) - 1)) // len(verified_counters)
-        cnt_h = 92
-        cv_lat, cv_ta = _load_font_pair(font_path, 34, bold=True)
-        cl_lat, cl_ta = _load_font_pair(font_path, 17, bold=True)
+        cnt_h = 80
+        cv_lat, cv_ta = _load_font_pair(font_path, 32, bold=True)
+        cl_lat, cl_ta = _load_font_pair(font_path, 16, bold=True)
         for ci, c_item in enumerate(verified_counters):
             cx0 = IG_SAFE_LEFT + ci * (cnt_w + cnt_gap)
             _draw_rounded_card(
@@ -1238,12 +1390,12 @@ def render_cinematic_storyboard_layers(
                 shadow=True,
             )
             _draw_centered_mixed_text(
-                d3, cx0 + cnt_w // 2, cy + 14, c_item["value"], fill=t2["accent_hex"], latin_font=cv_lat, tamil_font=cv_ta
+                d3, cx0 + cnt_w // 2, cy + 11, c_item["value"], fill=t2["accent_hex"], latin_font=cv_lat, tamil_font=cv_ta
             )
             _draw_centered_mixed_text(
-                d3, cx0 + cnt_w // 2, cy + 56, c_item["label"][:18], fill=t2["text_muted"], latin_font=cl_lat, tamil_font=cl_ta
+                d3, cx0 + cnt_w // 2, cy + 49, c_item["label"][:18], fill=t2["text_muted"], latin_font=cl_lat, tamil_font=cl_ta
             )
-        cy += cnt_h + 16
+        cy += cnt_h + 12
 
     avail3 = max(120, bottom3 - cy)
     if visible_specs and layout_type in ("comparison", "spec_grid"):
@@ -1254,9 +1406,9 @@ def render_cinematic_storyboard_layers(
         col_gap = 16
         row_gap = 14
         tile_w = (content_w - col_gap) // cols
-        tile_h = min(195, max(106, (avail3 - row_gap * max(0, rows - 1)) // max(1, rows)))
-        sp_lat, sp_ta = _load_font_pair(font_path, 26, bold=True)
-        num_lat, num_ta = _load_font_pair(font_path, 24, bold=True)
+        tile_h = min(190, max(106, (avail3 - row_gap * max(0, rows - 1)) // max(1, rows)))
+        sp_lat, sp_ta = _load_font_pair(font_path, 25, bold=True)
+        num_lat, num_ta = _load_font_pair(font_path, 23, bold=True)
         for s_idx, spec_item in enumerate(grid_specs):
             r_i = s_idx // cols
             c_i = s_idx % cols
@@ -1276,19 +1428,19 @@ def render_cinematic_storyboard_layers(
             badge_col = t2["secondary_hex"] if s_idx % 2 == 0 else t2["accent_hex"]
             _draw_mixed_text(d3, (tx0 + 20, ty0 + 16), f"0{s_idx + 1}", fill=badge_col, latin_font=num_lat, tamil_font=num_ta)
             lines = wrap_mixed_text(d3, spec_item, sp_lat, sp_ta, tile_w - 40, max_lines=3)
-            lty = ty0 + 50
+            lty = ty0 + 48
             for ln in lines:
-                if lty + 32 > ty0 + tile_h - 10:
+                if lty + 30 > ty0 + tile_h - 10:
                     break
                 _draw_mixed_text(d3, (tx0 + 20, lty), ln, fill=t2["text_primary"], latin_font=sp_lat, tamil_font=sp_ta)
-                lty += 32
+                lty += 30
     elif visible_specs:
         cards = visible_specs[:3]
-        gap = 14
-        card_h = min(160, max(98, (avail3 - gap * (len(cards) - 1)) // len(cards)))
-        font_sz = 30 if card_h >= 120 else 26
+        gap = 12
+        card_h = min(150, max(96, (avail3 - gap * (len(cards) - 1)) // len(cards)))
+        font_sz = 28 if card_h >= 115 else 25
         sp_lat, sp_ta = _load_font_pair(font_path, font_sz, bold=True)
-        num_lat, num_ta = _load_font_pair(font_path, 36, bold=True)
+        num_lat, num_ta = _load_font_pair(font_path, 34, bold=True)
         for idx, spec_item in enumerate(cards, start=1):
             if cy + card_h > bottom3:
                 break
@@ -1374,11 +1526,11 @@ def render_cinematic_storyboard_layers(
         scene_idx=3,
         bg_spec=t3["bg_spec"],
     )
-    # 760px tall target box guarantees 50-65% usable frame occupancy during final CTA
+    # 860px tall target box keeps trimmed square/portrait products at 52-57% of usable frame during CTA
     subj4, shd4 = _prepare_subject_and_shadow_layers(
         image_path=scene_img_paths[3],
         shadow_path=shadow_path if scene_img_paths[3] == img_path else None,
-        target_box=(64, 204, 1016, 964),
+        target_box=(64, 204, 1016, 1064),
         template=t3["tpl"],
         accent_hex=t3["accent_hex"],
         secondary_hex=t3["secondary_hex"],
@@ -1401,7 +1553,7 @@ def render_cinematic_storyboard_layers(
         brand_logo_path=logo_path,
     )
 
-    recap_top = 982
+    recap_top = 1082
     recap_bot = bottom4
     _draw_rounded_card(
         hud4,
@@ -1419,16 +1571,16 @@ def render_cinematic_storyboard_layers(
     )
 
     rt_lat, rt_ta, rt_lines, rt_sz = _fit_font_lines(
-        d4, cta_sub, font_path=font_path, max_width=content_w - 76, max_lines=2, start_size=40, min_size=26
+        d4, cta_sub, font_path=font_path, max_width=content_w - 76, max_lines=2, start_size=38, min_size=26
     )
-    ry = recap_top + 28
+    ry = recap_top + 24
     for ln in rt_lines:
         _draw_centered_mixed_text(
             d4, REEL_W // 2, ry, ln, fill=t3["text_primary"], latin_font=rt_lat, tamil_font=rt_ta
         )
-        ry += int(rt_sz * 1.2)
+        ry += int(rt_sz * 1.18)
 
-    ry += 16
+    ry += 12
     ry = _draw_price_block(
         hud4,
         d4,
@@ -1445,9 +1597,9 @@ def render_cinematic_storyboard_layers(
 
     cta_lat, cta_ta = _load_font_pair(font_path, 32, bold=True)
     cta_w = min(content_w - 68, max(520, int(_measure_mixed_width(d4, cta_label, cta_lat, cta_ta) + 96)))
-    cta_h = 92
+    cta_h = 88
     cta_x0 = (REEL_W - cta_w) // 2
-    cta_y0 = min(recap_bot - cta_h - 24, max(ry + 18, recap_bot - cta_h - 32))
+    cta_y0 = min(recap_bot - cta_h - 22, max(ry + 14, recap_bot - cta_h - 28))
     _draw_rounded_card(
         hud4,
         (cta_x0, cta_y0, cta_x0 + cta_w, cta_y0 + cta_h),

@@ -324,7 +324,7 @@ def assign_real_multi_angle_paths(
     return [valid[idx % len(valid)] for idx in range(scene_count)]
 
 
-def _clamp_zoom(val: float, low: float = 1.0, high: float = 1.24) -> float:
+def _clamp_zoom(val: float, low: float = 1.0, high: float = 1.065) -> float:
     return round(max(low, min(high, val)), 4)
 
 
@@ -344,6 +344,8 @@ def build_layer_motion_expr(
 
     layer: "bg" | "subject" | "shadow"
     Applies speed (frequency/rate scaling) and intensity (amplitude scaling) visibly in real FFmpeg output.
+    Subject zoompan stays >= 1.0 and <= 1.065 with bounded upper-middle framing so motion never
+    unintentionally shrinks or crops wide/tall/square products or pushes them into HUD cards.
     """
     total_f = max(1, int(frames))
     sp = max(0.5, min(2.0, float(speed)))
@@ -382,120 +384,120 @@ def build_layer_motion_expr(
 
     if layer == "shadow":
         # Shadow breathes subtly opposite to the floating subject for grounded 3D depth
-        z_delta = round(0.015 + 0.06 * amp, 4)
-        sx = round((8 + 26 * amp) * px_scale, 1)
-        sy = round((6 + 18 * amp) * px_scale, 1)
+        z_delta = round(0.015 + 0.04 * amp, 4)
+        sx = round((6 + 18 * amp) * px_scale, 1)
+        sy = round((4 + 12 * amp) * px_scale, 1)
         sign = -1 if canonical in ("dramatic_shadow_reveal", "dynamic_parallax") else 1
         if canonical == "dramatic_shadow_reveal":
-            sx = round((18 + 44 * amp) * px_scale, 1)
-            sy = round((10 + 26 * amp) * px_scale, 1)
-        z_expr = f"min(1.0+{z_delta}*{prog},{_clamp_zoom(1.0 + z_delta, 1.0, 1.16)})"
+            sx = round((14 + 28 * amp) * px_scale, 1)
+            sy = round((8 + 18 * amp) * px_scale, 1)
+        z_expr = f"min(1.0+{z_delta}*{prog},{_clamp_zoom(1.0 + z_delta, 1.0, 1.07)})"
         x_expr = f"iw/2-(iw/zoom/2)+{sign * sx}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{sy}*{cos_osc}"
+        y_expr = f"(ih-ih/zoom)*0.30-{sy}*{cos_osc}"
         return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={out_fps}"
 
-    # Subject hero layer: 12 distinct unmistakable motion signatures (aspect-ratio safe)
+    # Subject hero layer: 12 distinct motion signatures (never shrinks < 1.0, never clips product edges)
     if canonical == "floating_reveal":
-        z_d = round(0.04 + 0.07 * amp, 4)
-        bob = round((10 + 26 * amp) * px_scale, 1)
+        z_d = round(0.02 + 0.035 * amp, 4)
+        bob = round((6 + 12 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
         x_expr = f"iw/2-(iw/zoom/2)+{round(bob * 0.45, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)+{bob}*{osc}"
+        y_expr = f"(ih-ih/zoom)*0.30+{bob}*{osc}"
     elif canonical == "luxury_pedestal":
-        z_d = round(0.03 + 0.055 * amp, 4)
-        rise = round((8 + 18 * amp) * px_scale, 1)
+        z_d = round(0.018 + 0.03 * amp, 4)
+        rise = round((6 + 10 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round((6 + 10 * amp) * px_scale, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)+{rise}*(1-{prog})"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((4 + 6 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"(ih-ih/zoom)*0.30+{rise}*(1-{prog})"
     elif canonical == "spotlight_reveal":
-        z_d = round(0.05 + 0.09 * amp, 4)
+        z_d = round(0.025 + 0.035 * amp, 4)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round((10 + 20 * amp) * px_scale, 1)}*{cos_osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 16 * amp) * px_scale, 1)}*{osc}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((6 + 12 * amp) * px_scale, 1)}*{cos_osc}"
+        y_expr = f"(ih-ih/zoom)*0.30-{round((5 + 10 * amp) * px_scale, 1)}*{osc}"
     elif canonical == "macro_detail_zoom":
-        z_d = round(0.08 + 0.14 * amp, 4)
+        z_d = round(0.03 + 0.035 * amp, 4)
         if variant % 2 == 0:
-            z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d, 1.0, 1.24)})"
-            x_expr = f"(iw-iw/zoom)*(0.30+0.40*{prog})"
-            y_expr = f"(ih-ih/zoom)*(0.35+0.30*{prog})"
+            z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
+            x_expr = f"(iw-iw/zoom)*(0.35+0.30*{prog})"
+            y_expr = f"(ih-ih/zoom)*(0.26+0.10*{prog})"
         else:
-            z_top = _clamp_zoom(1.03 + z_d, 1.0, 1.24)
-            z_expr = f"max({z_top}-{z_d}*{prog},1.02)"
-            x_expr = f"(iw-iw/zoom)*(0.70-0.40*{prog})"
-            y_expr = f"(ih-ih/zoom)*(0.60-0.25*{prog})"
+            z_top = _clamp_zoom(1.0 + z_d)
+            z_expr = f"max({z_top}-{z_d}*{prog},1.0)"
+            x_expr = f"(iw-iw/zoom)*(0.65-0.30*{prog})"
+            y_expr = f"(ih-ih/zoom)*(0.36-0.10*{prog})"
     elif canonical == "smooth_slide_reveal":
-        z_d = round(0.05 + 0.08 * amp, 4)
-        z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
+        z_d = round(0.025 + 0.035 * amp, 4)
+        z_expr = f"min(1.005+{z_d}*{prog},{_clamp_zoom(1.005 + z_d)})"
         if variant % 2 == 0:
-            x_expr = f"(iw-iw/zoom)*(0.10+0.80*{prog})"
-            y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 14 * amp) * px_scale, 1)}*{osc}"
+            x_expr = f"(iw-iw/zoom)*(0.20+0.60*{prog})"
+            y_expr = f"(ih-ih/zoom)*0.30-{round((5 + 8 * amp) * px_scale, 1)}*{osc}"
         else:
-            x_expr = f"(iw-iw/zoom)*(0.90-0.80*{prog})"
-            y_expr = f"(ih-ih/zoom)*(0.25+0.50*{prog})"
+            x_expr = f"(iw-iw/zoom)*(0.80-0.60*{prog})"
+            y_expr = f"(ih-ih/zoom)*(0.25+0.10*{prog})"
     elif canonical == "dynamic_parallax":
-        z_d = round(0.05 + 0.09 * amp, 4)
-        drift = round((12 + 24 * amp) * px_scale, 1)
+        z_d = round(0.025 + 0.035 * amp, 4)
+        drift = round((8 + 12 * amp) * px_scale, 1)
         if variant % 2 == 0:
-            z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
-            x_expr = f"(iw-iw/zoom)*(0.18+0.64*{prog})+{drift}*{osc}"
-            y_expr = f"(ih-ih/zoom)*(0.62-0.24*{prog})-{round(drift * 0.7, 1)}*{cos_osc}"
+            z_expr = f"min(1.005+{z_d}*{prog},{_clamp_zoom(1.005 + z_d)})"
+            x_expr = f"(iw-iw/zoom)*(0.25+0.50*{prog})+{round(drift * 0.5, 1)}*{osc}"
+            y_expr = f"(ih-ih/zoom)*(0.34-0.08*{prog})-{round(drift * 0.4, 1)}*{cos_osc}"
         else:
-            z_top = _clamp_zoom(1.03 + z_d, 1.0, 1.18)
-            z_expr = f"max({z_top}-{z_d}*{prog},1.02)"
-            x_expr = f"(iw-iw/zoom)*(0.82-0.64*{prog})-{drift}*{osc}"
-            y_expr = f"(ih-ih/zoom)*(0.32+0.36*{prog})+{round(drift * 0.65, 1)}*{osc}"
+            z_top = _clamp_zoom(1.01 + z_d)
+            z_expr = f"max({z_top}-{z_d}*{prog},1.005)"
+            x_expr = f"(iw-iw/zoom)*(0.75-0.50*{prog})-{round(drift * 0.5, 1)}*{osc}"
+            y_expr = f"(ih-ih/zoom)*(0.26+0.08*{prog})+{round(drift * 0.4, 1)}*{osc}"
     elif canonical == "diagonal_product_entry":
-        z_d = round(0.06 + 0.10 * amp, 4)
-        z_expr = f"min(1.03+{z_d}*{prog},{_clamp_zoom(1.03 + z_d)})"
+        z_d = round(0.025 + 0.035 * amp, 4)
+        z_expr = f"min(1.008+{z_d}*{prog},{_clamp_zoom(1.008 + z_d)})"
         if variant % 2 == 0:
-            x_expr = f"(iw-iw/zoom)*(0.08+0.78*{prog})"
-            y_expr = f"(ih-ih/zoom)*(0.86-0.72*{prog})"
+            x_expr = f"(iw-iw/zoom)*(0.15+0.70*{prog})"
+            y_expr = f"(ih-ih/zoom)*(0.42-0.18*{prog})"
         else:
-            x_expr = f"(iw-iw/zoom)*(0.92-0.78*{prog})"
-            y_expr = f"(ih-ih/zoom)*(0.14+0.72*{prog})"
+            x_expr = f"(iw-iw/zoom)*(0.85-0.70*{prog})"
+            y_expr = f"(ih-ih/zoom)*(0.24+0.18*{prog})"
     elif canonical == "animated_reflection":
-        z_d = round(0.03 + 0.06 * amp, 4)
-        sway = round((8 + 16 * amp) * px_scale, 1)
+        z_d = round(0.018 + 0.03 * amp, 4)
+        sway = round((5 + 10 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
         x_expr = f"iw/2-(iw/zoom/2)+{sway}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)+{round(sway * 0.45, 1)}*{cos_osc}"
+        y_expr = f"(ih-ih/zoom)*0.30+{round(sway * 0.45, 1)}*{cos_osc}"
     elif canonical == "split_screen_features":
-        z_d = round(0.04 + 0.07 * amp, 4)
-        z_expr = f"min(1.01+{z_d}*{prog},{_clamp_zoom(1.01 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)-{round((6 + 12 * amp) * px_scale, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 16 * amp) * px_scale, 1)}*{prog}"
-    elif canonical == "dramatic_shadow_reveal":
-        z_d = round(0.05 + 0.09 * amp, 4)
+        z_d = round(0.02 + 0.032 * amp, 4)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round((10 + 22 * amp) * px_scale, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round((12 + 20 * amp) * px_scale, 1)}*{prog}"
+        x_expr = f"iw/2-(iw/zoom/2)-{round((4 + 8 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"(ih-ih/zoom)*0.30-{round((4 + 8 * amp) * px_scale, 1)}*{prog}"
+    elif canonical == "dramatic_shadow_reveal":
+        z_d = round(0.022 + 0.035 * amp, 4)
+        z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((6 + 12 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"(ih-ih/zoom)*0.30-{round((6 + 10 * amp) * px_scale, 1)}*{prog}"
     elif canonical == "minimal_studio_motion":
-        z_d = round(0.02 + 0.045 * amp, 4)
+        z_d = round(0.015 + 0.025 * amp, 4)
         if variant % 2 == 0:
-            z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d, 1.0, 1.09)})"
+            z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d, 1.0, 1.05)})"
         else:
-            z_top = _clamp_zoom(1.0 + z_d, 1.0, 1.09)
+            z_top = _clamp_zoom(1.0 + z_d, 1.0, 1.05)
             z_expr = f"max({z_top}-{z_d}*{prog},1.0)"
-        x_expr = f"iw/2-(iw/zoom/2)+{round((4 + 8 * amp) * px_scale, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)+{round((4 + 8 * amp) * px_scale, 1)}*{cos_osc}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((3 + 6 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"(ih-ih/zoom)*0.30+{round((3 + 5 * amp) * px_scale, 1)}*{cos_osc}"
     elif canonical == "ugc_handheld":
-        z_d = round(0.05 + 0.09 * amp, 4)
-        z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
-        x_expr = f"(iw-iw/zoom)*(0.48+0.12*{osc})"
-        y_expr = f"(ih-ih/zoom)*(0.54-0.12*{prog})+{round((8 + 12 * amp) * px_scale, 1)}*sin(3*PI*on*{sp:.2f}/{total_f})"
+        z_d = round(0.025 + 0.035 * amp, 4)
+        z_expr = f"min(1.005+{z_d}*{prog},{_clamp_zoom(1.005 + z_d)})"
+        x_expr = f"(iw-iw/zoom)*(0.50+0.18*{osc})"
+        y_expr = f"(ih-ih/zoom)*(0.32-0.06*{prog})+{round((5 + 8 * amp) * px_scale, 1)}*sin(3*PI*on*{sp:.2f}/{total_f})"
     else:
         # cinematic_zoom
-        z_d = round(0.05 + 0.09 * amp, 4)
-        drift = round((8 + 18 * amp) * px_scale, 1)
+        z_d = round(0.022 + 0.038 * amp, 4)
+        drift = round((5 + 10 * amp) * px_scale, 1)
         if variant % 2 == 0:
             z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
             x_expr = f"iw/2-(iw/zoom/2)+{drift}*{osc}"
-            y_expr = f"ih/2-(ih/zoom/2)-{round(drift * 0.85, 1)}*{cos_osc}"
+            y_expr = f"(ih-ih/zoom)*0.30-{round(drift * 0.75, 1)}*{cos_osc}"
         else:
-            z_top = _clamp_zoom(1.02 + z_d, 1.0, 1.18)
-            z_expr = f"max({z_top}-{z_d}*{prog},1.02)"
-            x_expr = f"(iw-iw/zoom)*(0.28+0.44*{prog})"
-            y_expr = f"ih/2-(ih/zoom/2)+{drift}*{osc}"
+            z_top = _clamp_zoom(1.005 + z_d)
+            z_expr = f"max({z_top}-{z_d}*{prog},1.0)"
+            x_expr = f"(iw-iw/zoom)*(0.30+0.40*{prog})"
+            y_expr = f"(ih-ih/zoom)*0.30+{drift}*{osc}"
 
     return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={out_fps}"
 
