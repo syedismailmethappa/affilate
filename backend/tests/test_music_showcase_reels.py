@@ -224,7 +224,7 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
     from django.contrib.auth import get_user_model
     from apps.accounts.models import BrandKit, Workspace
     from apps.automation.models import AutomationJob
-    from apps.commerce.models import AffiliateNetwork, Product
+    from apps.commerce.models import AffiliateNetwork, Product, ProductMedia
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.worker import execute_video_render
 
@@ -252,6 +252,14 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
         source_url="https://example.com/product",
         affiliate_url="https://example.com/aff",
         status="approved",
+    )
+    ProductMedia.objects.create(
+        product=product,
+        image_url="https://res.cloudinary.com/demo/image/upload/v1/test_product.jpg",
+        rights_status=ProductMedia.RightsStatus.AUTHORIZED,
+        rights_source="Brand Feed",
+        allow_modification=True,
+        is_primary=True,
     )
     project = VideoProject.objects.create(
         workspace=ws,
@@ -292,6 +300,14 @@ def test_worker_execute_video_render_defaults_to_music_only_skips_tts(tmp_path: 
 
     with (
         patch("apps.media_pipeline.tts_service.synthesize_narration") as mock_tts,
+        patch(
+            "apps.media_pipeline.worker.download_and_verify_product_media",
+            return_value={
+                "cutout_path": str(fake_frame),
+                "closeup_path": str(fake_frame),
+                "shadow_path": str(fake_frame),
+            },
+        ),
         patch(
             "apps.media_pipeline.image_renderer.render_tech_showcase_frames",
             return_value=fake_storyboard,

@@ -253,7 +253,7 @@ def test_optional_paid_integrations_disabled_by_default_and_discovery_reports_un
     assert product.id is not None
 
     client = _make_client(user_a)
-    test_conn_resp = client.post(f"/api/v1/commerce/accounts/{account.id}/test_connection/", {}, format="json")
+    test_conn_resp = client.post(f"/api/v1/commerce/accounts/{account.id}/test-connection/", {}, format="json")
     assert test_conn_resp.status_code == 200
     assert test_conn_resp.data["connected"] is False
     assert test_conn_resp.data["status"] == "disabled_by_default"
