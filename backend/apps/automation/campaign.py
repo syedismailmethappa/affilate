@@ -47,7 +47,10 @@ from apps.media_pipeline.motion_engine import select_motion_style
 from apps.media_pipeline.image_renderer import PRESET_PALETTES
 from apps.media_pipeline.media_acquisition import mark_product_media_required
 from apps.media_pipeline.music_library import BUILTIN_TRACKS, MUSIC_STYLES
-from apps.media_pipeline.templates_library import select_cinematic_template_for_product
+from apps.media_pipeline.templates_library import (
+    select_cinematic_template_for_product,
+    select_graphic_video_template_for_product,
+)
 from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .free_tier import check_free_tier_quota_for_generation, get_free_tier_usage_summary
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
@@ -213,11 +216,11 @@ def _choose_music_and_animation(
         music_style = "upbeat_tech"
 
     recent_templates = [
-        str((v.codec_info or {}).get("template_id") or "")
+        str((v.codec_info or {}).get("graphic_template_id") or (v.codec_info or {}).get("template_id") or "")
         for v in recent_videos
-        if (v.codec_info or {}).get("template_id")
+        if (v.codec_info or {}).get("graphic_template_id") or (v.codec_info or {}).get("template_id")
     ]
-    chosen_template = select_cinematic_template_for_product(
+    chosen_graphic = select_graphic_video_template_for_product(
         category=category,
         recent_template_ids=recent_templates[:5],
     )
@@ -231,6 +234,14 @@ def _choose_music_and_animation(
         recent_background_ids=recent_bgs[:8],
         randomize=True,
     )
+    bg_preset_id = str(
+        chosen_graphic.get("default_background_preset_id")
+        if chosen_graphic.get("default_background_preset_id") not in set(recent_bgs[:8])
+        else chosen_bg["id"]
+    )
+    default_anim = str(chosen_graphic.get("default_animation") or chosen_anim)
+    if default_anim not in avoid_anims:
+        chosen_anim = default_anim
 
     return {
         "music_only": True,
@@ -245,11 +256,13 @@ def _choose_music_and_animation(
             "speed": 1.0,
             "intensity": 0.78,
         },
-        "template_id": chosen_template["id"],
-        "background_preset_id": chosen_bg["id"],
+        "preset_key": chosen_graphic["id"],
+        "graphic_template_id": chosen_graphic["id"],
+        "template_id": chosen_graphic["cinematic_template_id"],
+        "background_preset_id": bg_preset_id,
         "background_config": {
             "mode": "auto",
-            "preset_id": chosen_bg["id"],
+            "preset_id": bg_preset_id,
             "gradient_intensity": 0.78,
             "spotlight_position": chosen_bg["spotlight_default"],
             "bg_blur": chosen_bg["blur_default"],
@@ -782,9 +795,11 @@ def prepare_daily_campaign(
                                 "animation_style": reel_meta["animation_style"],
                                 "music_volume": 0.75,
                                 "duration_target_seconds": 20,
-                                "preset_key": preset_key,
+                                "preset_key": reel_meta.get("preset_key") or preset_key,
+                                "graphic_template_id": reel_meta.get("graphic_template_id") or reel_meta.get("preset_key") or preset_key,
                                 "template_id": reel_meta["template_id"],
                                 "background_config": reel_meta["background_config"],
+                                "motion_config": reel_meta.get("motion_config"),
                                 "layered_composition": True,
                                 "renderer_version": reel_meta["renderer_version"],
                                 "stage": "queued",

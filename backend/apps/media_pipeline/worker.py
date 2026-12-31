@@ -241,12 +241,14 @@ def _get_brand_kit_dict(workspace) -> dict[str, str]:
     if not kit:
         return {
             "store_name": workspace.name,
+            "logo_url": "",
             "primary_color": "#10B981",
             "secondary_color": "#2563EB",
             "background_color": "#060D1A",
         }
     return {
         "store_name": kit.store_name or workspace.name,
+        "logo_url": (kit.logo_url or "").strip(),
         "primary_color": kit.primary_color or "#10B981",
         "secondary_color": kit.secondary_color or "#2563EB",
         "background_color": kit.background_color or "#060D1A",
@@ -716,14 +718,28 @@ def execute_video_render(
                 mp4_path = tmp / f"reel_{project.id}_{render_run_id}.mp4"
                 if use_cinematic_layers:
                     _update_progress(job_id_str, worker_id, 50, "rendering_cinematic_layers")
+                    from apps.media_pipeline.templates_library import (
+                        resolve_cinematic_template,
+                        resolve_graphic_to_video_template,
+                    )
                     from apps.media_pipeline.motion_engine import (
                         normalize_motion_config,
                         resolve_motion_style,
                         select_motion_style,
                     )
 
+                    graphic_tpl_key = str(
+                        payload.get("graphic_template_id")
+                        or preset_key
+                        or payload.get("template_id")
+                        or "cinematic_tech"
+                    )
+                    resolved_graphic_tpl = resolve_graphic_to_video_template(
+                        preset_key=graphic_tpl_key,
+                        template_id=str(payload.get("template_id") or "") or None,
+                    )
                     resolved_tpl = resolve_cinematic_template(
-                        str(payload.get("template_id") or preset_key or "cinematic_tech_reveal")
+                        str(payload.get("template_id") or resolved_graphic_tpl.get("cinematic_template_id") or preset_key or "cinematic_tech_reveal")
                     )
                     template_id = str(resolved_tpl["id"])
                     bg_config = payload.get("background_config") if isinstance(payload.get("background_config"), dict) else None
@@ -765,9 +781,16 @@ def execute_video_render(
                     motion_cfg["style"] = motion_style_id
                     animation_style = motion_style_id
 
+                    brand_logo_path = (
+                        _download_authorized_image(brand["logo_url"], tmp)
+                        if brand.get("logo_url")
+                        else None
+                    )
+
                     storyboard = render_cinematic_storyboard_layers(
                         output_dir=tmp / f"cinematic_layers_{render_run_id}",
                         template_id=template_id,
+                        preset_key=resolved_graphic_tpl["id"],
                         product_title=product.title,
                         merchant=product.merchant,
                         price_text=product.public_price_display,
@@ -782,6 +805,7 @@ def execute_video_render(
                         motion_style=motion_style_id,
                         font_path=_resolve_worker_font_path("ta"),
                         brand_name=brand["store_name"],
+                        brand_logo_path=brand_logo_path,
                         brand_primary_color=payload.get("brand_primary_color") or brand["primary_color"],
                         brand_secondary_color=brand["secondary_color"],
                         brand_bg_color=brand["background_color"],
@@ -806,8 +830,9 @@ def execute_video_render(
                         motion_config=motion_cfg,
                     )
                     renderer_version = str(storyboard.get("renderer_version") or CINEMATIC_RENDERER_VERSION)
-                    template_label = str(storyboard.get("template_label") or resolved_tpl.get("label") or "")
-                    template_geometry = str(storyboard.get("template_geometry") or resolved_tpl.get("geometry") or "")
+                    template_label = str(storyboard.get("template_label") or resolved_graphic_tpl.get("label") or resolved_tpl.get("label") or "")
+                    template_geometry = str(storyboard.get("template_geometry") or resolved_graphic_tpl.get("geometry") or resolved_tpl.get("geometry") or "")
+                    graphic_template_id = str(storyboard.get("graphic_template_id") or resolved_graphic_tpl["id"])
                     layer_hashes = storyboard.get("layer_hashes") or {}
                     bg_engine_meta = storyboard.get("background_engine") or {}
                     motion_engine_meta = {
@@ -847,6 +872,7 @@ def execute_video_render(
                         music_volume=music_volume,
                     )
                     renderer_version = LEGACY_RENDERER_VERSION
+                    graphic_template_id = preset_key
                     template_label = ""
                     template_geometry = ""
                     layer_hashes = {}
@@ -870,6 +896,7 @@ def execute_video_render(
                     **motion_engine_meta,
                     "renderer_version": probe.get("renderer_version") or renderer_version,
                     "template_id": storyboard.get("template_id"),
+                    "graphic_template_id": graphic_template_id,
                     "template_label": template_label,
                     "template_geometry": template_geometry,
                     "layered_composition": use_cinematic_layers,
@@ -1036,6 +1063,7 @@ def execute_video_render(
             "used_text_only_fallback": asset.used_text_only_fallback,
             "renderer_version": extra_codec_info.get("renderer_version"),
             "template_id": extra_codec_info.get("template_id"),
+            "graphic_template_id": extra_codec_info.get("graphic_template_id"),
             "template_label": extra_codec_info.get("template_label"),
             "template_geometry": extra_codec_info.get("template_geometry"),
             "layered_composition": extra_codec_info.get("layered_composition"),

@@ -389,6 +389,30 @@ def background_config_hash(raw: dict[str, Any] | None) -> str:
     return hashlib.sha256(blob).hexdigest()[:10]
 
 
+def _template_coordinated_bg(template_spec: dict[str, Any]) -> dict[str, Any]:
+    """Build a coordinated base background preset from an active Unified Graphic Template."""
+    fallback_id = str(template_spec.get("default_background_preset_id") or "electric_blue")
+    fallback_bg = resolve_background_preset(fallback_id)
+    bg_top = sanitize_hex(template_spec.get("bg_top"), fallback_bg["bg_top"])
+    bg_bottom = sanitize_hex(template_spec.get("bg_bottom"), fallback_bg["bg_bottom"])
+    primary = sanitize_hex(template_spec.get("accent"), fallback_bg["primary"])
+    secondary = sanitize_hex(template_spec.get("secondary"), fallback_bg["secondary"])
+    avg_lum = relative_luminance(_blend_hex(bg_top, bg_bottom, 0.5))
+    return {
+        "id": str(template_spec.get("id") or fallback_bg["id"]),
+        "index": fallback_bg.get("index", 1),
+        "label": f"{template_spec.get('label') or fallback_bg['label']} Backdrop",
+        "bg_top": bg_top,
+        "bg_bottom": bg_bottom,
+        "primary": primary,
+        "secondary": secondary,
+        "is_light": bool(template_spec.get("is_light", avg_lum >= 0.44)),
+        "spotlight_default": fallback_bg.get("spotlight_default", "top"),
+        "blur_default": fallback_bg.get("blur_default", 34),
+        "recommended_categories": list(template_spec.get("recommended_categories") or []),
+    }
+
+
 def resolve_scene_backgrounds(
     *,
     background_config: dict[str, Any] | None = None,
@@ -396,6 +420,7 @@ def resolve_scene_backgrounds(
     recent_background_ids: Sequence[str] = (),
     seed: str | int | None = None,
     scene_count: int = 4,
+    template_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve coordinated per-scene background specs & auto-contrast palettes."""
     cfg = normalize_background_config(background_config)
@@ -414,6 +439,8 @@ def resolve_scene_backgrounds(
         )
     elif mode == "per_scene" and cfg["scene_preset_ids"]:
         base = resolve_background_preset(cfg["scene_preset_ids"][0])
+    elif template_spec is not None:
+        base = _template_coordinated_bg(template_spec)
     else:
         base = select_background_preset(
             category=category,

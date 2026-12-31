@@ -980,6 +980,7 @@ export function enqueueReelRender(
     animation_style?: string;
     music_volume?: number;
     preset_key?: string;
+    graphic_template_id?: string;
     template_id?: string;
     layered_composition?: boolean;
     renderer_version?: string;
@@ -1001,6 +1002,7 @@ export function enqueueReelRender(
   job: AutomationJobRecord;
   music_only?: boolean;
   template_id?: string;
+  graphic_template_id?: string;
   renderer_version?: string;
   dispatch_status: string;
   dispatch_note?: string;

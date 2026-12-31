@@ -35,7 +35,12 @@ from apps.media_pipeline.music_library import (
     list_music_styles,
     list_video_music_moods,
 )
-from apps.media_pipeline.templates_library import list_cinematic_templates
+from apps.media_pipeline.templates_library import (
+    UNIFIED_GRAPHIC_TEMPLATE_BY_ID,
+    list_cinematic_templates,
+    list_graphic_video_templates,
+    resolve_graphic_to_video_template,
+)
 from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .models import ContentDraft, ContentTemplate, MediaAsset, VideoProject
 from .serializers import (
@@ -991,7 +996,7 @@ class StudioRenderReelView(APIView):
 
         language = "ta" if str(request.data.get("language", "ta")) == "ta" else "en"
         preset_key = str(request.data.get("preset_key", "electronics_spotlight"))
-        if preset_key not in PRESET_PALETTES:
+        if preset_key not in PRESET_PALETTES and preset_key not in UNIFIED_GRAPHIC_TEMPLATE_BY_ID:
             preset_key = "electronics_spotlight"
 
         # Music-only mode is ON by default
@@ -1062,10 +1067,17 @@ class StudioRenderReelView(APIView):
         from apps.media_pipeline.templates_library import resolve_cinematic_template
 
         try:
+            raw_graphic_id = str(request.data.get("graphic_template_id") or preset_key).strip()
+            raw_tpl_id = str(request.data.get("template_id") or "").strip()
+            graphic_template = resolve_graphic_to_video_template(
+                preset_key=raw_graphic_id,
+                template_id=raw_tpl_id or None,
+            )
             resolved_template = resolve_cinematic_template(
-                str(request.data.get("template_id") or preset_key).strip()
+                raw_tpl_id or str(graphic_template.get("cinematic_template_id") or preset_key).strip()
             )
             template_id = str(resolved_template["id"])
+            graphic_template_id = str(graphic_template["id"])
             raw_bg = request.data.get("background_config")
             bg_config = normalize_background_config(raw_bg) if isinstance(raw_bg, dict) else None
             bg_hash = background_config_hash(bg_config) if bg_config else "default"
@@ -1074,6 +1086,10 @@ class StudioRenderReelView(APIView):
             motion_config = normalize_motion_config(raw_motion) if isinstance(raw_motion, dict) else None
             if motion_config and motion_config.get("style"):
                 animation_style = str(motion_config["style"])
+            elif motion_config and motion_config.get("mode") == "auto":
+                animation_style = str(
+                    resolve_motion_style(graphic_template.get("default_animation") or animation_style)["id"]
+                )
             else:
                 animation_style = str(resolve_motion_style(animation_style)["id"])
             motion_hash = motion_config_hash(motion_config) if motion_config else "default"
@@ -1091,7 +1107,7 @@ class StudioRenderReelView(APIView):
             duration_target = max(15, min(duration_target, 25))
             dedupe_key = (
                 f"render_video:{ws.id}:{product.id}:music:{language}:"
-                f"{CINEMATIC_RENDERER_VERSION}:{template_id}:{bg_hash}:{motion_hash}:"
+                f"{CINEMATIC_RENDERER_VERSION}:{template_id}:{graphic_template_id}:{bg_hash}:{motion_hash}:"
                 f"{music_style}:{music_track_id or 'auto'}:{animation_style}:{duration_target}:{preset_key}"
             )
         else:
@@ -1231,6 +1247,7 @@ class StudioRenderReelView(APIView):
                             "requested_animation_style": requested_animation_style,
                             "animation_intensity": animation_intensity,
                             "template_id": template_id,
+                            "graphic_template_id": graphic_template_id,
                             "layered_composition": bool(music_only),
                             "renderer_version": renderer_version,
                             "brand_primary_color": brand_primary_color,
@@ -1299,6 +1316,7 @@ class StudioRenderReelView(APIView):
                 "job": AutomationJobSerializer(job).data,
                 "music_only": music_only,
                 "template_id": template_id,
+                "graphic_template_id": graphic_template_id,
                 "renderer_version": renderer_version,
                 "dispatch_status": "dispatched" if ok else "queued_for_scheduler",
                 "dispatch_note": dispatch_note,
@@ -1414,12 +1432,13 @@ class StudioRecoverPendingReelsView(APIView):
                 if music_only
                 else max(10, min(int(canonical.duration_target_seconds or 28), 90))
             )
-            preset_key = "electronics_spotlight"
-            template_id = "electronics_spotlight"
+            preset_key = "cinematic_tech"
+            graphic_template_id = "cinematic_tech"
+            template_id = "cinematic_tech_reveal"
             renderer_version = CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1"
             dedupe_key = (
                 f"render_video:{ws.id}:{prod_id}:music:{canonical.language}:"
-                f"{renderer_version}:{template_id}:default:default:auto:auto:cinematic_zoom:{duration_target}:{preset_key}"
+                f"{renderer_version}:{template_id}:{graphic_template_id}:default:default:auto:auto:cinematic_zoom:{duration_target}:{preset_key}"
                 if music_only
                 else f"render_video:{ws.id}:{prod_id}:{canonical.language}:{canonical.voice_name}"
             )
@@ -1444,6 +1463,7 @@ class StudioRecoverPendingReelsView(APIView):
                         "music_track_id": None,
                         "animation_style": "cinematic_zoom",
                         "template_id": template_id,
+                        "graphic_template_id": graphic_template_id,
                         "layered_composition": bool(music_only),
                         "renderer_version": renderer_version,
                         "music_volume": 0.75,
@@ -1593,6 +1613,7 @@ class MusicTrackListView(APIView):
                 "styles": list_music_styles(),
                 "music_moods": list_video_music_moods(),
                 "cinematic_templates": list_cinematic_templates(),
+                "graphic_video_templates": list_graphic_video_templates(),
                 "animation_styles": [
                     {"key": k, "label": v["label"], "description": v["description"]}
                     for k, v in ANIMATION_STYLES.items()

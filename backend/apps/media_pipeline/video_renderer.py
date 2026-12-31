@@ -30,6 +30,7 @@ from .motion_engine import (
     hud_entrance_overlay_y,
     normalize_motion_config,
     resolve_motion_style,
+    sanitize_continuity_transitions,
 )
 
 RENDERER_VERSION = MOTION_RENDERER_VERSION
@@ -81,7 +82,7 @@ ANIMATION_STYLES: dict[str, dict[str, object]] = {
     },
 }
 
-TRANSITION_CYCLE = ("fade", "smoothleft", "fadeblack", "slideup")
+TRANSITION_CYCLE = ("fade", "smoothleft", "smoothup", "slideup")
 
 
 def _escape_ass_filter_path(path: str | Path) -> str:
@@ -1186,7 +1187,10 @@ def build_cinematic_layered_ffmpeg_cmd(
     elif use_xf:
         prev = "sc0"
         cum_offset = durations[0] - eff_trans
-        transitions = tuple(resolved_style["transitions"])
+        transitions = sanitize_continuity_transitions(
+            tuple(resolved_style["transitions"]),
+            preserve_continuity=True,
+        )
         for idx in range(1, n_scenes):
             trans_name = transitions[(idx - 1) % len(transitions)]
             out_lbl = f"xf{idx}"
@@ -1438,6 +1442,7 @@ def build_stage_b_join_ffmpeg_cmd(
     output_fps: int = REEL_FPS,
     preset: str = "medium",
     enable_transitions: bool = True,
+    preserve_subject_continuity: bool = True,
 ) -> tuple[list[str], float, list[float]]:
     """Stage B: Join pre-rendered scene MP4s with normalized timebases using xfade (or concat fallback)."""
     n_scenes = len(scene_mp4_paths)
@@ -1471,6 +1476,11 @@ def build_stage_b_join_ffmpeg_cmd(
         if eff_trans < 0.06:
             eff_trans = 0.0
 
+    safe_transitions = sanitize_continuity_transitions(
+        transitions,
+        preserve_continuity=preserve_subject_continuity,
+    )
+
     offsets: list[float] = []
     if n_scenes == 1:
         merged_label = "sv0"
@@ -1480,7 +1490,7 @@ def build_stage_b_join_ffmpeg_cmd(
         for idx in range(1, n_scenes):
             offset = round(max(0.0, running_dur - eff_trans), 3)
             offsets.append(offset)
-            trans_name = str(transitions[(idx - 1) % len(transitions)])
+            trans_name = str(safe_transitions[(idx - 1) % len(safe_transitions)])
             out_lbl = f"xf{idx}"
             filter_parts.append(
                 f"[{prev}][sv{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:offset={offset:.3f}[{out_lbl}]"
@@ -1631,7 +1641,10 @@ def render_cinematic_layered_reel(
     motion_speed = float(norm_motion["speed"])
     motion_intensity = float(norm_motion["intensity"])
     default_trans = float(resolved_style["default_transition_sec"])
-    transitions = tuple(resolved_style["transitions"])
+    transitions = sanitize_continuity_transitions(
+        tuple(resolved_style["transitions"]),
+        preserve_continuity=True,
+    )
     ffmpeg_ver = get_ffmpeg_version(ffmpeg)
     git_sha = get_git_commit_sha()
     filter_threads, codec_threads = _resolve_ffmpeg_threads()

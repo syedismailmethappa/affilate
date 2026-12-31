@@ -1316,9 +1316,12 @@ def prepare_verified_product_content_v4(
         else (product.affiliate_url)
     )
 
-    # Reuse existing Cinematic V2, Motion V3 & Dynamic Background Engine
+    # Reuse existing Unified Graphic-to-Video, Motion V3 & Dynamic Background Engine
     has_specs = len((product.description or "").strip()) >= 12
-    template = select_cinematic_template_for_product(category=product.category, has_specs=has_specs)
+    from apps.media_pipeline.templates_library import select_graphic_video_template_for_product
+
+    graphic_template = select_graphic_video_template_for_product(category=product.category, has_specs=has_specs)
+    template = {"id": graphic_template["cinematic_template_id"]}
     motion = select_motion_style(category=product.category, seed=pid)
     background = select_background_preset(category=product.category, seed=pid)
     allow_cutout = bool(media_check.get("allow_modification"))
@@ -1381,6 +1384,9 @@ def prepare_verified_product_content_v4(
                     "draft_id": draft_ids[1],
                     "tracked_url": tracked_url,
                     "music_only": True,
+                    "preset_key": graphic_template["id"],
+                    "graphic_template_id": graphic_template["id"],
+                    "template_id": template["id"],
                     "cinematic_template_id": template["id"],
                     "motion_style_id": motion["id"],
                     "background_preset_id": background["id"],

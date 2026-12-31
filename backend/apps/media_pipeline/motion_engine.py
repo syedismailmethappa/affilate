@@ -47,7 +47,7 @@ MOTION_STYLES: tuple[dict[str, Any], ...] = (
         "index": 2,
         "label": "Cinematic Zoom",
         "description": "Smooth editorial push-ins and pull-backs synchronized to musical phrasing.",
-        "transitions": ("fade", "fadeblack", "smoothleft", "fade"),
+        "transitions": ("fade", "smoothup", "smoothleft", "fade"),
         "default_transition_sec": 0.48,
         "recommended_categories": ["smartphones", "computers", "electronics", "cameras", "other"],
         "composition": "editorial_hero",
@@ -57,7 +57,7 @@ MOTION_STYLES: tuple[dict[str, Any], ...] = (
         "index": 3,
         "label": "Luxury Pedestal",
         "description": "Elevated illuminated plinth presentation with regal slow vertical settle.",
-        "transitions": ("fade", "fadeblack", "fade", "fade"),
+        "transitions": ("fade", "smoothup", "fade", "fade"),
         "default_transition_sec": 0.58,
         "recommended_categories": ["jewelry", "watches", "beauty", "fashion", "accessories"],
         "composition": "pedestal_stage",
@@ -66,8 +66,8 @@ MOTION_STYLES: tuple[dict[str, Any], ...] = (
         "id": "spotlight_reveal",
         "index": 4,
         "label": "Spotlight Reveal",
-        "description": "Focused overhead key light sweep emerging from crisp dark edge contrast.",
-        "transitions": ("fadeblack", "fade", "smoothup", "fadeblack"),
+        "description": "Focused overhead key light sweep emerging from crisp contrast.",
+        "transitions": ("fade", "smoothup", "smoothleft", "fade"),
         "default_transition_sec": 0.46,
         "recommended_categories": ["gaming", "audio", "electronics", "fashion", "watches"],
         "composition": "spotlight_stage",
@@ -87,7 +87,7 @@ MOTION_STYLES: tuple[dict[str, Any], ...] = (
         "index": 6,
         "label": "Smooth Slide Reveal",
         "description": "Beat-snapped lateral and vertical slide glides built for energetic launches.",
-        "transitions": ("slideleft", "slideup", "smoothleft", "fadeblack"),
+        "transitions": ("slideleft", "slideup", "smoothleft", "fade"),
         "default_transition_sec": 0.38,
         "recommended_categories": ["sports", "fitness", "gadgets", "electronics", "shoes"],
         "composition": "kinetic_slide",
@@ -137,7 +137,7 @@ MOTION_STYLES: tuple[dict[str, Any], ...] = (
         "index": 11,
         "label": "Dramatic Shadow Reveal",
         "description": "Architectural directional cast shadow drifting independently behind the product.",
-        "transitions": ("fadeblack", "smoothleft", "fade", "fadeblack"),
+        "transitions": ("fade", "smoothleft", "fade", "smoothup"),
         "default_transition_sec": 0.50,
         "recommended_categories": ["fashion", "watches", "furniture", "home_kitchen", "fitness"],
         "composition": "shadow_theatre",
@@ -184,6 +184,22 @@ _METRIC_RE = re.compile(
 
 def list_motion_styles() -> list[dict[str, Any]]:
     return [dict(s) for s in MOTION_STYLES]
+
+
+def sanitize_continuity_transitions(
+    transitions: Sequence[str],
+    *,
+    preserve_continuity: bool = True,
+) -> tuple[str, ...]:
+    """Ensure transition names never introduce dark/blank black frames when preserving product continuity."""
+    cleaned = [str(t or "fade").strip().lower() for t in transitions if str(t or "").strip()]
+    if not cleaned:
+        return ("fade", "smoothup", "smoothleft", "fade")
+    if not preserve_continuity:
+        return tuple(cleaned)
+    black_like = {"fadeblack", "fadewhite"}
+    safe = [("smoothup" if t in black_like else t) for t in cleaned]
+    return tuple(safe)
 
 
 def resolve_motion_style(style_id: str | None) -> dict[str, Any]:

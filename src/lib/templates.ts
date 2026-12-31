@@ -25,11 +25,16 @@ export interface StudioTemplate {
   bgTop: string;
   bgBottom: string;
   accent: string;
+  secondary: string;
   surfaceTint: string;
   textPrimary: string;
   textMuted: string;
   isLight?: boolean;
   defaultAnimation: string;
+  defaultMotionStyle: string;
+  recommendedBgPresetId: string;
+  cinematicTemplateId: string;
+  recommendedCategories: string[];
   fontStyle: 'geometric' | 'editorial' | 'mono' | 'bold';
   description: string;
   requiresVerifiedDeal?: boolean;
@@ -46,10 +51,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#040A18',
     bgBottom: '#0B1C3A',
     accent: '#2563EB',
+    secondary: '#38BDF8',
     surfaceTint: '#0D1A33',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'cinematic_reveal',
+    defaultMotionStyle: 'cinematic_zoom',
+    recommendedBgPresetId: 'electric_blue',
+    cinematicTemplateId: 'cinematic_tech_reveal',
+    recommendedCategories: ['smartphones', 'electronics', 'computers', 'gaming'],
     fontStyle: 'geometric',
     description: 'Widescreen spotlight framing with crisp lower-third specs.',
   },
@@ -62,10 +72,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#090616',
     bgBottom: '#180B33',
     accent: '#8B5CF6',
+    secondary: '#22D3EE',
     surfaceTint: '#160F2E',
     textPrimary: '#F8FAFC',
     textMuted: '#C4B5FD',
     defaultAnimation: 'dynamic_zoom',
+    defaultMotionStyle: 'smooth_slide_reveal',
+    recommendedBgPresetId: 'cyber_purple',
+    cinematicTemplateId: 'neon_technology',
+    recommendedCategories: ['gaming', 'computers', 'electronics', 'smartphones'],
     fontStyle: 'bold',
     description: 'High-contrast diagonal slash with kinetic corner ticks.',
   },
@@ -78,10 +93,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#08080A',
     bgBottom: '#161410',
     accent: '#D4AF37',
+    secondary: '#F5D061',
     surfaceTint: '#14120F',
     textPrimary: '#FAFAF9',
     textMuted: '#A8A29E',
     defaultAnimation: 'luxury_pan',
+    defaultMotionStyle: 'luxury_pedestal',
+    recommendedBgPresetId: 'luxury_black_gold',
+    cinematicTemplateId: 'luxury_black_gold',
+    recommendedCategories: ['fashion', 'beauty', 'accessories', 'other'],
     fontStyle: 'editorial',
     description: 'Hairline double border frame on deep obsidian matte.',
   },
@@ -94,10 +114,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#0B1220',
     bgBottom: '#142033',
     accent: '#10B981',
+    secondary: '#38BDF8',
     surfaceTint: '#101A2B',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'minimal_fade',
+    defaultMotionStyle: 'floating_reveal',
+    recommendedBgPresetId: 'emerald_green',
+    cinematicTemplateId: 'floating_product',
+    recommendedCategories: ['accessories', 'electronics', 'smartphones', 'fitness'],
     fontStyle: 'geometric',
     description: 'Quiet centered hero frame with generous negative space.',
   },
@@ -110,10 +135,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#09141E',
     bgBottom: '#102835',
     accent: '#22D3EE',
+    secondary: '#3B82F6',
     surfaceTint: '#0F2230',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'smooth_parallax',
+    defaultMotionStyle: 'animated_reflection',
+    recommendedBgPresetId: 'ocean_gradient',
+    cinematicTemplateId: 'modern_electronics_commercial',
+    recommendedCategories: ['smartphones', 'electronics', 'accessories', 'gaming'],
     fontStyle: 'geometric',
     description: 'Asymmetric split layout pairing hero visual and callouts.',
   },
@@ -126,11 +156,16 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#F8FAFC',
     bgBottom: '#E2E8F0',
     accent: '#0F172A',
+    secondary: '#059669',
     surfaceTint: '#FFFFFF',
     textPrimary: '#0F172A',
     textMuted: '#475569',
     isLight: true,
     defaultAnimation: 'minimal_fade',
+    defaultMotionStyle: 'minimal_studio_motion',
+    recommendedBgPresetId: 'clean_white_studio',
+    cinematicTemplateId: 'minimal_white_studio',
+    recommendedCategories: ['home_kitchen', 'books', 'beauty', 'fitness'],
     fontStyle: 'geometric',
     description: 'Crisp gallery-light backdrop suited for everyday essentials.',
   },
@@ -143,10 +178,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#091026',
     bgBottom: '#1B1138',
     accent: '#6366F1',
+    secondary: '#EC4899',
     surfaceTint: '#141633',
     textPrimary: '#F8FAFC',
     textMuted: '#A5B4FC',
     defaultAnimation: 'cinematic_reveal',
+    defaultMotionStyle: 'floating_reveal',
+    recommendedBgPresetId: 'cyber_purple',
+    cinematicTemplateId: 'gradient_showcase',
+    recommendedCategories: ['fashion', 'beauty', 'electronics', 'other'],
     fontStyle: 'geometric',
     description: 'Indigo atmospheric depth with anchored editorial headline.',
   },
@@ -159,12 +199,18 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#061417',
     bgBottom: '#0D262B',
     accent: '#10B981',
+    secondary: '#38BDF8',
     surfaceTint: '#0C2126',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'smooth_parallax',
+    defaultMotionStyle: 'split_screen_features',
+    recommendedBgPresetId: 'emerald_green',
+    cinematicTemplateId: 'animated_feature_cards',
+    recommendedCategories: ['computers', 'electronics', 'home_kitchen', 'fitness'],
     fontStyle: 'mono',
     description: 'Structured 2×2 verified spec matrix below the hero slot.',
+    requiresComparison: true,
   },
   {
     id: 'dark_cyber_tech',
@@ -175,10 +221,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#030914',
     bgBottom: '#071A2E',
     accent: '#06B6D4',
+    secondary: '#3B82F6',
     surfaceTint: '#091828',
     textPrimary: '#ECFEFF',
     textMuted: '#67E8F9',
     defaultAnimation: 'dynamic_zoom',
+    defaultMotionStyle: 'dynamic_parallax',
+    recommendedBgPresetId: 'midnight_neon',
+    cinematicTemplateId: 'neon_technology',
+    recommendedCategories: ['computers', 'gaming', 'smartphones', 'electronics'],
     fontStyle: 'mono',
     description: 'Blueprint grid lines with crisp HUD coordinates.',
   },
@@ -191,10 +242,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#141114',
     bgBottom: '#241D22',
     accent: '#C084FC',
+    secondary: '#F59E0B',
     surfaceTint: '#1D171C',
     textPrimary: '#FAF5FF',
     textMuted: '#D8B4FE',
     defaultAnimation: 'luxury_pan',
+    defaultMotionStyle: 'dramatic_shadow_reveal',
+    recommendedBgPresetId: 'warm_beige_studio',
+    cinematicTemplateId: 'lifestyle_product_showcase',
+    recommendedCategories: ['fashion', 'beauty', 'home_kitchen', 'books'],
     fontStyle: 'editorial',
     description: 'Magazine-style sidebar composition with calm spacing.',
   },
@@ -207,12 +263,17 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#0A0F1A',
     bgBottom: '#111827',
     accent: '#3B82F6',
+    secondary: '#F8FAFC',
     surfaceTint: '#111827',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'minimal_fade',
+    defaultMotionStyle: 'minimal_studio_motion',
+    recommendedBgPresetId: 'electric_blue',
+    cinematicTemplateId: 'editorial_product_launch',
+    recommendedCategories: ['books', 'computers', 'fashion', 'other'],
     fontStyle: 'bold',
-    description: 'Oversized headline-led card ideal when no photo exists.',
+    description: 'Oversized headline-led editorial showcase frame.',
   },
   {
     id: 'verified_comparison',
@@ -223,10 +284,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#071120',
     bgBottom: '#0E1D34',
     accent: '#2563EB',
+    secondary: '#10B981',
     surfaceTint: '#0F1D33',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'smooth_parallax',
+    defaultMotionStyle: 'macro_detail_zoom',
+    recommendedBgPresetId: 'electric_blue',
+    cinematicTemplateId: 'premium_specification_showcase',
+    recommendedCategories: ['computers', 'smartphones', 'electronics', 'fitness'],
     fontStyle: 'mono',
     description: 'Two-column verified spec table (requires verified data).',
     requiresComparison: true,
@@ -240,10 +306,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#140F06',
     bgBottom: '#261B0A',
     accent: '#F59E0B',
+    secondary: '#FBBF24',
     surfaceTint: '#211709',
     textPrimary: '#FFFBEB',
     textMuted: '#FDE68A',
     defaultAnimation: 'dynamic_zoom',
+    defaultMotionStyle: 'spotlight_reveal',
+    recommendedBgPresetId: 'sunset_orange',
+    cinematicTemplateId: 'energetic_beat_sync',
+    recommendedCategories: ['fashion', 'fitness', 'accessories', 'home_kitchen'],
     fontStyle: 'bold',
     description: 'Warm amber promotional frame for verified active deals.',
     requiresVerifiedDeal: true,
@@ -257,10 +328,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#1A0B14',
     bgBottom: '#2E1220',
     accent: '#F97316',
+    secondary: '#EC4899',
     surfaceTint: '#28111B',
     textPrimary: '#FFF7ED',
     textMuted: '#FDBA74',
     defaultAnimation: 'cinematic_reveal',
+    defaultMotionStyle: 'diagonal_product_entry',
+    recommendedBgPresetId: 'crimson_red',
+    cinematicTemplateId: 'energetic_beat_sync',
+    recommendedCategories: ['smartphones', 'electronics', 'fashion', 'home_kitchen', 'beauty'],
     fontStyle: 'bold',
     description: 'Celebration banner tuned for seasonal verified offers.',
     requiresVerifiedDeal: true,
@@ -274,10 +350,15 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
     bgTop: '#060B18',
     bgBottom: '#0F1A30',
     accent: '#10B981',
+    secondary: '#38BDF8',
     surfaceTint: '#0B1629',
     textPrimary: '#F8FAFC',
     textMuted: '#94A3B8',
     defaultAnimation: 'cinematic_reveal',
+    defaultMotionStyle: 'floating_reveal',
+    recommendedBgPresetId: 'emerald_green',
+    cinematicTemplateId: 'luxury_black_gold',
+    recommendedCategories: ['smartphones', 'computers', 'accessories', 'beauty', 'other'],
     fontStyle: 'geometric',
     description: 'Launch announcement frame with emerald hairline accents.',
   },
@@ -285,6 +366,23 @@ export const STUDIO_TEMPLATES: StudioTemplate[] = [
 
 export function getTemplateById(id: string): StudioTemplate {
   return STUDIO_TEMPLATES.find((t) => t.id === id) || STUDIO_TEMPLATES[0];
+}
+
+export function getRecommendedTemplateForProduct(product?: Product | null): StudioTemplate {
+  if (!product) return STUDIO_TEMPLATES[0];
+  const cat = (product.category || 'other').toLowerCase();
+  const hasSpecs = Boolean(product.description && product.description.trim().length >= 20);
+  const dealOk = isProductDealVerified(product);
+  const eligible = STUDIO_TEMPLATES.filter((t) => {
+    if (t.requiresVerifiedDeal && !dealOk) return false;
+    if (t.requiresComparison && !hasSpecs) return false;
+    return true;
+  });
+  return (
+    eligible.find((t) => t.recommendedCategories.some((c) => cat.includes(c) || c.includes(cat))) ||
+    eligible[0] ||
+    STUDIO_TEMPLATES[0]
+  );
 }
 
 export function isProductDealVerified(product?: Product | null): boolean {
