@@ -1605,13 +1605,36 @@ def test_all_six_scheduling_outcomes_diagnostics_and_api_payload(autopilot_ctx):
     )
 
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        pre_diag = diagnose_unscheduled_completed_creatives_v6(ws)
+    assert pre_diag["unscheduled_creatives_count"] == 5
+    assert sum(pre_diag["reason_counts"].values()) == 5
+    assert pre_diag["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
+    assert pre_diag["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+    assert pre_diag["reason_counts"][OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] == 1
+    assert pre_diag["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
+    assert pre_diag["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
         rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-all-outcomes")
 
+    assert rec["evaluated_count"] == 5
+    assert len(rec["creatives"]) == 5
+    assert len({c["asset_id"] for c in rec["creatives"]}) == 5
+    assert sum(rec["reason_counts"].values()) == rec["evaluated_count"]
     assert rec["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
     assert rec["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
     assert rec["reason_counts"][OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] == 1
     assert rec["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
     assert rec["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
+
+    by_product = {c["product_id"]: c for c in rec["creatives"]}
+    assert by_product[str(p_auto.id)]["outcome"] == OUTCOME_AUTOMATICALLY_SCHEDULED
+    assert by_product[str(p_def.id)]["outcome"] == OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+    assert by_product[str(p_dup.id)]["outcome"] == OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY
+    assert by_product[str(p_qblk.id)]["outcome"] == OUTCOME_QUALITY_VALIDATION_BLOCKED
+    assert "Music-only soundtrack metadata missing." in by_product[str(p_qblk.id)]["quality_errors"]
+    assert by_product[str(p_fail.id)]["outcome"] == OUTCOME_RECOVERY_FAILED
+    assert "Missing ContentDraft" in by_product[str(p_fail.id)]["reason"]
 
     # 6. Daily quota reached across all 7 IST calendar days (isolated workspace check)
     quota_ws = Workspace.objects.create(
@@ -1675,7 +1698,12 @@ def test_all_six_scheduling_outcomes_diagnostics_and_api_payload(autopilot_ctx):
     assert rec_quota["reason_counts"][OUTCOME_DAILY_QUOTA_REACHED] == 1
     assert rec_quota["deferred_count"] == 1
 
-    # Verify scheduler tick surfaces blocked recovery diagnostics and status API exposes them cleanly
+    # Verify AuditLog and status API agree cleanly with recovery diagnostics
+    audit_log = AuditLog.objects.filter(workspace=ws, action=ACTION_V6_RECOVERY_EXECUTED).order_by("-created_at").first()
+    assert audit_log is not None
+    assert audit_log.metadata["reason_counts"] == rec["reason_counts"]
+    assert len(audit_log.metadata["creatives"]) == 5
+
     client = APIClient()
     client.force_authenticate(user=owner)
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
@@ -1685,10 +1713,16 @@ def test_all_six_scheduling_outcomes_diagnostics_and_api_payload(autopilot_ctx):
     diag_payload = payload["scheduling_diagnostics"]
     assert diag_payload["search_window_days_ist"] == 7
     assert diag_payload["outcome_labels"] == SCHEDULING_OUTCOME_LABELS
+    assert diag_payload["unscheduled_creatives_count"] == 3
+    assert diag_payload["reason_counts"][OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] == 1
+    assert diag_payload["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
+    assert diag_payload["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
     assert diag_payload["last_recovery"] is not None
+    assert diag_payload["last_recovery"]["reason_counts"] == rec["reason_counts"]
     assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
     assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
     assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
+
 
 
 

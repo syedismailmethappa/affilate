@@ -1736,6 +1736,25 @@ def finalize_autopilot_v6_rendered_creative(
             upd.append("updated_at")
             target_post.save(update_fields=upd)
 
+    if not resolved_draft:
+        if job is not None:
+            jpay = dict(job.payload or {})
+            jpay["autopilot_v6_finalized"] = True
+            jpay["quality_gate_passed"] = False
+            jpay["recovery_failed_reason"] = "Missing ContentDraft for completed creative."
+            job.payload = jpay
+            job.save(update_fields=["payload", "updated_at"])
+        return {
+            "autopilot_v6": True,
+            "ran": True,
+            "ok": False,
+            "quality_gate": {"passed": False, "checks": {}, "errors": []},
+            "scheduled": False,
+            "outcome": OUTCOME_RECOVERY_FAILED,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+            "reason": "Missing ContentDraft for completed creative.",
+        }
+
     gate_res = evaluate_creative_quality_gate_v6(
         workspace=workspace,
         product=product,
@@ -1818,18 +1837,6 @@ def finalize_autopilot_v6_rendered_creative(
             "date_ist": post_dt_ist.date().isoformat(),
             "time_ist": post_dt_ist.strftime("%H:%M"),
             "scheduled_post_id": str(target_post.id),
-        }
-
-    if not resolved_draft:
-        return {
-            "autopilot_v6": True,
-            "ran": True,
-            "ok": False,
-            "quality_gate": gate_res,
-            "scheduled": False,
-            "outcome": OUTCOME_RECOVERY_FAILED,
-            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
-            "reason": "Missing ContentDraft for completed creative.",
         }
 
     sched_res = _schedule_validated_creative_v6(
@@ -1988,14 +1995,40 @@ def diagnose_unscheduled_completed_creatives_v6(
             job=linked_job,
         )
 
+        if not resolved_draft:
+            outcome = OUTCOME_RECOVERY_FAILED
+            reason = "Missing ContentDraft for completed creative."
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(product.id),
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": reason,
+                    "quality_gate_passed": False,
+                    "quality_errors": [],
+                    "candidate_next_date_ist": None,
+                    "candidate_next_time_ist": None,
+                }
+            )
+            continue
+
         # Read-only quality checks matching evaluate_creative_quality_gate_v6
         q_errors: list[str] = []
         if product.status != Product.Status.APPROVED or product.merchant_restricted:
             q_errors.append("Product is not verified/approved or is merchant-restricted.")
         if not product.affiliate_url or "pending-affiliate-link" in product.affiliate_url.lower():
             q_errors.append("Valid product affiliate link is missing.")
-        if not resolved_draft or resolved_draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
-            q_errors.append("Content draft is missing or rejected.")
+        if resolved_draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
+            q_errors.append("Content draft is rejected.")
         else:
             if not (resolved_draft.short_caption or "").strip():
                 q_errors.append("Caption is empty.")
@@ -2392,6 +2425,7 @@ def recover_and_schedule_autopilot_v6_creatives(
     for asset in recent_assets:
         if str(asset.id) in processed_asset_ids:
             continue
+        processed_asset_ids.add(str(asset.id))
         kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
 
         # Skip assets already linked to any ScheduledPost (active, published, or explicitly cancelled)
