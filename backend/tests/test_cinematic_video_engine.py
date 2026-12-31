@@ -183,3 +183,61 @@ def test_worker_font_resolution_and_no_undefined_repo_fonts_dir():
     renderer_font_path = get_default_font_path("ta")
     assert renderer_font_path is None or isinstance(renderer_font_path, str)
 
+
+def test_real_ffmpeg_layered_reel_rendering(tmp_path: Path):
+    """Real unmocked FFmpeg rendering integration test producing an MP4 and verifying with FFprobe."""
+    import shutil
+    import subprocess
+    from PIL import Image
+    from apps.media_pipeline.cinematic_storyboard import render_cinematic_storyboard_layers
+    from apps.media_pipeline.video_renderer import render_cinematic_layered_reel, probe_video
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg binary not available on PATH for integration test.")
+
+    prod_img = tmp_path / "fixture_product.png"
+    Image.new("RGBA", (400, 400), (40, 120, 200, 255)).save(prod_img, format="PNG")
+
+    audio_path = tmp_path / "fixture_soundtrack.mp3"
+    subprocess.run(
+        [ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "16", str(audio_path)],
+        check=True,
+        capture_output=True,
+    )
+
+    storyboard = render_cinematic_storyboard_layers(
+        output_dir=tmp_path / "layers",
+        template_id="cinematic_tech_reveal",
+        product_title="Integration Test Product",
+        merchant="Authorized Store",
+        price_text="₹1,999",
+        disclosure="விளம்பரம்: கமிஷன் பெறப்படுகிறது.",
+        has_media_rights=True,
+        product_image_path=prod_img,
+        language="ta",
+        specs=["Feature One", "Feature Two"],
+    )
+
+    output_mp4 = tmp_path / "test_output_reel.mp4"
+    result = render_cinematic_layered_reel(
+        scene_layers=storyboard["scenes"],
+        music_audio_path=audio_path,
+        output_mp4_path=output_mp4,
+        total_duration=16.0,
+        bpm=120,
+        animation_style="cinematic_zoom",
+        music_volume=0.75,
+    )
+
+    assert result["valid"] is True
+    assert result["width"] == 1080
+    assert result["height"] == 1920
+    assert result["video_codec"] == "h264"
+    assert result["audio_codec"] == "aac"
+    assert result["duration_seconds"] >= 15.0
+
+    probe = probe_video(output_mp4)
+    assert probe["valid"] is True
+
+

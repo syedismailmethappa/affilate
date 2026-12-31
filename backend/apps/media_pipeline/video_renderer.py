@@ -418,7 +418,7 @@ def build_music_showcase_ffmpeg_cmd(
         motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
         filter_parts.append(
             f"[{idx}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
-            f"crop=1240:2204,{motion},setsar=1,format=yuv420p,settb=AVTB[s{idx}]"
+            f"crop=1240:2204,{motion},setsar=1,format=yuv420p[s{idx}]"
         )
 
     if len(valid_paths) == 1:
@@ -540,6 +540,23 @@ def render_music_showcase_reel(
     return probe
 
 
+def _get_ffmpeg_version(ffmpeg_bin: str) -> str:
+    try:
+        res = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True, timeout=5)
+        return (res.stdout or res.stderr or "").splitlines()[0] if res.returncode == 0 else "Unknown"
+    except Exception:
+        return "Unknown"
+
+
+def _extract_first_ffmpeg_error(stderr_text: str) -> str:
+    lines = (stderr_text or "").splitlines()
+    for line in lines:
+        lower = line.lower()
+        if any(kw in lower for kw in ["error", "invalid", "option", "failed", "no such", "not found"]):
+            return line.strip()
+    return lines[-1].strip() if lines else "Unknown FFmpeg error"
+
+
 def render_cinematic_layered_reel(
     *,
     scene_layers: Sequence[dict[str, str | Path]],
@@ -562,122 +579,146 @@ def render_cinematic_layered_reel(
         raise ValueError("At least one scene layer specification is required.")
 
     style_key = animation_style if animation_style in ANIMATION_STYLES else "cinematic_zoom"
-    durations, eff_trans, beat_cuts = compute_showcase_scene_timings(
+    used_transitions = n_scenes > 1
+    ffmpeg_ver = _get_ffmpeg_version(ffmpeg)
+
+    def _try_render(trans: bool) -> subprocess.CompletedProcess[str]:
+        durations, eff_trans, _ = compute_showcase_scene_timings(
+            total_duration=total_duration,
+            scene_count=n_scenes,
+            bpm=bpm,
+            transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]) if trans else 0.0,
+        )
+        use_xf = bool(trans and n_scenes > 1 and eff_trans > 0)
+        if not use_xf:
+            durations, eff_trans, _ = compute_showcase_scene_timings(
+                total_duration=total_duration,
+                scene_count=n_scenes,
+                bpm=bpm,
+                transition_duration=0.0,
+            )
+
+        cmd = [ffmpeg, "-y"]
+        for s in scene_layers:
+            cmd.extend(["-i", str(s["bg_path"])])
+            cmd.extend(["-i", str(s["subject_path"])])
+            cmd.extend(["-i", str(s["hud_path"])])
+
+        audio_idx = n_scenes * 3
+        cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
+
+        filter_parts: list[str] = []
+        for idx in range(n_scenes):
+            dur = durations[idx]
+            frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
+            bg_i = idx * 3
+            subj_i = idx * 3 + 1
+            hud_i = idx * 3 + 2
+
+            bg_motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
+            filter_parts.append(
+                f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
+                f"crop=1240:2204,{bg_motion},setsar=1,format=rgba[bg{idx}]"
+            )
+
+            subj_motion = (
+                f"zoompan=z='min(1.0+0.045*on/{frames},1.045)':"
+                f"x='iw/2-(iw/zoom/2+12*sin(2*PI*on/{frames}))':"
+                f"y='ih/2-(ih/zoom/2-8*cos(2*PI*on/{frames}))':"
+                f"d={frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
+            )
+            filter_parts.append(
+                f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:{subj_motion},setsar=1,format=rgba[subj{idx}]"
+            )
+
+            filter_parts.append(
+                f"[{hud_i}:v]scale=1080:1920:force_original_aspect_ratio=exact,"
+                f"setsar=1,format=rgba[hud{idx}]"
+            )
+
+            filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
+            filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p[sc{idx}]")
+
+        if n_scenes == 1:
+            merged_label = "sc0"
+        elif use_xf:
+            prev = "sc0"
+            cum_offset = durations[0] - eff_trans
+            transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])
+            for idx in range(1, n_scenes):
+                trans_name = transitions[(idx - 1) % len(transitions)]
+                out_lbl = f"xf{idx}"
+                filter_parts.append(
+                    f"[{prev}][sc{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
+                    f"offset={max(0.0, cum_offset):.3f}[{out_lbl}]"
+                )
+                prev = out_lbl
+                cum_offset += durations[idx] - eff_trans
+            merged_label = prev
+        else:
+            concat_inputs = "".join(f"[sc{idx}]" for idx in range(n_scenes))
+            filter_parts.append(f"{concat_inputs}concat=n={n_scenes}:v=1:a=0[vcat]")
+            merged_label = "vcat"
+
+        safe_dur = max(5.0, float(total_duration))
+        safe_vol = max(0.05, min(1.0, float(music_volume)))
+        fade_out_start = max(0.0, safe_dur - 1.2)
+        filter_parts.append(
+            f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={safe_vol:.2f},"
+            f"afade=t=in:st=0:d=0.6,"
+            f"afade=t=out:st={fade_out_start:.2f}:d=1.2[aout]"
+        )
+
+        cmd.extend([
+            "-filter_complex", ";".join(filter_parts),
+            "-map", f"[{merged_label}]",
+            "-map", "[aout]",
+            "-t", f"{safe_dur:.3f}",
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "20",
+            "-r", str(REEL_FPS),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            str(out),
+        ])
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=360)
+
+    res = _try_render(used_transitions)
+    if res.returncode != 0 and used_transitions:
+        used_transitions = False
+        res = _try_render(False)
+
+    if res.returncode != 0:
+        first_err = _extract_first_ffmpeg_error(res.stderr)
+        err_tail = (res.stderr or res.stdout or "FFmpeg failed")[-360:]
+        raise RuntimeError(
+            f"FFmpeg layered cinematic render error (version: {ffmpeg_ver}): {first_err} | details: {err_tail}"
+        )
+
+    _, _, beat_cuts = compute_showcase_scene_timings(
         total_duration=total_duration,
         scene_count=n_scenes,
         bpm=bpm,
-        transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]),
+        transition_duration=float(ANIMATION_STYLES[style_key]["default_transition_sec"]) if used_transitions else 0.0,
     )
-
-    cmd = [ffmpeg, "-y"]
-    for s in scene_layers:
-        cmd.extend(["-i", str(s["bg_path"])])
-        cmd.extend(["-i", str(s["subject_path"])])
-        cmd.extend(["-i", str(s["hud_path"])])
-
-    audio_idx = n_scenes * 3
-    cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
-
-    filter_parts: list[str] = []
-    bg_labels: list[str] = []
-    subj_labels: list[str] = []
-    comp_labels: list[str] = []
-
-    for idx, s_dict in enumerate(scene_layers):
-        dur = durations[idx]
-        frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
-        bg_i = idx * 3
-        subj_i = idx * 3 + 1
-        hud_i = idx * 3 + 2
-
-        bg_motion = _motion_expr_for_scene(idx, frames, animation_style=style_key)
-        filter_parts.append(
-            f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
-            f"crop=1240:2204,{bg_motion},setsar=1,format=rgba,settb=AVTB[bg{idx}]"
-        )
-
-        subj_motion = (
-            f"zoompan=z='min(1.0+0.045*on/{frames},1.045)':"
-            f"x='iw/2-(iw/zoom/2+12*sin(2*PI*on/{frames}))':"
-            f"y='ih/2-(ih/zoom/2-8*cos(2*PI*on/{frames}))':"
-            f"d={frames}:s={REEL_WIDTH}x{REEL_HEIGHT}:fps={REEL_FPS}"
-        )
-        filter_parts.append(
-            f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:{subj_motion},setsar=1,format=rgba,settb=AVTB[subj{idx}]"
-        )
-
-        filter_parts.append(
-            f"[{hud_i}:v]scale=1080:1920:force_original_aspect_ratio=exact,"
-            f"setsar=1,format=rgba,settb=AVTB[hud{idx}]"
-        )
-
-        # Composite background plate + floating subject + locked HUD overlay
-        filter_parts.append(f"[bg{idx}][subj{idx}]overlay=format=auto[bs{idx}]")
-        filter_parts.append(f"[bs{idx}][hud{idx}]overlay=format=auto,format=yuv420p,settb=AVTB[sc{idx}]")
-        comp_labels.append(f"sc{idx}")
-
-    # Transitions or concat
-    if n_scenes == 1:
-        merged_label = "sc0"
-    else:
-        prev = "sc0"
-        cum_offset = durations[0] - eff_trans
-        transitions = tuple(ANIMATION_STYLES[style_key]["transitions"])
-        for idx in range(1, n_scenes):
-            trans_name = transitions[(idx - 1) % len(transitions)]
-            out_lbl = f"xf{idx}"
-            filter_parts.append(
-                f"[{prev}][sc{idx}]xfade=transition={trans_name}:duration={eff_trans:.3f}:"
-                f"offset={max(0.0, cum_offset):.3f}[{out_lbl}]"
-            )
-            prev = out_lbl
-            cum_offset += durations[idx] - eff_trans
-        merged_label = prev
-
-    safe_dur = max(5.0, float(total_duration))
-    safe_vol = max(0.05, min(1.0, float(music_volume)))
-    filter_parts.append(
-        f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
-        f"volume={safe_vol:.2f},"
-        f"loudnorm=I=-16:LRA=11:TP=-1.5,"
-        f"afade=t=in:st=0:d=0.6,"
-        f"afade=t=out:st={max(0.0, safe_dur - 1.2):.3f}:d=1.2[aout]"
-    )
-
-    cmd.extend([
-        "-filter_complex", ";".join(filter_parts),
-        "-map", f"[{merged_label}]",
-        "-map", "[aout]",
-        "-t", f"{safe_dur:.3f}",
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "20",
-        "-r", str(REEL_FPS),
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-movflags", "+faststart",
-        str(out),
-    ])
-
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
-    if res.returncode != 0:
-        err_tail = (res.stderr or res.stdout or "FFmpeg failed")[-360:]
-        raise RuntimeError(f"FFmpeg layered cinematic render error: {err_tail}")
-
     probe = probe_video(out)
     dur = float(probe.get("duration_seconds") or 0)
     probe["scene_count"] = n_scenes
     probe["animation_style"] = style_key
-    probe["beat_synced"] = True
+    probe["beat_synced"] = used_transitions
     probe["beat_cut_points"] = beat_cuts
     probe["bpm"] = bpm
     probe["music_only"] = True
     probe["subtitles_burned"] = False
     probe["layered_cinematic"] = True
+    probe["has_transitions"] = used_transitions
     probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
     return probe
 
@@ -731,7 +772,7 @@ def build_dynamic_reel_ffmpeg_cmd(
         motion = _motion_expr_for_scene(idx, frames, animation_style="cinematic_zoom")
         filter_parts.append(
             f"[{idx}:v]scale=1200:2134:force_original_aspect_ratio=increase,"
-            f"crop=1200:2134,{motion},setsar=1,format=yuv420p,settb=AVTB[s{idx}]"
+            f"crop=1200:2134,{motion},setsar=1,format=yuv420p[s{idx}]"
         )
 
     if len(valid_paths) == 1:
