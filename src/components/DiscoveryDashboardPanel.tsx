@@ -34,6 +34,7 @@ import {
   updateDiscoveryV2Config,
 } from '../lib/api';
 import { AppRoute, Product } from '../types';
+import { ProductOnboardingPipelinePanel } from './ProductOnboardingPipelinePanel';
 import { ResearchV3Panel } from './ResearchV3Panel';
 import { ErrorBanner, SafeImage } from './ui';
 
@@ -681,6 +682,22 @@ export function DiscoveryDashboardPanel({
             setUrlForm((prev) => ({ ...prev, title: keyword, description: reason }));
             setAddUrlOpen(true);
           }}
+          onSelectProduct={onSelectProduct}
+          onMessage={(tone, text) => {
+            setPanelMsg({ tone, text });
+            if (tone === 'ok') onNotify?.(text);
+          }}
+          onDataChanged={() => {
+            void invalidateAll();
+          }}
+        />
+      )}
+
+      {/* Smart Affiliate Link Intake V4: 10-Stage Onboarding Pipeline */}
+      {isLive && (
+        <ProductOnboardingPipelinePanel
+          apiBaseUrl={apiBaseUrl!}
+          workspaceId={liveWorkspaceId!}
           onSelectProduct={onSelectProduct}
           onMessage={(tone, text) => {
             setPanelMsg({ tone, text });

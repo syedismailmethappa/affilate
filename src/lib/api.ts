@@ -2013,3 +2013,217 @@ export function sendResearchV3TelegramBatch(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Smart Affiliate Link Intake V4 Client API
+// ---------------------------------------------------------------------------
+export type OnboardingStageKeyV4 =
+  | 'discovered'
+  | 'affiliate_link_required'
+  | 'verification_required'
+  | 'media_required'
+  | 'product_approval_required'
+  | 'ready_for_content'
+  | 'rendering'
+  | 'awaiting_content_approval'
+  | 'scheduled'
+  | 'published';
+
+export interface IntakeV4StageInfo {
+  key: OnboardingStageKeyV4;
+  label: string;
+  index: number;
+  count: number;
+}
+
+export interface IntakeV4PipelineItem {
+  id: string;
+  short_id: string;
+  title: string;
+  merchant: string;
+  category: string;
+  status: string;
+  asin: string | null;
+  source_url: string;
+  affiliate_url: string;
+  resolved_url: string;
+  tracking_params_present: string[];
+  image_url: string | null;
+  rights_status: string | null;
+  rights_source: string | null;
+  allow_modification: boolean;
+  exact_media_confirmed: boolean;
+  brand: string;
+  model: string;
+  stage: OnboardingStageKeyV4;
+  stage_label: string;
+  stage_index: number;
+  missing_requirements: string[];
+  next_action: string;
+  can_approve_product: boolean;
+  can_prepare_content: boolean;
+  can_upload_media: boolean;
+  can_reject: boolean;
+  updated_at: string | null;
+}
+
+export interface IntakeV4PipelineResponse {
+  workspace_id: string;
+  version: string;
+  stages: IntakeV4StageInfo[];
+  stage_counts: Record<OnboardingStageKeyV4, number>;
+  total_items: number;
+  items: IntakeV4PipelineItem[];
+  quotas: {
+    images: { used: number; limit: number; available: boolean };
+    reels: { used: number; limit: number; available: boolean };
+  };
+  cloudinary_configured: boolean;
+  safeguards: Record<string, boolean>;
+}
+
+export function fetchIntakeV4Pipeline(
+  baseUrl: string,
+  workspaceId: string,
+  stage?: string
+): Promise<IntakeV4PipelineResponse> {
+  const params = new URLSearchParams({ workspace: workspaceId });
+  if (stage && stage !== 'all') params.set('stage', stage);
+  return apiRequest<IntakeV4PipelineResponse>(
+    baseUrl,
+    `/commerce/intake/v4/pipeline/?${params.toString()}`,
+    { method: 'GET' }
+  );
+}
+
+export function submitIntakeV4Link(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    affiliate_url: string;
+    title?: string;
+    brand?: string;
+    model?: string;
+    specifications?: string;
+    source_url?: string;
+    product_id?: string;
+  }
+): Promise<{
+  ok: boolean;
+  error?: string;
+  product_id?: string;
+  short_id?: string;
+  title?: string;
+  created_draft?: boolean;
+  duplicate_detected?: boolean;
+  is_shortlink?: boolean;
+  resolution_status?: string;
+  resolved_url?: string;
+  asin?: string | null;
+  tracking_params_present?: string[];
+  verification?: { verified: boolean; missing_fields: string[]; next_action: string };
+}> {
+  return apiRequest(baseUrl, '/commerce/intake/v4/link/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitIntakeV4Media(
+  baseUrl: string,
+  productId: string,
+  payload: {
+    workspace: string;
+    image_url?: string;
+    rights_status: string;
+    rights_source: string;
+    allow_modification: boolean;
+    exact_product_confirmed: boolean;
+    request_cutout?: boolean;
+    file?: File | null;
+  }
+): Promise<{
+  ok: boolean;
+  error?: string;
+  media_id?: string;
+  image_url?: string;
+  cutout_enabled?: boolean;
+}> {
+  if (payload.file) {
+    const fd = new FormData();
+    fd.append('workspace', payload.workspace);
+    fd.append('file', payload.file);
+    fd.append('rights_status', payload.rights_status);
+    fd.append('rights_source', payload.rights_source);
+    fd.append('allow_modification', String(payload.allow_modification));
+    fd.append('exact_product_confirmed', String(payload.exact_product_confirmed));
+    if (payload.request_cutout) fd.append('request_cutout', 'true');
+    if (payload.image_url) fd.append('image_url', payload.image_url);
+    return apiRequest(baseUrl, `/commerce/intake/v4/products/${encodeURIComponent(productId)}/media/`, {
+      method: 'POST',
+      body: fd,
+    });
+  }
+  return apiRequest(baseUrl, `/commerce/intake/v4/products/${encodeURIComponent(productId)}/media/`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function approveIntakeV4Product(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string,
+  confirm: boolean,
+  note = ''
+): Promise<{ ok: boolean; error?: string; status?: string; missing_fields?: string[] }> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/intake/v4/products/${encodeURIComponent(productId)}/approve/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId, confirm, note }),
+    }
+  );
+}
+
+export function rejectIntakeV4Product(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string,
+  reason: string
+): Promise<{ ok: boolean; error?: string; reason?: string }> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/intake/v4/products/${encodeURIComponent(productId)}/reject/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId, reason }),
+    }
+  );
+}
+
+export function prepareIntakeV4Content(
+  baseUrl: string,
+  workspaceId: string,
+  productId: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  draft_ids?: string[];
+  job_ids?: string[];
+  approval_status?: string;
+  tracked_url?: string;
+  music_only?: boolean;
+  allow_cutout?: boolean;
+}> {
+  return apiRequest(
+    baseUrl,
+    `/commerce/intake/v4/products/${encodeURIComponent(productId)}/prepare-content/`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ workspace: workspaceId }),
+    }
+  );
+}
+
+

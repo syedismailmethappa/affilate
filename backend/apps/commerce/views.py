@@ -1028,14 +1028,14 @@ class DiscoveryV2RejectProductView(APIView):
 
 
 class DiscoveryV2TelegramWebhookView(APIView):
-    """Secret-verified Telegram webhook allowing authorized owners to submit '/link <id> <url>'."""
+    """Secret-verified Telegram webhook for V2/V4 onboarding commands and replies."""
 
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
         import hmac
         from django.conf import settings
-        from .discovery_v2 import process_telegram_link_command
+        from .intake_v4 import handle_telegram_v4_command
 
         expected_secret = (getattr(settings, "TELEGRAM_WEBHOOK_SECRET", "") or "").strip()
         if not expected_secret:
@@ -1052,9 +1052,25 @@ class DiscoveryV2TelegramWebhookView(APIView):
             return Response({"ok": True, "handled": False})
         chat = message.get("chat") or {}
         chat_id = str(chat.get("id") or "")
-        text = str(message.get("text") or "")
-        result = process_telegram_link_command(chat_id, text)
-        return Response({"ok": True, **result})
+        text = str(message.get("text") or message.get("caption") or "")
+        reply_obj = message.get("reply_to_message") or {}
+        reply_to_text = (
+            str(reply_obj.get("text") or reply_obj.get("caption") or "")
+            if isinstance(reply_obj, dict)
+            else ""
+        )
+        result = handle_telegram_v4_command(chat_id, text, reply_to_text=reply_to_text)
+        if result.get("handled") and result.get("reply"):
+            from .intake_v4 import _resolve_authorized_telegram_workspace
+            from apps.analytics.services import send_workspace_telegram_message
+
+            ws = _resolve_authorized_telegram_workspace(chat_id)
+            if ws:
+                try:
+                    send_workspace_telegram_message(ws, str(result["reply"]))
+                except Exception:
+                    pass
+        return Response({"ok": bool(result.get("ok", True)), **result})
 
 
 class DiscoveryV2GoogleTrendsSyncView(APIView):
@@ -1170,4 +1186,189 @@ class DiscoveryV3TelegramSendView(APIView):
             max_to_send=max_to_send,
         )
         return Response(res)
+
+
+class IntakeV4PipelineView(APIView):
+    """Return the live 10-stage Smart Affiliate Link Intake V4 onboarding pipeline."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .intake_v4 import build_onboarding_pipeline_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        stage_filter = (request.query_params.get("stage") or "").strip()
+        resp = Response(build_onboarding_pipeline_v4(workspace, stage_filter=stage_filter))
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class IntakeV4SubmitLinkView(APIView):
+    """Smart affiliate link intake: HTTPS + per-hop SSRF shortlink resolution + ASIN extraction."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .intake_v4 import intake_affiliate_link_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        affiliate_url = str(request.data.get("affiliate_url") or "").strip()
+        result = intake_affiliate_link_v4(
+            workspace,
+            affiliate_url,
+            title=str(request.data.get("title") or ""),
+            brand=str(request.data.get("brand") or ""),
+            model=str(request.data.get("model") or ""),
+            category=str(request.data.get("category") or ""),
+            specifications=str(request.data.get("specifications") or ""),
+            source_url=str(request.data.get("source_url") or ""),
+            merchant=str(request.data.get("merchant") or ""),
+            opportunity_id=str(request.data.get("opportunity_id") or ""),
+            product_id=str(request.data.get("product_id") or ""),
+            current_price=request.data.get("current_price") or "0.00",
+            actor=request.user,
+            source="dashboard_intake_v4",
+        )
+        http_status = status.HTTP_200_OK if result.get("ok") else status.HTTP_400_BAD_REQUEST
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class IntakeV4MediaUploadView(APIView):
+    """Upload or attach authorized product media with usage-rights & cutout checks."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk=None):
+        from .intake_v4 import intake_authorized_product_media_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(workspace=workspace, id=pk).first()
+        if not product:
+            return Response({"detail": "Product not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+
+        uploaded_file = request.FILES.get("file")
+        file_bytes = uploaded_file.read() if uploaded_file is not None else None
+        filename = uploaded_file.name if uploaded_file is not None else ""
+        content_type = uploaded_file.content_type if uploaded_file is not None else ""
+
+        def _as_bool(val) -> bool:
+            if isinstance(val, bool):
+                return val
+            return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+        result = intake_authorized_product_media_v4(
+            workspace,
+            product,
+            image_url=str(request.data.get("image_url") or ""),
+            file_bytes=file_bytes,
+            filename=filename,
+            content_type=content_type,
+            rights_status=str(request.data.get("rights_status") or ""),
+            rights_source=str(request.data.get("rights_source") or ""),
+            allow_modification=_as_bool(request.data.get("allow_modification")),
+            exact_product_confirmed=_as_bool(request.data.get("exact_product_confirmed")),
+            request_cutout=_as_bool(request.data.get("request_cutout")),
+            actor=request.user,
+        )
+        http_status = status.HTTP_200_OK if result.get("ok") else status.HTTP_400_BAD_REQUEST
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class IntakeV4PrepareContentView(APIView):
+    """Prepare Tamil & English drafts (awaiting_review) + image & music-only Reel jobs."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk=None):
+        from .intake_v4 import prepare_verified_product_content_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(workspace=workspace, id=pk).first()
+        if not product:
+            return Response({"detail": "Product not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+        result = prepare_verified_product_content_v4(workspace, product, actor=request.user)
+        http_status = status.HTTP_200_OK if result.get("ok") else status.HTTP_400_BAD_REQUEST
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class IntakeV4ApproveProductView(APIView):
+    """Explicit owner/admin approval for a verified product (never auto-publishes)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk=None):
+        from .intake_v4 import approve_product_for_content_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="admin"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(workspace=workspace, id=pk).first()
+        if not product:
+            return Response({"detail": "Product not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+        raw_confirm = request.data.get("confirm", False)
+        confirmed = raw_confirm is True or str(raw_confirm).strip().lower() in ("1", "true", "yes")
+        result = approve_product_for_content_v4(
+            workspace,
+            product,
+            actor=request.user,
+            confirm=confirmed,
+            note=str(request.data.get("note") or ""),
+        )
+        http_status = status.HTTP_200_OK if result.get("ok") else status.HTTP_400_BAD_REQUEST
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp
+
+
+class IntakeV4RejectProductView(APIView):
+    """Owner/admin rejection of an onboarding product with audit trail."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, pk=None):
+        from .intake_v4 import reject_product_v4
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="admin"
+        )
+        if err:
+            return err
+        product = Product.objects.filter(workspace=workspace, id=pk).first()
+        if not product:
+            return Response({"detail": "Product not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
+        result = reject_product_v4(
+            workspace,
+            product,
+            reason=str(request.data.get("reason") or ""),
+            actor=request.user,
+        )
+        http_status = status.HTTP_200_OK if result.get("ok") else status.HTTP_400_BAD_REQUEST
+        resp = Response(result, status=http_status)
+        resp["Cache-Control"] = "no-store"
+        return resp
+
 

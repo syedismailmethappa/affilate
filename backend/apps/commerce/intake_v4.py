@@ -1,0 +1,1948 @@
+"""Smart Affiliate Link Intake V4 — Onboarding, SSRF-Safe Shortlink Resolution,
+Verification, Authorized Media Intake, Bilingual Content Prep & Telegram Commands.
+
+Strict safeguards:
+- Zero new database migrations (reuses existing models + AuditLog metadata).
+- Zero paid APIs, zero Amazon scraping, zero fabricated products/ASINs/tags/metrics.
+- Every redirect hop is validated against SSRF restrictions with allow_redirects=False.
+- Preserves original affiliate tracking parameters without inventing tags.
+- Content preparation creates Tamil & English drafts strictly in awaiting_review.
+- Never auto-approves live publishing or bypasses 6-image / 2-Reel daily quotas.
+"""
+from __future__ import annotations
+
+import hmac
+import re
+import struct
+import tempfile
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urljoin, urlparse
+
+import requests
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from apps.accounts.models import AuditLog, User, WorkspaceMember
+from apps.analytics.models import Notification, NotificationChannel
+from apps.analytics.services import send_workspace_telegram_message
+from apps.automation.models import AutomationJob, PublishedPost, ScheduledPost
+from apps.automation.queue import (
+    check_daily_quota,
+    enqueue_job,
+    find_duplicate_active_render_job,
+)
+from apps.commerce.discovery import ensure_trackable_affiliate_link
+from apps.commerce.discovery_v2 import (
+    DISCOVERY_V2_CATEGORY_MAP,
+    _SHORTLINK_HOSTS,
+    _extract_amazon_asin_from_url,
+    _is_amazon_domain,
+    extract_asin_from_product,
+    infer_v2_category_slug,
+    is_blocked_amazon_media_url,
+    normalize_url_for_dedup,
+    verify_media_identity_and_quality,
+)
+from apps.commerce.models import AffiliateLink, AffiliateNetwork, Product, ProductMedia
+from apps.content.models import ContentDraft, MediaAsset, VideoProject
+from apps.core.security import sanitize_error_message, validate_safe_external_url
+from apps.media_pipeline.background_engine import select_background_preset
+from apps.media_pipeline.cloudinary_storage import (
+    get_cloudinary_config_status,
+    upload_media_asset,
+)
+from apps.media_pipeline.motion_engine import select_motion_style
+from apps.media_pipeline.templates_library import select_cinematic_template_for_product
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+ONBOARDING_STAGES_V4: tuple[dict[str, Any], ...] = (
+    {"key": "discovered", "label": "Discovered", "index": 1},
+    {"key": "affiliate_link_required", "label": "Affiliate Link Required", "index": 2},
+    {"key": "verification_required", "label": "Verification Required", "index": 3},
+    {"key": "media_required", "label": "Media Required", "index": 4},
+    {"key": "product_approval_required", "label": "Product Approval Required", "index": 5},
+    {"key": "ready_for_content", "label": "Ready for Content", "index": 6},
+    {"key": "rendering", "label": "Rendering", "index": 7},
+    {"key": "awaiting_content_approval", "label": "Awaiting Content Approval", "index": 8},
+    {"key": "scheduled", "label": "Scheduled", "index": 9},
+    {"key": "published", "label": "Published", "index": 10},
+)
+ONBOARDING_STAGE_MAP_V4: dict[str, dict[str, Any]] = {
+    s["key"]: s for s in ONBOARDING_STAGES_V4
+}
+
+AUTHORIZED_RIGHTS_STATUSES = frozenset(
+    {
+        ProductMedia.RightsStatus.AUTHORIZED,
+        ProductMedia.RightsStatus.LICENSED,
+        ProductMedia.RightsStatus.USER_OWNED,
+    }
+)
+ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+ALLOWED_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+MAX_MEDIA_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MIN_MEDIA_WIDTH = 400
+MIN_MEDIA_HEIGHT = 400
+
+ROLE_RANK = {
+    WorkspaceMember.Role.VIEWER: 1,
+    WorkspaceMember.Role.EDITOR: 2,
+    WorkspaceMember.Role.ADMIN: 3,
+    WorkspaceMember.Role.OWNER: 4,
+}
+
+KNOWN_TRACKING_PARAM_KEYS = frozenset(
+    {
+        "tag",
+        "linkcode",
+        "linkid",
+        "ascsubtag",
+        "affid",
+        "affextparam1",
+        "affextparam2",
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_content",
+        "ref",
+        "ref_",
+        "camp",
+        "creative",
+        "creativeasin",
+        "th",
+    }
+)
+
+AFFILIATE_DISCLOSURE_EN = (
+    "Affiliate disclosure: As an affiliate partner, we may earn a small commission "
+    "from qualifying purchases made through our link at no extra cost to you. "
+    "Check the merchant page for the latest price and availability."
+)
+AFFILIATE_DISCLOSURE_TA = (
+    "அபிலியேட் அறிவிப்பு: இந்த இணைப்பின் மூலம் வாங்கும் தகுதியான கொள்முதலுக்கு "
+    "உங்களுக்குக் கூடுதல் செலவின்றி எங்களுக்குச் சிறிய கமிஷன் கிடைக்கலாம். "
+    "சமீபத்திய விலை மற்றும் கிடைப்பதை விற்பனையாளர் பக்கத்தில் சரிபார்க்கவும்."
+)
+
+_URL_IN_TEXT_RE = re.compile(r"https://[^\s<>()\"']+", re.IGNORECASE)
+_UUID_PREFIX_RE = re.compile(r"^[0-9a-f-]{6,36}$", re.IGNORECASE)
+_ACTION_VERIFY_META = "product.intake_v4.metadata"
+_ACTION_APPROVED = "product.intake_v4.approved"
+_ACTION_REJECTED = "product.intake_v4.rejected"
+_ACTION_MEDIA_UPLOADED = "product.intake_v4.media_uploaded"
+_ACTION_CONTENT_PREPARED = "product.intake_v4.content_prepared"
+_ACTION_LINK_INTAKE = "product.intake_v4.link_processed"
+_ACTION_MISSING_INFO = "product.intake_v4.missing_info_requested"
+
+
+# ---------------------------------------------------------------------------
+# Pure URL, Shortlink SSRF Resolution, ASIN & Image Header Helpers
+# ---------------------------------------------------------------------------
+def _enforce_https_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
+    """Strictly require HTTPS and pass core SSRF validation."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("Affiliate URL is required.")
+    parsed = urlparse(cleaned)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError("Only HTTPS URLs are permitted.")
+    return validate_safe_external_url(cleaned, resolve_dns=resolve_dns)
+
+
+def _is_shortlink_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().strip(".").removeprefix("www.")
+    return host in _SHORTLINK_HOSTS
+
+
+def _extract_tracking_params(url: str) -> list[str]:
+    pairs = parse_qsl(urlparse(url).query, keep_blank_values=False)
+    present: list[str] = []
+    for k, v in pairs:
+        kl = (k or "").strip().lower()
+        if v and kl in KNOWN_TRACKING_PARAM_KEYS and kl not in present:
+            present.append(kl)
+    return present
+
+
+def extract_normalized_amazon_asin(url: str) -> str | None:
+    """Extract and normalize a 10-character Amazon ASIN without fabricating one."""
+    asin = _extract_amazon_asin_from_url(url)
+    if not asin:
+        return None
+    normalized = asin.strip().upper()
+    if len(normalized) == 10 and re.match(r"^[A-Z0-9]{10}$", normalized):
+        return normalized
+    return None
+
+
+def resolve_shortlink_safely(
+    url: str,
+    *,
+    max_hops: int = 5,
+    resolve_dns: bool = True,
+    timeout: int = 8,
+    http_get=None,
+) -> dict[str, Any]:
+    """Securely resolve supported shortened affiliate URLs with per-hop SSRF checks.
+
+    - Enforces HTTPS on the initial URL and every redirect Location target.
+    - Uses allow_redirects=False and validates every redirect hop against SSRF rules.
+    - Blocks loopback, private, link-local/metadata IPs, and redirect loops.
+    - Preserves original affiliate tracking parameters and never fabricates tags.
+    """
+    try:
+        current = _enforce_https_safe_url(url, resolve_dns=resolve_dns)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "ssrf_blocked": True,
+            "error": str(exc),
+            "original_url": (url or "").strip(),
+            "resolved_url": "",
+            "is_shortlink": False,
+            "hops": [],
+            "resolution_status": "blocked",
+        }
+
+    is_short = _is_shortlink_host(current)
+    tracking_original = _extract_tracking_params(current)
+
+    if not is_short:
+        return {
+            "ok": True,
+            "ssrf_blocked": False,
+            "original_url": current,
+            "resolved_url": current,
+            "is_shortlink": False,
+            "hops": [current],
+            "resolution_status": "direct_url",
+            "asin": extract_normalized_amazon_asin(current),
+            "tracking_params_present": tracking_original,
+            "fabricated_tag": False,
+        }
+
+    getter = http_get or requests.get
+    hops = [current]
+    visited = {current}
+    resolution_status = "resolved"
+    warning = ""
+
+    for _ in range(max(1, min(max_hops, 8))):
+        try:
+            resp = getter(
+                current,
+                allow_redirects=False,
+                stream=True,
+                timeout=timeout,
+                headers={"User-Agent": "AffiliatePilot-LinkCheck/4.0"},
+            )
+        except Exception as exc:
+            resolution_status = "unresolved_network"
+            warning = f"Shortlink could not be expanded safely: {sanitize_error_message(str(exc), 160)}"
+            break
+
+        try:
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            headers = getattr(resp, "headers", {}) or {}
+            location = headers.get("Location") or headers.get("location") or ""
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+        if status_code not in (301, 302, 303, 307, 308) or not location:
+            break
+
+        next_url = urljoin(current, str(location).strip())
+        try:
+            safe_next = _enforce_https_safe_url(next_url, resolve_dns=resolve_dns)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "ssrf_blocked": True,
+                "error": f"Redirect blocked by safety policy: {exc}",
+                "original_url": hops[0],
+                "resolved_url": "",
+                "is_shortlink": True,
+                "hops": hops,
+                "resolution_status": "redirect_blocked",
+            }
+
+        if safe_next in visited:
+            return {
+                "ok": False,
+                "ssrf_blocked": False,
+                "error": "Redirect loop detected while resolving shortened affiliate link.",
+                "original_url": hops[0],
+                "resolved_url": "",
+                "is_shortlink": True,
+                "hops": hops + [safe_next],
+                "resolution_status": "redirect_loop",
+            }
+
+        hops.append(safe_next)
+        visited.add(safe_next)
+        current = safe_next
+
+        # Stop early once we reach a non-shortlink destination (never scrape merchant pages).
+        if not _is_shortlink_host(current):
+            break
+    else:
+        resolution_status = "max_hops_reached"
+        warning = "Shortlink exceeded maximum redirect hops."
+
+    combined_tracking = list(
+        dict.fromkeys(_extract_tracking_params(hops[0]) + _extract_tracking_params(current))
+    )
+    return {
+        "ok": True,
+        "ssrf_blocked": False,
+        "original_url": hops[0],
+        "resolved_url": current,
+        "is_shortlink": True,
+        "hops": hops,
+        "resolution_status": resolution_status,
+        "asin": extract_normalized_amazon_asin(current),
+        "tracking_params_present": combined_tracking,
+        "fabricated_tag": False,
+        "warning": warning,
+    }
+
+
+def _detect_image_format_and_size(data: bytes) -> tuple[str | None, int | None, int | None]:
+    """Safely detect JPEG/PNG/WebP format and pixel dimensions from binary magic bytes."""
+    if not data or len(data) < 24:
+        return None, None, None
+
+    # PNG
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        try:
+            w, h = struct.unpack(">II", data[16:24])
+            return "image/png", int(w), int(h)
+        except Exception:
+            return "image/png", None, None
+
+    # WebP (RIFF....WEBP)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk_type = data[12:16]
+        try:
+            if chunk_type == b"VP8X" and len(data) >= 30:
+                w = 1 + int.from_bytes(data[24:27], "little")
+                h = 1 + int.from_bytes(data[27:30], "little")
+                return "image/webp", w, h
+            if chunk_type == b"VP8L" and len(data) >= 25:
+                bits = int.from_bytes(data[21:25], "little")
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+                return "image/webp", w, h
+            if chunk_type == b"VP8 " and len(data) >= 30:
+                w = int.from_bytes(data[26:28], "little") & 0x3FFF
+                h = int.from_bytes(data[28:30], "little") & 0x3FFF
+                return "image/webp", w, h
+        except Exception:
+            pass
+        return "image/webp", None, None
+
+    # JPEG (FF D8 FF)
+    if data[:3] == b"\xff\xd8\xff":
+        idx = 2
+        length = len(data)
+        while idx < length - 9:
+            if data[idx] != 0xFF:
+                idx += 1
+                continue
+            marker = data[idx + 1]
+            idx += 2
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if idx + 2 > length:
+                break
+            seg_len = int.from_bytes(data[idx : idx + 2], "big")
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if idx + 7 <= length:
+                    h, w = struct.unpack(">HH", data[idx + 3 : idx + 7])
+                    return "image/jpeg", int(w), int(h)
+                break
+            if seg_len < 2:
+                break
+            idx += seg_len
+        return "image/jpeg", None, None
+
+    return None, None, None
+
+
+# ---------------------------------------------------------------------------
+# Workspace Metadata & Audit Helpers (Zero Migrations)
+# ---------------------------------------------------------------------------
+def _load_intake_v4_state(workspace) -> dict[str, Any]:
+    """Batch-load V4 metadata, approvals, rejections, media logs & prepared jobs."""
+    logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            action__in=[
+                _ACTION_VERIFY_META,
+                _ACTION_APPROVED,
+                _ACTION_REJECTED,
+                _ACTION_MEDIA_UPLOADED,
+                _ACTION_CONTENT_PREPARED,
+                _ACTION_LINK_INTAKE,
+                _ACTION_MISSING_INFO,
+                "product.discovery_v2.rejected",
+                "product.discovery_v2.unrejected",
+            ],
+        ).order_by("created_at")
+    )
+    meta_by_product: dict[str, dict[str, Any]] = {}
+    approved_by_product: dict[str, dict[str, Any]] = {}
+    rejected_by_product: dict[str, dict[str, Any]] = {}
+    media_verified_ids: set[str] = set()
+    content_prepared_map: dict[str, dict[str, Any]] = {}
+    link_intake_map: dict[str, dict[str, Any]] = {}
+
+    for log in logs:
+        rid = str(log.resource_id or "")
+        data = log.metadata if isinstance(log.metadata, dict) else {}
+        if not rid:
+            continue
+        if log.action == _ACTION_VERIFY_META:
+            prev = meta_by_product.get(rid, {})
+            merged = dict(prev)
+            for k, v in data.items():
+                if v not in (None, ""):
+                    merged[k] = v
+            meta_by_product[rid] = merged
+        elif log.action == _ACTION_APPROVED:
+            approved_by_product[rid] = {
+                "approved_at": log.created_at.isoformat(),
+                "actor": getattr(log.actor, "email", None) or data.get("actor_label", "owner"),
+                "note": data.get("note", ""),
+            }
+            rejected_by_product.pop(rid, None)
+        elif log.action in (_ACTION_REJECTED, "product.discovery_v2.rejected"):
+            rejected_by_product[rid] = {
+                "rejected_at": log.created_at.isoformat(),
+                "reason": data.get("reason") or log.summary,
+            }
+            approved_by_product.pop(rid, None)
+        elif log.action == "product.discovery_v2.unrejected":
+            rejected_by_product.pop(rid, None)
+        elif log.action == _ACTION_MEDIA_UPLOADED:
+            if data.get("exact_product_confirmed"):
+                media_verified_ids.add(rid)
+        elif log.action == _ACTION_CONTENT_PREPARED:
+            content_prepared_map[rid] = {
+                "prepared_at": log.created_at.isoformat(),
+                "draft_ids": data.get("draft_ids", []),
+                "job_ids": data.get("job_ids", []),
+                "template_id": data.get("template_id"),
+                "motion_style_id": data.get("motion_style_id"),
+                "background_preset_id": data.get("background_preset_id"),
+            }
+        elif log.action == _ACTION_LINK_INTAKE:
+            link_intake_map[rid] = {
+                "processed_at": log.created_at.isoformat(),
+                "resolved_url": data.get("resolved_url", ""),
+                "is_shortlink": bool(data.get("is_shortlink")),
+                "asin": data.get("asin"),
+                "tracking_params_present": data.get("tracking_params_present", []),
+                "opportunity_id": data.get("opportunity_id", ""),
+            }
+
+    return {
+        "meta_by_product": meta_by_product,
+        "approved_by_product": approved_by_product,
+        "rejected_by_product": rejected_by_product,
+        "media_verified_ids": media_verified_ids,
+        "content_prepared_map": content_prepared_map,
+        "link_intake_map": link_intake_map,
+    }
+
+
+def _infer_network_and_merchant(url: str, explicit_merchant: str = "") -> tuple[str, str]:
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if _is_amazon_domain(host) or host in ("amzn.to", "amzn.in"):
+        return "amazon", (explicit_merchant or "Amazon India")[:120]
+    if "flipkart." in host or host in ("fkrt.it", "fkrt.co"):
+        return "flipkart", (explicit_merchant or "Flipkart")[:120]
+    label = (explicit_merchant or host.split(".")[0].replace("-", " ").title() or "Merchant")[:120]
+    return "custom", label
+
+
+def _find_duplicate_product(
+    workspace,
+    *,
+    asin: str | None = None,
+    canonical_url: str = "",
+    title: str = "",
+) -> Product | None:
+    """Detect existing workspace product matching ASIN, canonical URL, or exact title."""
+    norm_title = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+    for p in Product.objects.filter(workspace=workspace).select_related("network"):
+        if asin:
+            existing_asin = (p.external_sku or "").strip().upper() or extract_asin_from_product(p)
+            if existing_asin and existing_asin.upper() == asin.upper():
+                return p
+        if canonical_url:
+            if (
+                normalize_url_for_dedup(p.source_url) == canonical_url
+                or normalize_url_for_dedup(p.affiliate_url) == canonical_url
+            ):
+                return p
+        if norm_title and len(norm_title) >= 8:
+            existing_norm = re.sub(r"[^a-z0-9]+", " ", (p.title or "").lower()).strip()
+            if existing_norm == norm_title:
+                return p
+    return None
+
+
+def _match_research_opportunity(workspace, opportunity_id: str = "", title: str = "") -> dict[str, Any] | None:
+    """Match intake link to an existing Google Trends RSS opportunity stored in AuditLog."""
+    if not opportunity_id and not title:
+        return None
+    logs = AuditLog.objects.filter(
+        workspace=workspace,
+        action="product.discovery_v2.trend_opportunity",
+    ).order_by("-created_at")[:80]
+    norm_title = (title or "").strip().lower()
+    for log in logs:
+        rid = str(log.resource_id or "")
+        meta = log.metadata if isinstance(log.metadata, dict) else {}
+        if opportunity_id and (rid == opportunity_id or rid.startswith(opportunity_id)):
+            return {"id": rid, "query": meta.get("query", ""), "category_v2": meta.get("category_v2", "")}
+        q = str(meta.get("query") or "").strip().lower()
+        if norm_title and q and (q in norm_title or norm_title in q):
+            return {"id": rid, "query": meta.get("query", ""), "category_v2": meta.get("category_v2", "")}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Automatic Product Verification Checker
+# ---------------------------------------------------------------------------
+def verify_product_completeness_v4(
+    product,
+    *,
+    metadata: dict[str, Any] | None = None,
+    media_check: dict[str, Any] | None = None,
+    exact_media_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Validate exact product identity, metadata, URLs, and authorized media availability."""
+    meta = metadata if isinstance(metadata, dict) else {}
+    media = media_check if isinstance(media_check, dict) else verify_media_identity_and_quality(product)
+
+    asin = (
+        (getattr(product, "external_sku", "") or "").strip().upper()
+        or extract_asin_from_product(product)
+        or (str(meta.get("asin") or "").strip().upper())
+    )
+    title = (getattr(product, "title", "") or "").strip()
+    brand = (str(meta.get("brand") or "").strip())
+    model = (str(meta.get("model") or "").strip())
+    category = (getattr(product, "category", "") or "").strip()
+    specs = (getattr(product, "description", "") or "").strip() or str(meta.get("specifications") or "").strip()
+    source_url = (getattr(product, "source_url", "") or "").strip()
+    affiliate_url = (getattr(product, "affiliate_url", "") or "").strip()
+
+    has_safe_source = False
+    if source_url:
+        try:
+            _enforce_https_safe_url(source_url, resolve_dns=False)
+            has_safe_source = True
+        except ValueError:
+            has_safe_source = False
+
+    has_safe_affiliate = False
+    if affiliate_url and "pending-affiliate-link" not in affiliate_url.lower():
+        try:
+            _enforce_https_safe_url(affiliate_url, resolve_dns=False)
+            has_safe_affiliate = True
+        except ValueError:
+            has_safe_affiliate = False
+
+    has_authorized_media = bool(media.get("ready_for_content"))
+    has_rights_source = bool((media.get("rights_source") or "").strip())
+    identity_confirmed = bool(meta.get("identity_verified")) or bool(asin) or (bool(brand) and bool(model))
+
+    checks = {
+        "exact_identity": bool(identity_confirmed),
+        "title": len(title) >= 5 and not title.lower().startswith("unverified product"),
+        "brand": bool(brand),
+        "model": bool(model),
+        "category": bool(category and category != "unknown"),
+        "specifications": len(specs) >= 12,
+        "product_url": has_safe_source,
+        "affiliate_url": has_safe_affiliate,
+        "authorized_media": has_authorized_media and has_rights_source and (exact_media_confirmed or bool(media.get("identity_verified"))),
+    }
+
+    missing_fields: list[str] = []
+    if not checks["affiliate_url"]:
+        missing_fields.append("HTTPS product-specific affiliate URL")
+    if not checks["product_url"]:
+        missing_fields.append("Valid HTTPS product URL")
+    if not checks["title"]:
+        missing_fields.append("Verified product title")
+    if not checks["brand"]:
+        missing_fields.append("Brand name")
+    if not checks["model"]:
+        missing_fields.append("Model name or number")
+    if not checks["exact_identity"]:
+        missing_fields.append("Exact product identity (ASIN or brand + model)")
+    if not checks["category"]:
+        missing_fields.append("Product category")
+    if not checks["specifications"]:
+        missing_fields.append("Verified product specifications")
+    if not checks["authorized_media"]:
+        if not has_authorized_media:
+            missing_fields.append("Authorized product photograph")
+        elif not has_rights_source:
+            missing_fields.append("Media usage-rights evidence (rights_source)")
+        else:
+            missing_fields.append("Exact photographed product confirmation")
+
+    verification_fields_ok = all(
+        checks[k] for k in ("exact_identity", "title", "brand", "model", "category", "specifications", "product_url", "affiliate_url")
+    )
+    all_ok = verification_fields_ok and checks["authorized_media"]
+
+    if not checks["affiliate_url"]:
+        next_action = "Submit product-specific HTTPS affiliate URL."
+    elif not verification_fields_ok:
+        next_action = "Provide missing product verification details (brand, model, specifications)."
+    elif not checks["authorized_media"]:
+        next_action = "Upload authorized product photograph with usage-rights evidence."
+    else:
+        next_action = "Approve product for content preparation."
+
+    return {
+        "verified": all_ok,
+        "metadata_verified": verification_fields_ok,
+        "media_verified": checks["authorized_media"],
+        "checks": checks,
+        "asin": asin or None,
+        "brand": brand,
+        "model": model,
+        "missing_fields": missing_fields,
+        "next_action": next_action,
+    }
+
+
+def _request_missing_info_telegram(workspace, product, missing_fields: list[str], actor=None) -> bool:
+    if not missing_fields:
+        return False
+    short_id = str(product.id)[:8]
+    msg = (
+        f"Verification Details Required\n"
+        f"Product: {product.title[:100]}\n"
+        f"ID: {short_id}\n"
+        f"Missing:\n- " + "\n- ".join(missing_fields) + "\n\n"
+        f"Update details in Product Onboarding V4 dashboard or reply with authorized photo/info."
+    )
+    delivered = False
+    try:
+        delivered = send_workspace_telegram_message(workspace, msg)
+    except Exception:
+        delivered = False
+
+    Notification.objects.create(
+        workspace=workspace,
+        event_type="product.verification_required",
+        severity=Notification.Severity.WARNING,
+        title=f"Verification Required: {product.title[:70]}",
+        message=msg,
+        delivered_telegram=delivered,
+    )
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=_ACTION_MISSING_INFO,
+        resource_type="Product",
+        resource_id=str(product.id),
+        summary=f"Requested {len(missing_fields)} missing verification item(s) for '{product.title[:60]}'.",
+        metadata={"missing_fields": missing_fields, "delivered_telegram": delivered},
+    )
+    return delivered
+
+
+# ---------------------------------------------------------------------------
+# Affiliate Link Intake V4 (Create or Update Draft Product)
+# ---------------------------------------------------------------------------
+def intake_affiliate_link_v4(
+    workspace,
+    affiliate_url: str,
+    *,
+    title: str = "",
+    brand: str = "",
+    model: str = "",
+    category: str = "",
+    specifications: str = "",
+    source_url: str = "",
+    merchant: str = "",
+    opportunity_id: str = "",
+    product_id: str = "",
+    current_price: Decimal | str = Decimal("0.00"),
+    actor=None,
+    source: str = "dashboard",
+    resolve_dns: bool = True,
+    http_get=None,
+    notify_telegram: bool = True,
+) -> dict[str, Any]:
+    """Process a submitted affiliate URL safely, resolve shortlinks, dedupe, and verify."""
+    resolution = resolve_shortlink_safely(
+        affiliate_url,
+        max_hops=5,
+        resolve_dns=resolve_dns,
+        http_get=http_get,
+    )
+    if not resolution.get("ok"):
+        return {
+            "ok": False,
+            "error": resolution.get("error", "Affiliate URL rejected."),
+            "ssrf_blocked": bool(resolution.get("ssrf_blocked")),
+            "resolution": resolution,
+        }
+
+    original_affiliate_url = resolution["original_url"]
+    resolved_url = resolution["resolved_url"]
+    asin = resolution.get("asin")
+    tracking_params = resolution.get("tracking_params_present", [])
+
+    # Validate optional explicit source_url as HTTPS & SSRF-safe (never scrape it).
+    safe_source_url = resolved_url
+    if (source_url or "").strip():
+        try:
+            safe_source_url = _enforce_https_safe_url(source_url, resolve_dns=resolve_dns)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Invalid product URL: {exc}", "ssrf_blocked": True}
+
+    canonical_resolved = normalize_url_for_dedup(resolved_url)
+    opportunity = _match_research_opportunity(workspace, opportunity_id=opportunity_id, title=title)
+
+    # Locate existing product: explicit product_id > duplicate detection
+    product = None
+    matched_existing = False
+    if product_id:
+        product = Product.objects.filter(workspace=workspace, id=product_id).first()
+        if not product:
+            return {"ok": False, "error": "Selected product was not found in this workspace."}
+        # If product already has an Amazon ASIN and submitted link resolves to a DIFFERENT ASIN, reject!
+        existing_asin = (product.external_sku or "").strip().upper() or extract_asin_from_product(product)
+        if existing_asin and asin and existing_asin.upper() != asin.upper():
+            return {
+                "ok": False,
+                "error": "Submitted affiliate link ASIN does not match the selected product.",
+                "asin_mismatch": True,
+                "expected_asin": existing_asin.upper(),
+                "submitted_asin": asin.upper(),
+            }
+        matched_existing = True
+    else:
+        product = _find_duplicate_product(
+            workspace,
+            asin=asin,
+            canonical_url=canonical_resolved,
+            title=title,
+        )
+        matched_existing = product is not None
+
+    # Never fabricate product names, ASINs, or specs
+    net_slug, resolved_merchant = _infer_network_and_merchant(resolved_url, explicit_merchant=merchant)
+    cleaned_title = (title or "").strip()
+    cleaned_brand = (brand or "").strip()
+    cleaned_model = (model or "").strip()
+    cleaned_specs = (specifications or "").strip()
+
+    with transaction.atomic():
+        network, _ = AffiliateNetwork.objects.get_or_create(
+            slug=net_slug,
+            defaults={"name": resolved_merchant},
+        )
+        if product is None:
+            cat_slug = infer_v2_category_slug(cleaned_title or cleaned_brand or cleaned_model, description=cleaned_specs)
+            db_category = (
+                category.strip().lower()
+                if category and category.strip().lower() in dict(Product.Category.choices)
+                else DISCOVERY_V2_CATEGORY_MAP[cat_slug]["db_category"]
+            )
+            try:
+                price_dec = Decimal(str(current_price or "0.00"))
+                if price_dec < 0:
+                    price_dec = Decimal("0.00")
+            except Exception:
+                price_dec = Decimal("0.00")
+
+            display_title = cleaned_title or (
+                f"Unverified product ({asin})" if asin else "Unverified product — title required"
+            )
+            product = Product.objects.create(
+                workspace=workspace,
+                network=network,
+                external_sku=(asin or "")[:120],
+                title=display_title[:240],
+                merchant=resolved_merchant[:120],
+                category=db_category,
+                description=cleaned_specs,
+                current_price=price_dec,
+                source_url=safe_source_url[:600],
+                affiliate_url=original_affiliate_url[:1000],
+                status=Product.Status.DRAFT,
+                availability=Product.Availability.UNKNOWN,
+                is_preview_fixture=False,
+            )
+            created_draft = True
+        else:
+            # Update draft/existing product preserving owner tracking parameters
+            update_fields = ["affiliate_url", "updated_at"]
+            product.affiliate_url = original_affiliate_url[:1000]
+            if asin and not (product.external_sku or "").strip():
+                product.external_sku = asin[:120]
+                update_fields.append("external_sku")
+            if cleaned_title and (
+                not product.title or product.title.lower().startswith("unverified product")
+            ):
+                product.title = cleaned_title[:240]
+                update_fields.append("title")
+            if cleaned_specs and len(cleaned_specs) > len(product.description or ""):
+                product.description = cleaned_specs
+                update_fields.append("description")
+            if safe_source_url and (not product.source_url or _is_shortlink_host(product.source_url)):
+                product.source_url = safe_source_url[:600]
+                update_fields.append("source_url")
+            product.save(update_fields=update_fields)
+            created_draft = False
+
+        # Ensure AffiliateLink preserves exact owner tracking params (never fabricates tag!)
+        link_obj = None
+        try:
+            link_obj, _ = ensure_trackable_affiliate_link(
+                workspace,
+                product,
+                source_url_override=original_affiliate_url,
+                partner_tag_override=None,
+            )
+            if link_obj and link_obj.destination_url != original_affiliate_url:
+                link_obj.destination_url = original_affiliate_url[:1000]
+                link_obj.preserves_tracking_params = True
+                link_obj.last_checked_at = timezone.now()
+                link_obj.save(
+                    update_fields=["destination_url", "preserves_tracking_params", "last_checked_at", "updated_at"]
+                )
+        except Exception:
+            link_obj = None
+
+        v4_meta = {
+            "brand": cleaned_brand,
+            "model": cleaned_model,
+            "specifications": cleaned_specs,
+            "asin": asin or "",
+            "identity_verified": bool(asin or (cleaned_brand and cleaned_model)),
+            "opportunity_id": opportunity["id"] if opportunity else opportunity_id,
+            "resolved_url": resolved_url,
+            "is_shortlink": bool(resolution.get("is_shortlink")),
+            "tracking_params_present": tracking_params,
+        }
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action=_ACTION_VERIFY_META,
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=f"Recorded V4 verification metadata for '{product.title[:60]}'.",
+            metadata=v4_meta,
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action="product.affiliate_link_submitted",
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=f"Owner submitted affiliate link via {source} for '{product.title[:60]}'.",
+            metadata={
+                "source": source,
+                "is_shortlink": bool(resolution.get("is_shortlink")),
+                "resolved_url": resolved_url,
+                "asin": asin,
+                "tracking_params_present": tracking_params,
+                "fabricated_tag": False,
+            },
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action=_ACTION_LINK_INTAKE,
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=(
+                f"Intake V4 processed {'shortlink' if resolution.get('is_shortlink') else 'URL'} "
+                f"({'updated duplicate' if matched_existing else 'created draft'}) for '{product.title[:60]}'."
+            ),
+            metadata={
+                "source": source,
+                "created_draft": created_draft,
+                "duplicate_detected": matched_existing and not bool(product_id),
+                "is_shortlink": bool(resolution.get("is_shortlink")),
+                "resolution_status": resolution.get("resolution_status"),
+                "resolved_url": resolved_url,
+                "asin": asin,
+                "tracking_params_present": tracking_params,
+                "opportunity_id": opportunity["id"] if opportunity else opportunity_id,
+                "fabricated_tag": False,
+            },
+        )
+
+    verification = verify_product_completeness_v4(
+        product,
+        metadata=v4_meta,
+        exact_media_confirmed=False,
+    )
+    if notify_telegram and verification["missing_fields"]:
+        _request_missing_info_telegram(workspace, product, verification["missing_fields"], actor=actor)
+
+    return {
+        "ok": True,
+        "product_id": str(product.id),
+        "short_id": str(product.id)[:8],
+        "title": product.title,
+        "created_draft": created_draft,
+        "duplicate_detected": matched_existing and not bool(product_id),
+        "matched_opportunity": opportunity,
+        "affiliate_url": original_affiliate_url,
+        "resolved_url": resolved_url,
+        "is_shortlink": bool(resolution.get("is_shortlink")),
+        "resolution_status": resolution.get("resolution_status"),
+        "asin": asin,
+        "tracking_params_present": tracking_params,
+        "fabricated_tag": False,
+        "short_code": link_obj.short_code if link_obj else None,
+        "verification": verification,
+        "warning": resolution.get("warning", ""),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authorized Product Media Intake V4
+# ---------------------------------------------------------------------------
+def intake_authorized_product_media_v4(
+    workspace,
+    product,
+    *,
+    image_url: str = "",
+    file_bytes: bytes | None = None,
+    filename: str = "",
+    content_type: str = "",
+    rights_status: str = "",
+    rights_source: str = "",
+    allow_modification: bool = False,
+    exact_product_confirmed: bool = False,
+    request_cutout: bool = False,
+    actor=None,
+    uploader=None,
+) -> dict[str, Any]:
+    """Validate rights, identity, format & quality, then store authorized product media."""
+    if product.workspace_id != workspace.id:
+        return {"ok": False, "error": "Product does not belong to this workspace."}
+
+    rs_norm = (rights_status or "").strip().lower()
+    if rs_norm not in AUTHORIZED_RIGHTS_STATUSES:
+        return {
+            "ok": False,
+            "error": (
+                "Unauthorized or unverified media is blocked. "
+                "rights_status must be authorized, licensed, or user_owned."
+            ),
+        }
+
+    cleaned_rights_source = (rights_source or "").strip()
+    if len(cleaned_rights_source) < 5:
+        return {
+            "ok": False,
+            "error": "Provide usage-rights evidence (rights_source) before saving media.",
+        }
+
+    if not exact_product_confirmed:
+        return {
+            "ok": False,
+            "error": "Confirm that this photograph depicts the exact product being onboarded.",
+        }
+
+    if request_cutout and not allow_modification:
+        return {
+            "ok": False,
+            "error": "Background cutout requires explicit modification permission (allow_modification=True).",
+        }
+
+    stored_url = ""
+    cloudinary_public_id = ""
+    width: int | None = None
+    height: int | None = None
+    detected_mime = (content_type or "").strip().lower()
+
+    if file_bytes is not None:
+        if len(file_bytes) == 0:
+            return {"ok": False, "error": "Uploaded image file is empty."}
+        if len(file_bytes) > MAX_MEDIA_UPLOAD_BYTES:
+            return {"ok": False, "error": "Image file exceeds the 10 MB limit."}
+        if filename:
+            ext = Path(filename).suffix.lower()
+            if ext and ext not in ALLOWED_IMAGE_EXTENSIONS:
+                return {"ok": False, "error": "Only JPG, PNG, and WebP images are permitted."}
+
+        magic_mime, w, h = _detect_image_format_and_size(file_bytes)
+        if not magic_mime or magic_mime not in ALLOWED_IMAGE_CONTENT_TYPES:
+            return {"ok": False, "error": "Invalid or unsupported image file signature (JPG/PNG/WebP only)."}
+        if detected_mime and detected_mime not in ALLOWED_IMAGE_CONTENT_TYPES:
+            return {"ok": False, "error": f"Unsupported image content type: {detected_mime}."}
+        detected_mime = magic_mime
+        width, height = w, h
+
+        if width is not None and height is not None and (width < MIN_MEDIA_WIDTH or height < MIN_MEDIA_HEIGHT):
+            return {
+                "ok": False,
+                "error": (
+                    f"Image resolution {width}x{height} is below the "
+                    f"{MIN_MEDIA_WIDTH}x{MIN_MEDIA_HEIGHT}px minimum for promotional graphics and Reels."
+                ),
+            }
+
+        # Upload via existing Cloudinary adapter when configured (or injected uploader in tests)
+        upload_fn = uploader or upload_media_asset
+        if uploader is not None or get_cloudinary_config_status().get("configured"):
+            suffix = ".png" if magic_mime == "image/png" else ".webp" if magic_mime == "image/webp" else ".jpg"
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                    tmp.write(file_bytes)
+                    tmp_path = Path(tmp.name)
+                uploaded = upload_fn(
+                    tmp_path,
+                    resource_type="image",
+                    folder=f"affiliatepilot/{workspace.slug}/intake_v4",
+                )
+                stored_url = str(uploaded.get("secure_url") or "")
+                cloudinary_public_id = str(uploaded.get("public_id") or "")
+            except Exception as exc:
+                return {"ok": False, "error": f"Cloudinary upload failed: {sanitize_error_message(str(exc), 180)}"}
+            finally:
+                if tmp_path and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+        else:
+            if not (image_url or "").strip():
+                return {
+                    "ok": False,
+                    "error": "Cloudinary is not configured in this environment. Configure Cloudinary or provide an authorized HTTPS image URL.",
+                }
+
+    if not stored_url:
+        try:
+            safe_img_url = _enforce_https_safe_url(image_url, resolve_dns=False)
+        except ValueError as exc:
+            return {"ok": False, "error": f"Invalid image URL: {exc}"}
+        if is_blocked_amazon_media_url(safe_img_url):
+            return {
+                "ok": False,
+                "error": "Restricted Amazon-hosted image URLs are blocked. Upload an authorized photo via Cloudinary or provide a licensed URL.",
+            }
+        stored_url = safe_img_url
+
+    with transaction.atomic():
+        ProductMedia.objects.filter(product=product, is_primary=True).update(is_primary=False)
+        media_item = ProductMedia.objects.create(
+            product=product,
+            image_url=stored_url[:1000],
+            rights_status=rs_norm,
+            rights_source=cleaned_rights_source[:240],
+            allow_modification=bool(allow_modification),
+            is_primary=True,
+        )
+        asset = MediaAsset.objects.create(
+            workspace=workspace,
+            product=product,
+            asset_type=MediaAsset.AssetType.IMAGE,
+            storage_url=stored_url[:1000],
+            cloudinary_public_id=cloudinary_public_id[:240],
+            width=width,
+            height=height,
+            codec_info={
+                "source": "intake_v4",
+                "mime": detected_mime or "unknown",
+                "allow_modification": bool(allow_modification),
+                "exact_product_confirmed": True,
+            },
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action=_ACTION_MEDIA_UPLOADED,
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=(
+                f"Attached authorized media ({rs_norm}, cutout={'allowed' if allow_modification else 'blocked'}) "
+                f"for '{product.title[:60]}'."
+            ),
+            metadata={
+                "media_id": str(media_item.id),
+                "asset_id": str(asset.id),
+                "rights_status": rs_norm,
+                "rights_source": cleaned_rights_source[:240],
+                "allow_modification": bool(allow_modification),
+                "exact_product_confirmed": True,
+                "cloudinary_public_id": cloudinary_public_id,
+                "width": width,
+                "height": height,
+            },
+        )
+
+    return {
+        "ok": True,
+        "product_id": str(product.id),
+        "media_id": str(media_item.id),
+        "asset_id": str(asset.id),
+        "image_url": stored_url,
+        "rights_status": rs_norm,
+        "rights_source": cleaned_rights_source,
+        "allow_modification": bool(allow_modification),
+        "cutout_enabled": bool(allow_modification),
+        "width": width,
+        "height": height,
+        "cloudinary_public_id": cloudinary_public_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Product Approval / Rejection (Owner/Admin Only, Never Auto-Publishes)
+# ---------------------------------------------------------------------------
+def approve_product_for_content_v4(
+    workspace,
+    product,
+    *,
+    actor=None,
+    confirm: bool = False,
+    note: str = "",
+) -> dict[str, Any]:
+    """Explicitly approve a verified product for content preparation (never auto-publishes)."""
+    if product.workspace_id != workspace.id:
+        return {"ok": False, "error": "Product does not belong to this workspace."}
+    if not confirm:
+        return {
+            "ok": False,
+            "error": "Explicit confirmation is required before approving a product (confirm=true).",
+        }
+
+    state = _load_intake_v4_state(workspace)
+    pid = str(product.id)
+    meta = state["meta_by_product"].get(pid, {})
+    media_check = verify_media_identity_and_quality(product)
+    verification = verify_product_completeness_v4(
+        product,
+        metadata=meta,
+        media_check=media_check,
+        exact_media_confirmed=pid in state["media_verified_ids"],
+    )
+    if not verification["verified"]:
+        return {
+            "ok": False,
+            "error": "Cannot approve product while required verification or authorized media items are missing.",
+            "missing_fields": verification["missing_fields"],
+        }
+
+    product.status = Product.Status.APPROVED
+    product.verified_at = timezone.now()
+    product.save(update_fields=["status", "verified_at", "updated_at"])
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=_ACTION_APPROVED,
+        resource_type="Product",
+        resource_id=pid,
+        summary=f"Approved '{product.title[:60]}' for bilingual content preparation.",
+        metadata={"note": (note or "")[:240], "actor_label": getattr(actor, "email", "owner")},
+    )
+    return {
+        "ok": True,
+        "product_id": pid,
+        "status": product.status,
+        "verified_at": product.verified_at.isoformat(),
+        "next_action": "Ready for Content — trigger Tamil/English content & Reel preparation.",
+    }
+
+
+def reject_product_v4(
+    workspace,
+    product,
+    *,
+    reason: str = "",
+    actor=None,
+) -> dict[str, Any]:
+    """Reject a product during onboarding without deleting audit records."""
+    if product.workspace_id != workspace.id:
+        return {"ok": False, "error": "Product does not belong to this workspace."}
+    cleaned_reason = (reason or "Rejected during Smart Affiliate Link Intake V4 review.").strip()[:300]
+    product.status = Product.Status.PAUSED
+    product.save(update_fields=["status", "updated_at"])
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=_ACTION_REJECTED,
+        resource_type="Product",
+        resource_id=str(product.id),
+        summary=f"Rejected '{product.title[:60]}': {cleaned_reason}",
+        metadata={"reason": cleaned_reason},
+    )
+    return {"ok": True, "product_id": str(product.id), "reason": cleaned_reason}
+
+
+# ---------------------------------------------------------------------------
+# Automatic Bilingual Content Preparation V4 (Reuses Cinematic V2/Motion V3/BG)
+# ---------------------------------------------------------------------------
+def _build_bilingual_draft_payload(product, brand: str, model: str, tracked_url: str, language: str) -> dict[str, Any]:
+    specs = (product.description or "").strip()
+    feature_lines = [s.strip(" •-") for s in re.split(r"[\n;•]+", specs) if len(s.strip()) >= 6][:4]
+    title = product.title.strip()
+    merchant = (product.merchant or "merchant").strip()
+
+    if language == ContentDraft.Language.TA:
+        caption = (
+            f"{title}\n"
+            f"சரிபார்க்கப்பட்ட தயாரிப்பு தகவல்: {specs[:200] if specs else merchant}\n\n"
+            f"சமீபத்திய விலை மற்றும் சலுகையை எங்கள் இணைப்பில் பார்க்கவும்: {tracked_url}\n\n"
+            f"{AFFILIATE_DISCLOSURE_TA}"
+        )
+        return {
+            "recommendation": f"{title} — சரிபார்க்கப்பட்ட இணைப்புடன் கூடிய பரிந்துரை.",
+            "short_caption": caption,
+            "features_summary": feature_lines,
+            "call_to_action": f"இணைப்பைப் பார்க்கவும்: {tracked_url}",
+            "hashtags": ["#AffiliateIndia", "#TamilTech", "#ProductPicks"],
+            "reel_narration": "",  # Music-only Reel safeguard
+            "affiliate_disclosure": AFFILIATE_DISCLOSURE_TA,
+        }
+
+    caption = (
+        f"{title}\n"
+        f"Verified details: {specs[:220] if specs else merchant}\n\n"
+        f"Check latest price & availability via our link: {tracked_url}\n\n"
+        f"{AFFILIATE_DISCLOSURE_EN}"
+    )
+    return {
+        "recommendation": f"{title}" + (f" by {brand}" if brand else "") + (f" ({model})" if model else ""),
+        "short_caption": caption,
+        "features_summary": feature_lines,
+        "call_to_action": f"Shop via tracked link: {tracked_url}",
+        "hashtags": ["#AffiliateFinds", "#IndiaShopping", "#VerifiedProduct"],
+        "reel_narration": "",  # Music-only Reel safeguard
+        "affiliate_disclosure": AFFILIATE_DISCLOSURE_EN,
+    }
+
+
+def prepare_verified_product_content_v4(
+    workspace,
+    product,
+    *,
+    actor=None,
+    send_telegram_preview: bool = True,
+) -> dict[str, Any]:
+    """Prepare Tamil & English drafts + image & music-only Reel render jobs (awaiting_review only)."""
+    if product.workspace_id != workspace.id:
+        return {"ok": False, "error": "Product does not belong to this workspace."}
+
+    if product.status != Product.Status.APPROVED:
+        return {"ok": False, "error": "Product must be explicitly approved before content preparation."}
+
+    state = _load_intake_v4_state(workspace)
+    pid = str(product.id)
+    meta = state["meta_by_product"].get(pid, {})
+    media_check = verify_media_identity_and_quality(product)
+    verification = verify_product_completeness_v4(
+        product,
+        metadata=meta,
+        media_check=media_check,
+        exact_media_confirmed=pid in state["media_verified_ids"],
+    )
+    if not verification["verified"]:
+        return {
+            "ok": False,
+            "error": "Content preparation blocked: verification or authorized media requirements are incomplete.",
+            "missing_fields": verification["missing_fields"],
+        }
+
+    # Check daily quotas: 6 promotional images / 2 music-only Reels
+    img_ok, img_used, img_cap = check_daily_quota(workspace, "image")
+    reel_ok, reel_used, reel_cap = check_daily_quota(workspace, "reel")
+    if not img_ok and not reel_ok:
+        return {
+            "ok": False,
+            "error": f"Daily quotas reached (Images {img_used}/{img_cap}, Reels {reel_used}/{reel_cap}).",
+            "quota_reached": True,
+        }
+
+    # Duplicate job safeguard
+    img_dedupe = f"intake_v4_img:{workspace.id}:{pid}"
+    reel_dedupe = f"intake_v4_reel:{workspace.id}:{pid}"
+    dup_img = find_duplicate_active_render_job(workspace, AutomationJob.JobType.RENDER_IMAGE, img_dedupe)
+    dup_reel = find_duplicate_active_render_job(workspace, AutomationJob.JobType.RENDER_VIDEO, reel_dedupe)
+    if dup_img or dup_reel:
+        return {
+            "ok": False,
+            "error": "Active render job already exists for this product. Duplicate job prevented.",
+            "duplicate_job": True,
+        }
+
+    # Ensure tracked storefront shortlink without fabricating affiliate tags
+    link_obj = AffiliateLink.objects.filter(workspace=workspace, product=product, is_active=True).first()
+    if not link_obj:
+        link_obj, _ = ensure_trackable_affiliate_link(
+            workspace,
+            product,
+            source_url_override=product.affiliate_url,
+            partner_tag_override=None,
+        )
+    storefront_base = (getattr(settings, "APP_URL", "") or "").rstrip("/")
+    tracked_url = (
+        f"{storefront_base}/api/v1/commerce/r/{link_obj.short_code}/"
+        if (link_obj and storefront_base)
+        else (product.affiliate_url)
+    )
+
+    # Reuse existing Cinematic V2, Motion V3 & Dynamic Background Engine
+    has_specs = len((product.description or "").strip()) >= 12
+    template = select_cinematic_template_for_product(category=product.category, has_specs=has_specs)
+    motion = select_motion_style(category=product.category, seed=pid)
+    background = select_background_preset(category=product.category, seed=pid)
+    allow_cutout = bool(media_check.get("allow_modification"))
+
+    today_key = timezone.now().strftime("%Y-%m-%d")
+    draft_ids: list[str] = []
+    job_ids: list[str] = []
+
+    with transaction.atomic():
+        for lang in (ContentDraft.Language.EN, ContentDraft.Language.TA):
+            payload = _build_bilingual_draft_payload(
+                product,
+                brand=verification.get("brand", ""),
+                model=verification.get("model", ""),
+                tracked_url=tracked_url,
+                language=lang,
+            )
+            draft = ContentDraft.objects.create(
+                workspace=workspace,
+                product=product,
+                language=lang,
+                recommendation=payload["recommendation"],
+                short_caption=payload["short_caption"],
+                features_summary=payload["features_summary"],
+                call_to_action=payload["call_to_action"],
+                hashtags=payload["hashtags"],
+                reel_narration="",
+                affiliate_disclosure=payload["affiliate_disclosure"],
+                model_used="intake_v4_template",
+                approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+            )
+            draft_ids.append(str(draft.id))
+
+        if img_ok:
+            img_job, _ = enqueue_job(
+                workspace,
+                AutomationJob.JobType.RENDER_IMAGE,
+                idempotency_key=f"intake_v4:img:{workspace.id}:{pid}:{today_key}",
+                payload={
+                    "dedupe_key": img_dedupe,
+                    "product_id": pid,
+                    "draft_id": draft_ids[0],
+                    "tracked_url": tracked_url,
+                    "background_preset_id": background["id"],
+                    "allow_cutout": allow_cutout,
+                    "requires_human_approval": True,
+                    "auto_approve": False,
+                },
+            )
+            job_ids.append(str(img_job.id))
+
+        if reel_ok:
+            reel_job, _ = enqueue_job(
+                workspace,
+                AutomationJob.JobType.RENDER_VIDEO,
+                idempotency_key=f"intake_v4:reel:{workspace.id}:{pid}:{today_key}",
+                payload={
+                    "dedupe_key": reel_dedupe,
+                    "product_id": pid,
+                    "draft_id": draft_ids[1],
+                    "tracked_url": tracked_url,
+                    "music_only": True,
+                    "cinematic_template_id": template["id"],
+                    "motion_style_id": motion["id"],
+                    "background_preset_id": background["id"],
+                    "allow_cutout": allow_cutout,
+                    "requires_human_approval": True,
+                    "auto_approve": False,
+                },
+            )
+            job_ids.append(str(reel_job.id))
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action=_ACTION_CONTENT_PREPARED,
+            resource_type="Product",
+            resource_id=pid,
+            summary=(
+                f"Prepared Tamil & English drafts (awaiting_review) and {len(job_ids)} render job(s) "
+                f"for '{product.title[:60]}'."
+            ),
+            metadata={
+                "draft_ids": draft_ids,
+                "job_ids": job_ids,
+                "template_id": template["id"],
+                "motion_style_id": motion["id"],
+                "background_preset_id": background["id"],
+                "allow_cutout": allow_cutout,
+                "music_only": True,
+                "auto_approved": False,
+            },
+        )
+
+    delivered = False
+    if send_telegram_preview:
+        short_id = pid[:8]
+        preview = (
+            f"Content Ready for Human Approval\n"
+            f"Product: {product.title[:100]}\n"
+            f"ID: {short_id}\n"
+            f"Drafts: English & Tamil (awaiting_review)\n"
+            f"Template: {template['id']} | Motion: {motion['id']} | BG: {background['id']}\n"
+            f"Music-only Reel: Yes | Cutout: {'Enabled' if allow_cutout else 'Blocked (original preserved)'}\n"
+            f"Tracked Link: {tracked_url}\n\n"
+            f"Publishing is NEVER auto-approved. Review in dashboard before scheduling."
+        )
+        try:
+            delivered = send_workspace_telegram_message(workspace, preview)
+        except Exception:
+            delivered = False
+
+    return {
+        "ok": True,
+        "product_id": pid,
+        "draft_ids": draft_ids,
+        "job_ids": job_ids,
+        "approval_status": ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        "auto_approved": False,
+        "tracked_url": tracked_url,
+        "music_only": True,
+        "allow_cutout": allow_cutout,
+        "creative": {
+            "cinematic_template_id": template["id"],
+            "motion_style_id": motion["id"],
+            "background_preset_id": background["id"],
+        },
+        "telegram_preview_sent": delivered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 10-Stage Onboarding Pipeline Builder
+# ---------------------------------------------------------------------------
+def get_onboarding_stage_v4(
+    product,
+    *,
+    metadata: dict[str, Any] | None = None,
+    media_check: dict[str, Any] | None = None,
+    exact_media_confirmed: bool = False,
+    has_active_render_job: bool = False,
+    has_awaiting_draft: bool = False,
+    has_scheduled_post: bool = False,
+    has_published_post: bool = False,
+    is_approved: bool = False,
+    is_discovered_only: bool = False,
+) -> dict[str, Any]:
+    """Compute exact 10-stage onboarding position, missing requirements & next action."""
+    if has_published_post:
+        stage_key = "published"
+        missing: list[str] = []
+        next_action = "Published — monitor real clicks and engagement."
+    elif has_scheduled_post:
+        stage_key = "scheduled"
+        missing = []
+        next_action = "Scheduled — waiting for safe publishing slot."
+    elif has_active_render_job:
+        stage_key = "rendering"
+        missing = []
+        next_action = "Rendering promotional image / music-only Reel."
+    elif has_awaiting_draft:
+        stage_key = "awaiting_content_approval"
+        missing = ["Human approval of Tamil/English captions & media"]
+        next_action = "Review and approve generated content before scheduling."
+    else:
+        verification = verify_product_completeness_v4(
+            product,
+            metadata=metadata,
+            media_check=media_check,
+            exact_media_confirmed=exact_media_confirmed,
+        )
+        checks = verification["checks"]
+        missing = list(verification["missing_fields"])
+
+        if is_discovered_only and not checks["affiliate_url"]:
+            stage_key = "discovered"
+            next_action = "Assign a product-specific HTTPS affiliate URL."
+        elif not checks["affiliate_url"]:
+            stage_key = "affiliate_link_required"
+            next_action = "Submit product-specific HTTPS affiliate URL."
+        elif not verification["metadata_verified"]:
+            stage_key = "verification_required"
+            next_action = "Provide missing product verification info (brand, model, specs)."
+        elif not checks["authorized_media"]:
+            stage_key = "media_required"
+            next_action = "Upload authorized product photo with usage-rights evidence."
+        elif not (is_approved or getattr(product, "status", "") == Product.Status.APPROVED):
+            stage_key = "product_approval_required"
+            next_action = "Owner/Admin explicit approval required before content generation."
+            missing = ["Explicit owner/admin product approval"]
+        else:
+            stage_key = "ready_for_content"
+            next_action = "Prepare Tamil & English captions + image & music-only Reel."
+            missing = []
+
+    info = ONBOARDING_STAGE_MAP_V4[stage_key]
+    return {
+        "stage": stage_key,
+        "stage_label": info["label"],
+        "stage_index": info["index"],
+        "missing_requirements": missing,
+        "next_action": next_action,
+    }
+
+
+def build_onboarding_pipeline_v4(workspace, *, stage_filter: str = "") -> dict[str, Any]:
+    """Assemble full 10-stage onboarding pipeline for a workspace."""
+    state = _load_intake_v4_state(workspace)
+    products = list(
+        Product.objects.filter(workspace=workspace)
+        .select_related("network")
+        .prefetch_related("media_items")
+        .order_by("-updated_at", "-created_at")
+    )
+
+    published_ids = {
+        str(pid)
+        for pid in PublishedPost.objects.filter(workspace=workspace, is_dry_run=False).values_list(
+            "product_id", flat=True
+        )
+        if pid
+    }
+    scheduled_ids = {
+        str(pid)
+        for pid in ScheduledPost.objects.filter(
+            workspace=workspace,
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+                ScheduledPost.Status.PUBLISHING,
+            ],
+        ).values_list("product_id", flat=True)
+        if pid
+    }
+    awaiting_draft_ids = {
+        str(pid)
+        for pid in ContentDraft.objects.filter(
+            workspace=workspace,
+            approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        ).values_list("product_id", flat=True)
+        if pid
+    }
+    active_render_ids: set[str] = set()
+    for job in AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO],
+        status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+    ):
+        pid_val = (job.payload or {}).get("product_id")
+        if pid_val:
+            active_render_ids.add(str(pid_val))
+
+    stage_counts: dict[str, int] = {s["key"]: 0 for s in ONBOARDING_STAGES_V4}
+    items: list[dict[str, Any]] = []
+
+    for p in products:
+        pid = str(p.id)
+        if pid in state["rejected_by_product"]:
+            continue
+        meta = state["meta_by_product"].get(pid, {})
+        media_check = verify_media_identity_and_quality(p)
+        exact_media_ok = pid in state["media_verified_ids"]
+        is_approved = pid in state["approved_by_product"] or p.status == Product.Status.APPROVED
+        intake_info = state["link_intake_map"].get(pid, {})
+
+        stage_info = get_onboarding_stage_v4(
+            p,
+            metadata=meta,
+            media_check=media_check,
+            exact_media_confirmed=exact_media_ok,
+            has_active_render_job=pid in active_render_ids,
+            has_awaiting_draft=pid in awaiting_draft_ids,
+            has_scheduled_post=pid in scheduled_ids,
+            has_published_post=pid in published_ids,
+            is_approved=is_approved,
+        )
+        stage_counts[stage_info["stage"]] += 1
+
+        if stage_filter and stage_filter != "all" and stage_info["stage"] != stage_filter:
+            continue
+
+        items.append(
+            {
+                "id": pid,
+                "short_id": pid[:8],
+                "title": p.title,
+                "merchant": p.merchant,
+                "category": p.category,
+                "status": p.status,
+                "asin": (p.external_sku or "").strip().upper() or extract_asin_from_product(p),
+                "source_url": p.source_url,
+                "affiliate_url": p.affiliate_url,
+                "resolved_url": intake_info.get("resolved_url") or "",
+                "tracking_params_present": intake_info.get("tracking_params_present", []),
+                "image_url": media_check.get("image_url"),
+                "rights_status": media_check.get("rights_status"),
+                "rights_source": media_check.get("rights_source"),
+                "allow_modification": bool(media_check.get("allow_modification")),
+                "exact_media_confirmed": exact_media_ok,
+                "brand": meta.get("brand", ""),
+                "model": meta.get("model", ""),
+                "stage": stage_info["stage"],
+                "stage_label": stage_info["stage_label"],
+                "stage_index": stage_info["stage_index"],
+                "missing_requirements": stage_info["missing_requirements"],
+                "next_action": stage_info["next_action"],
+                "can_approve_product": stage_info["stage"] == "product_approval_required",
+                "can_prepare_content": stage_info["stage"] == "ready_for_content",
+                "can_upload_media": stage_info["stage"] in (
+                    "media_required",
+                    "verification_required",
+                    "product_approval_required",
+                    "ready_for_content",
+                ),
+                "can_reject": stage_info["stage"] not in ("published",),
+                "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+            }
+        )
+
+    img_ok, img_used, img_cap = check_daily_quota(workspace, "image")
+    reel_ok, reel_used, reel_cap = check_daily_quota(workspace, "reel")
+
+    return {
+        "workspace_id": str(workspace.id),
+        "version": "intake_v4",
+        "stages": [
+            {**s, "count": stage_counts[s["key"]]}
+            for s in ONBOARDING_STAGES_V4
+        ],
+        "stage_counts": stage_counts,
+        "total_items": sum(stage_counts.values()),
+        "items": items,
+        "quotas": {
+            "images": {"used": img_used, "limit": img_cap, "available": img_ok},
+            "reels": {"used": reel_used, "limit": reel_cap, "available": reel_ok},
+        },
+        "cloudinary_configured": bool(get_cloudinary_config_status().get("configured")),
+        "safeguards": {
+            "https_only": True,
+            "per_hop_ssrf_validation": True,
+            "preserves_tracking_params": True,
+            "zero_fabricated_tags": True,
+            "amazon_scraping_blocked": True,
+            "media_rights_required": True,
+            "cutout_requires_modification_permission": True,
+            "music_only_reels": True,
+            "no_auto_publish_approval": True,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Telegram V4 Command & Reply Handler
+# ---------------------------------------------------------------------------
+def _resolve_authorized_telegram_workspace(chat_id: str):
+    cleaned = (chat_id or "").strip()
+    if not cleaned:
+        return None
+    for ch in NotificationChannel.objects.filter(
+        channel_type=NotificationChannel.ChannelType.TELEGRAM,
+        is_enabled=True,
+    ).select_related("workspace"):
+        dest = (ch.destination_id or "").strip()
+        if dest and hmac.compare_digest(dest, cleaned):
+            return ch.workspace
+    return None
+
+
+def _resolve_telegram_actor_role(workspace, actor_user=None) -> str | None:
+    """Enforce active workspace membership and return role, or None if unauthorized."""
+    if actor_user is not None:
+        member = WorkspaceMember.objects.filter(
+            workspace=workspace, user=actor_user, is_active=True
+        ).first()
+        return member.role if member else None
+    # When invoked solely by verified Telegram chat_id (secret header checked at webhook),
+    # default to the workspace's active owner membership ONLY if one exists.
+    owner_member = (
+        WorkspaceMember.objects.filter(
+            workspace=workspace,
+            role=WorkspaceMember.Role.OWNER,
+            is_active=True,
+        )
+        .select_related("user")
+        .first()
+    )
+    return owner_member.role if owner_member else None
+
+
+def _has_min_role(role: str | None, min_role: str) -> bool:
+    if not role:
+        return False
+    return ROLE_RANK.get(role, 0) >= ROLE_RANK.get(min_role, 99)
+
+
+def _find_product_by_prefix(workspace, prefix: str) -> Product | None:
+    ref = (prefix or "").strip().lower()
+    if not _UUID_PREFIX_RE.match(ref):
+        return None
+    for p in Product.objects.filter(workspace=workspace):
+        if str(p.id).lower().startswith(ref):
+            return p
+    return None
+
+
+def handle_telegram_v4_command(
+    chat_id: str,
+    text: str,
+    *,
+    reply_to_text: str = "",
+    actor_user: User | None = None,
+    resolve_dns: bool = True,
+    http_get=None,
+) -> dict[str, Any]:
+    """Authenticate Telegram chat & role and execute V4 onboarding commands safely.
+
+    Supported commands:
+    - /addproduct <https-affiliate-url> [| <title>]  (editor+)
+    - /pending                                        (viewer+)
+    - /status [product-id-prefix]                     (viewer+)
+    - /approve <product-id-prefix> confirm            (owner/admin, explicit confirm required)
+    - /reject <product-id-prefix> [reason]            (owner/admin)
+    - /link <product-id-prefix> <https-affiliate-url> (editor+)
+    - Reply to a recommendation message with a bare https:// affiliate URL (editor+)
+    """
+    cleaned_chat = (chat_id or "").strip()
+    cleaned_text = (text or "").strip()
+    if not cleaned_chat or not cleaned_text:
+        return {"handled": False, "ok": False, "reply": ""}
+
+    workspace = _resolve_authorized_telegram_workspace(cleaned_chat)
+    if not workspace:
+        return {"handled": False, "ok": False, "error": "Unauthorized Telegram chat.", "reply": "Unauthorized chat."}
+
+    role = _resolve_telegram_actor_role(workspace, actor_user=actor_user)
+    if not role:
+        return {
+            "handled": True,
+            "ok": False,
+            "error": "No active workspace membership authorized for Telegram commands.",
+            "reply": "Unauthorized: active workspace membership required.",
+        }
+
+    # 1. Reply-to-recommendation affiliate URL intake
+    if reply_to_text and not cleaned_text.startswith("/"):
+        url_match = _URL_IN_TEXT_RE.search(cleaned_text)
+        if url_match:
+            if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+                return {"handled": True, "ok": False, "reply": "Insufficient role: editor or higher required."}
+            ref_match = re.search(r"(?:ID:\s*|/link\s+)([0-9a-f-]{6,36})", reply_to_text, re.IGNORECASE)
+            product_id = ""
+            if ref_match:
+                matched_p = _find_product_by_prefix(workspace, ref_match.group(1))
+                product_id = str(matched_p.id) if matched_p else ""
+            res = intake_affiliate_link_v4(
+                workspace,
+                url_match.group(0),
+                product_id=product_id,
+                actor=actor_user,
+                source="telegram_reply",
+                resolve_dns=resolve_dns,
+                http_get=http_get,
+                notify_telegram=False,
+            )
+            if not res.get("ok"):
+                return {"handled": True, "ok": False, "reply": f"Link rejected: {res.get('error')}"}
+            missing = res.get("verification", {}).get("missing_fields", [])
+            suffix = f"\nMissing: {', '.join(missing)}" if missing else "\nReady for approval."
+            return {
+                "handled": True,
+                "ok": True,
+                "command": "reply_link",
+                "product_id": res["product_id"],
+                "reply": f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}).{suffix}",
+            }
+
+    if not cleaned_text.startswith("/"):
+        return {"handled": False, "ok": False, "reply": ""}
+
+    tokens = cleaned_text.split()
+    cmd = tokens[0].split("@")[0].lower()
+
+    if cmd == "/pending":
+        pipeline = build_onboarding_pipeline_v4(workspace)
+        pending_items = [
+            it for it in pipeline["items"]
+            if it["stage"] not in ("published", "scheduled")
+        ][:10]
+        if not pending_items:
+            return {"handled": True, "ok": True, "command": "/pending", "reply": "No pending onboarding items."}
+        lines = [
+            f"- {it['short_id']} | {it['stage_label']} | {it['title'][:45]}"
+            for it in pending_items
+        ]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": "/pending",
+            "count": len(pending_items),
+            "reply": "Pending Product Onboarding:\n" + "\n".join(lines),
+        }
+
+    if cmd == "/status":
+        pipeline = build_onboarding_pipeline_v4(workspace)
+        if len(tokens) >= 2:
+            target = _find_product_by_prefix(workspace, tokens[1])
+            if not target:
+                return {"handled": True, "ok": False, "command": "/status", "reply": f"No product found matching '{tokens[1]}'."}
+            item = next((it for it in pipeline["items"] if it["id"] == str(target.id)), None)
+            if not item:
+                return {"handled": True, "ok": True, "command": "/status", "reply": f"{target.title[:60]} is rejected or archived."}
+            miss = ", ".join(item["missing_requirements"]) or "None"
+            return {
+                "handled": True,
+                "ok": True,
+                "command": "/status",
+                "product_id": item["id"],
+                "stage": item["stage"],
+                "reply": (
+                    f"{item['title'][:60]} ({item['short_id']})\n"
+                    f"Stage: {item['stage_label']} ({item['stage_index']}/10)\n"
+                    f"Missing: {miss}\nNext: {item['next_action']}"
+                ),
+            }
+        counts = pipeline["stage_counts"]
+        q = pipeline["quotas"]
+        summary = (
+            f"Onboarding Status ({pipeline['total_items']} items)\n"
+            f"Link Needed: {counts['affiliate_link_required']} | Verify: {counts['verification_required']} | Media: {counts['media_required']}\n"
+            f"Approval: {counts['product_approval_required']} | Ready: {counts['ready_for_content']} | Review: {counts['awaiting_content_approval']}\n"
+            f"Scheduled: {counts['scheduled']} | Published: {counts['published']}\n"
+            f"Today Quota — Images: {q['images']['used']}/{q['images']['limit']}, Reels: {q['reels']['used']}/{q['reels']['limit']}"
+        )
+        return {"handled": True, "ok": True, "command": "/status", "reply": summary}
+
+    if cmd in ("/addproduct", "/link"):
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        if cmd == "/link":
+            if len(tokens) < 3:
+                return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /link <product-id-prefix> <https-affiliate-url>"}
+            target = _find_product_by_prefix(workspace, tokens[1])
+            if not target:
+                return {"handled": True, "ok": False, "command": cmd, "reply": f"No product found matching '{tokens[1]}'."}
+            res = intake_affiliate_link_v4(
+                workspace,
+                tokens[2],
+                product_id=str(target.id),
+                actor=actor_user,
+                source="telegram_link",
+                resolve_dns=resolve_dns,
+                http_get=http_get,
+                notify_telegram=False,
+            )
+        else:
+            body = cleaned_text[len(tokens[0]):].strip()
+            if not body:
+                return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /addproduct <https-affiliate-url> [| <title>]"}
+            parts = [p.strip() for p in body.split("|", 1)]
+            url_part = parts[0]
+            title_part = parts[1] if len(parts) > 1 else ""
+            res = intake_affiliate_link_v4(
+                workspace,
+                url_part,
+                title=title_part,
+                actor=actor_user,
+                source="telegram_addproduct",
+                resolve_dns=resolve_dns,
+                http_get=http_get,
+                notify_telegram=False,
+            )
+        if not res.get("ok"):
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"Link rejected: {res.get('error')}"}
+        missing = res.get("verification", {}).get("missing_fields", [])
+        miss_txt = f"\nMissing: {', '.join(missing)}" if missing else "\nAll verification fields complete."
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "product_id": res["product_id"],
+            "reply": f"{'Created draft' if res['created_draft'] else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).{miss_txt}",
+        }
+
+    if cmd == "/approve":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required to approve."}
+        if len(tokens) < 3 or tokens[2].lower() != "confirm":
+            return {
+                "handled": True,
+                "ok": False,
+                "command": cmd,
+                "reply": "Explicit confirmation required: /approve <product-id-prefix> confirm",
+            }
+        target = _find_product_by_prefix(workspace, tokens[1])
+        if not target:
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"No product found matching '{tokens[1]}'."}
+        res = approve_product_for_content_v4(workspace, target, actor=actor_user, confirm=True, note="Approved via Telegram /approve confirm")
+        if not res.get("ok"):
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"Approval blocked: {res.get('error')}"}
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "product_id": str(target.id),
+            "reply": f"Approved '{target.title[:60]}' for content preparation (live publishing is NOT auto-approved).",
+        }
+
+    if cmd == "/reject":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required to reject."}
+        if len(tokens) < 2:
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /reject <product-id-prefix> [reason]"}
+        target = _find_product_by_prefix(workspace, tokens[1])
+        if not target:
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"No product found matching '{tokens[1]}'."}
+        reason = " ".join(tokens[2:]).strip() or "Rejected via Telegram /reject."
+        res = reject_product_v4(workspace, target, reason=reason, actor=actor_user)
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "product_id": str(target.id),
+            "reply": f"Rejected '{target.title[:60]}'. Reason: {reason}",
+        }
+
+    return {"handled": False, "ok": False, "reply": ""}
