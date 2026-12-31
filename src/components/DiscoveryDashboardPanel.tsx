@@ -16,6 +16,7 @@ import {
   Settings2,
   ShieldCheck,
   Trash2,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -29,6 +30,7 @@ import {
   runDiscoveryV2ResearchNow,
   submitDiscoveryV2AffiliateLink,
   submitDiscoveryV2UrlCandidate,
+  syncDiscoveryV2GoogleTrends,
   updateDiscoveryV2Config,
 } from '../lib/api';
 import { AppRoute, Product } from '../types';
@@ -88,8 +90,9 @@ function formatIst(iso?: string | null): string {
 }
 
 function statusTextTone(status: string): string {
-  if (status === 'ready' || status === 'connected') return 'text-emerald-600 dark:text-emerald-400';
-  if (status === 'unavailable' || status === 'not_configured') return 'text-amber-600 dark:text-amber-400';
+  if (status === 'ready' || status === 'connected' || status === 'healthy') return 'text-emerald-600 dark:text-emerald-400';
+  if (status === 'error') return 'text-rose-600 dark:text-rose-400';
+  if (status === 'unavailable' || status === 'not_configured' || status === 'stale' || status === 'not_synced') return 'text-amber-600 dark:text-amber-400';
   return 'text-slate-500 dark:text-slate-400';
 }
 
@@ -155,6 +158,23 @@ export function DiscoveryDashboardPanel({
         : `Research complete: ${r.analyzed_count ?? 0} checked, ${r.ready_count ?? 0} ready, ${r.affiliate_required_count ?? 0} awaiting affiliate link, ${r.media_required_flagged ?? 0} media required.`;
       setPanelMsg({ tone: 'ok', text: msg });
       onNotify?.(msg);
+    },
+    onError: (err: Error) => setPanelMsg({ tone: 'err', text: err.message }),
+  });
+
+  const trendsSyncMutation = useMutation({
+    mutationFn: (force: boolean) => syncDiscoveryV2GoogleTrends(apiBaseUrl!, liveWorkspaceId!, force),
+    onSuccess: (res) => {
+      invalidateAll();
+      if (!res.ok) {
+        setPanelMsg({ tone: 'err', text: res.error || 'Google Trends India RSS sync failed.' });
+        return;
+      }
+      const msg = res.cached
+        ? `Google Trends RSS cache is fresh (TTL ${res.health.cache_ttl_minutes} min).`
+        : `Google Trends India RSS synced: ${res.raw_items_count ?? 0} parsed, ${res.product_trends_count ?? 0} product trend(s), ${res.new_opportunities?.length ?? 0} new research opportunity(ies). Search interest only — not verified sales.`;
+      setPanelMsg({ tone: 'ok', text: msg });
+      onNotify?.('Google Trends RSS synced.');
     },
     onError: (err: Error) => setPanelMsg({ tone: 'err', text: err.message }),
   });
@@ -479,6 +499,132 @@ export function DiscoveryDashboardPanel({
         </div>
       )}
 
+      {/* Free Official Google Trends India RSS Health & Unmatched Research Opportunities */}
+      {data && (
+        <div className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <TrendingUp className="w-4 h-4 text-blue-500 shrink-0" />
+                <span>Google Trends India RSS</span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Status:{' '}
+                <span className={`font-medium capitalize ${statusTextTone(data.google_trends_health?.status ?? 'not_synced')}`}>
+                  {(data.google_trends_health?.status ?? 'not_synced').replace(/_/g, ' ')}
+                </span>
+                {' · '}
+                Last synced:{' '}
+                <span className="text-slate-700 dark:text-slate-200">
+                  {formatIst(data.google_trends_health?.last_success_at)}
+                </span>
+                {' · '}
+                Cache TTL: {data.google_trends_health?.cache_ttl_minutes ?? 90} min
+                {' · '}
+                Matched catalog: {data.google_trends_health?.matched_catalog_count ?? 0}
+                {' · '}
+                Research opportunities: {data.trend_opportunities?.length ?? 0}
+              </p>
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                Trending search interest only — NOT verified product sales. Unmatched keywords require a real product URL, manual affiliate link, verified identity, and authorized media before content generation.
+              </p>
+              {data.google_trends_health?.last_error && (
+                <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                  Last error: {data.google_trends_health.last_error}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => trendsSyncMutation.mutate(true)}
+              disabled={trendsSyncMutation.isPending}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap self-start lg:self-auto"
+            >
+              {trendsSyncMutation.isPending ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              Sync Google Trends
+            </button>
+          </div>
+
+          {data.trend_opportunities && data.trend_opportunities.length > 0 ? (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/70 border-t border-slate-100 dark:border-slate-800/70">
+              {data.trend_opportunities.slice(0, 8).map((opp) => {
+                const amazonHref = safeHref(opp.amazon_search_url);
+                const sourceHref = safeHref(opp.source_url);
+                return (
+                  <div
+                    key={opp.opportunity_id}
+                    className="py-3 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {opp.query}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        {opp.category_v2_label || 'Uncategorized'}
+                        {' · '}
+                        Search interest: {opp.approx_traffic_label || 'range unavailable'} (not sales)
+                        {' · '}
+                        {formatIst(opp.published_at)}
+                      </p>
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        Research opportunity only · Manual affiliate link, verified identity &amp; authorized media required — content generation blocked.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      {amazonHref && (
+                        <a
+                          href={amazonHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-blue-600 dark:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          Amazon Search
+                        </a>
+                      )}
+                      {sourceHref && (
+                        <a
+                          href={sourceHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          Source
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUrlForm((prev) => ({
+                            ...prev,
+                            title: opp.query,
+                            description: `Researched from Google Trends RSS (India) search interest signal (${opp.approx_traffic_label || 'traffic range unavailable'}).`,
+                          }));
+                          setAddUrlOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 whitespace-nowrap"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Add Product URL
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800/70 pt-3">
+              No unmatched Google Trends research opportunities recorded yet. Sync the feed or wait for the next 06:00 / 12:00 / 18:00 IST run.
+            </p>
+          )}
+        </div>
+      )}
+
       {/* Status Tabs + Category Filter */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -601,6 +747,16 @@ export function DiscoveryDashboardPanel({
                 <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   {item.opportunity.recommendation_reason}
                 </p>
+
+                {item.trend_evidence && (
+                  <p className="text-[11px] text-blue-700 dark:text-blue-300 leading-snug">
+                    Search interest match: &ldquo;{item.trend_evidence.query}&rdquo;
+                    {item.trend_evidence.approx_traffic_label
+                      ? ` (${item.trend_evidence.approx_traffic_label})`
+                      : ''}
+                    {' · '}Google Trends RSS (India) — search interest only, not verified sales.
+                  </p>
+                )}
 
                 {(item.is_duplicate || item.recently_promoted || item.rejected_reason || !item.media_check.ready_for_content) && (
                   <div className="text-[11px] text-amber-700 dark:text-amber-300 space-y-0.5">

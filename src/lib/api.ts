@@ -1609,6 +1609,16 @@ export interface DiscoveryV2ProductCard {
   image_url: string | null;
   media_check: DiscoveryV2MediaCheck;
   opportunity: DiscoveryV2Opportunity;
+  trend_evidence?: {
+    query: string;
+    category_v2?: string;
+    published_at?: string;
+    approx_traffic_label?: string | null;
+    source_url?: string;
+    source_name?: string;
+    evidence_type: 'trending_search_interest';
+    sales_verified: false;
+  } | null;
   is_duplicate: boolean;
   recently_promoted: boolean;
   rejected_reason: string | null;
@@ -1638,6 +1648,46 @@ export interface DiscoveryV2Config {
   weights: Record<string, number>;
 }
 
+export interface GoogleTrendsFeedHealth {
+  source_id: string;
+  source_name: string;
+  source_url: string;
+  status: 'healthy' | 'stale' | 'error' | 'not_synced';
+  healthy: boolean;
+  cache_fresh: boolean;
+  cache_ttl_minutes: number;
+  last_fetched_at: string | null;
+  last_success_at: string | null;
+  last_error: string | null;
+  raw_items_count: number;
+  product_trends_count: number;
+  matched_catalog_count: number;
+  new_opportunities_count: number;
+  metric_note: string;
+}
+
+export interface GoogleTrendsOpportunity {
+  opportunity_id: string;
+  query: string;
+  category_v2: string | null;
+  category_v2_label: string | null;
+  matched_keywords: string[];
+  published_at: string;
+  detected_at: string;
+  approx_traffic_label: string | null;
+  source_name: string;
+  source_url: string;
+  amazon_search_url: string;
+  evidence_type: 'trending_search_interest';
+  sales_verified: false;
+  status: 'research_opportunity';
+  asin: null;
+  affiliate_link_required: boolean;
+  identity_verified: boolean;
+  media_verified: boolean;
+  content_generation_blocked: boolean;
+}
+
 export interface DiscoveryV2OverviewResponse {
   workspace_id: string;
   version: string;
@@ -1654,6 +1704,8 @@ export interface DiscoveryV2OverviewResponse {
   };
   telegram: TelegramIntegrationStatus;
   sources: DiscoveryV2Source[];
+  google_trends_health?: GoogleTrendsFeedHealth;
+  trend_opportunities?: GoogleTrendsOpportunity[];
   bucket_counts: {
     all: number;
     affiliate_link_required: number;
@@ -1781,6 +1833,28 @@ export function requestDiscoveryV2AffiliateLink(
   );
 }
 
+export function syncDiscoveryV2GoogleTrends(
+  baseUrl: string,
+  workspaceId: string,
+  force = false
+): Promise<{
+  ok: boolean;
+  cached?: boolean;
+  error?: string;
+  health: GoogleTrendsFeedHealth;
+  raw_items_count?: number;
+  product_trends_count?: number;
+  matched_trends?: Array<{ query: string; matched_product_ids: string[] }>;
+  new_opportunities?: GoogleTrendsOpportunity[];
+  trend_opportunities?: GoogleTrendsOpportunity[];
+  telegram_sent?: number;
+}> {
+  return apiRequest(baseUrl, '/commerce/discovery/v2/google-trends/sync/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, force }),
+  });
+}
+
 export function rejectDiscoveryV2Product(
   baseUrl: string,
   workspaceId: string,
@@ -1797,5 +1871,3 @@ export function rejectDiscoveryV2Product(
     }
   );
 }
-
-

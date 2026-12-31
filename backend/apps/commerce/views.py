@@ -1054,3 +1054,35 @@ class DiscoveryV2TelegramWebhookView(APIView):
         result = process_telegram_link_command(chat_id, text)
         return Response({"ok": True, **result})
 
+
+class DiscoveryV2GoogleTrendsSyncView(APIView):
+    """Sync the free official Google Trends India RSS feed for a workspace (editor+)."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .google_trends_rss import (
+            list_workspace_trend_opportunities,
+            sync_google_trends_for_workspace,
+        )
+
+        workspace, err = _resolve_member_workspace(
+            request, request.data.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        force = bool(request.data.get("force", False))
+        result = sync_google_trends_for_workspace(
+            workspace,
+            slot_label="manual",
+            source="dashboard_trends_sync",
+            actor=request.user,
+            force=force,
+            send_telegram=True,
+        )
+        return Response(
+            {
+                **result,
+                "trend_opportunities": list_workspace_trend_opportunities(workspace),
+            }
+        )

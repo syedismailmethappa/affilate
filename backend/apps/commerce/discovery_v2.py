@@ -352,6 +352,31 @@ def get_discovery_v2_sources(workspace) -> list[dict[str, Any]]:
     catalog_count = Product.objects.filter(workspace=workspace).count()
     approved_count = Product.objects.filter(workspace=workspace, status=Product.Status.APPROVED).count()
 
+    from apps.commerce.google_trends_rss import get_google_trends_feed_health
+
+    trends_health = get_google_trends_feed_health(workspace)
+    trends_status = trends_health["status"]
+    if trends_status == "healthy":
+        trends_detail = (
+            f"Official India RSS healthy ({trends_health['product_trends_count']} product trend(s), "
+            f"{trends_health['matched_catalog_count']} catalog match(es)). Trending search interest only — NOT verified product sales."
+        )
+    elif trends_status == "stale":
+        trends_detail = (
+            f"Cache stale — last synced {trends_health['last_success_at']}. "
+            "Reports trending search interest only — NOT verified product sales."
+        )
+    elif trends_status == "error":
+        trends_detail = (
+            f"Last RSS fetch failed: {trends_health['last_error'] or 'unknown error'}. "
+            "Trending search interest only — NOT verified product sales."
+        )
+    else:
+        trends_detail = (
+            "Official Google Trends India RSS ready to sync (06:00, 12:00, 18:00 IST). "
+            "Reports trending search interest only — NOT verified product sales."
+        )
+
     return [
         {
             "id": "amazon_authorized_api",
@@ -390,11 +415,11 @@ def get_discovery_v2_sources(workspace) -> list[dict[str, Any]]:
         },
         {
             "id": "official_trend_sources",
-            "name": "Permitted Official Trend Data",
-            "status": "unavailable",
-            "available": False,
-            "item_count": 0,
-            "detail": "Unavailable without an authorized free trend feed — demand and trend growth scores are marked unavailable rather than fabricated.",
+            "name": "Google Trends RSS (India)",
+            "status": trends_status,
+            "available": bool(trends_health["healthy"]),
+            "item_count": int(trends_health["product_trends_count"]),
+            "detail": trends_detail,
             "scraping_allowed": False,
         },
         {
@@ -731,6 +756,7 @@ def compute_trend_opportunity_score_v2(
     media_check: dict[str, Any] | None = None,
     has_active_link: bool = False,
     preferred_categories: list[str] | None = None,
+    trend_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure, transparent 0–100 opportunity scorer.
 
@@ -770,8 +796,28 @@ def compute_trend_opportunity_score_v2(
             "detail": "Unavailable — no authorized external demand feed connected and zero verified clicks recorded yet.",
         }
 
-    # 2. Trend growth (20%) — only verified if multi-point history / external trend evidence exists
-    if price_history_count >= 2:
+    # 2. Trend growth (20%) — matched Google Trends India RSS search interest OR verified multi-point price history
+    if trend_evidence and trend_evidence.get("query"):
+        traffic_txt = trend_evidence.get("approx_traffic_label") or "traffic range not provided"
+        growth_raw = 60  # Modest capped score because RSS reports search interest only, NOT verified sales.
+        growth_ev = {
+            "weight": TREND_SCORE_WEIGHTS["trend_growth"],
+            "status": "available",
+            "score": growth_raw,
+            "weighted_points": round(growth_raw * TREND_SCORE_WEIGHTS["trend_growth"] / 100, 1),
+            "source": "google_trends_rss_in",
+            "evidence_type": "trending_search_interest",
+            "sales_verified": False,
+            "query": trend_evidence.get("query"),
+            "published_at": trend_evidence.get("published_at"),
+            "approx_traffic_label": trend_evidence.get("approx_traffic_label"),
+            "source_url": trend_evidence.get("source_url"),
+            "detail": (
+                f"Google Trends RSS (India) query '{trend_evidence.get('query')}' ({traffic_txt}). "
+                "Trending search interest only — NOT verified product sales."
+            ),
+        }
+    elif price_history_count >= 2:
         # Compare verified history entries honestly (no fabricated popularity spike)
         history = list(product.price_history.all()) if hasattr(product, "price_history") else []
         if len(history) >= 2 and history[0].price and history[-1].price and history[-1].price > 0:
@@ -797,7 +843,7 @@ def compute_trend_opportunity_score_v2(
                 "score": None,
                 "weighted_points": None,
                 "source": "official_trend_sources",
-                "detail": "Unavailable — no authorized trend growth feed connected.",
+                "detail": "Unavailable — no matching Google Trends RSS entry or verified price trend.",
             }
     else:
         growth_ev = {
@@ -806,7 +852,7 @@ def compute_trend_opportunity_score_v2(
             "score": None,
             "weighted_points": None,
             "source": "official_trend_sources",
-            "detail": "Unavailable — no authorized trend growth feed connected (single snapshot only).",
+            "detail": "Unavailable — no matching Google Trends RSS entry (single snapshot only).",
         }
 
     # 3. Audience relevance (15%) — verified from workspace enabled/preferred categories
@@ -1033,9 +1079,22 @@ def build_discovery_v2_overview(
     status_filter: str = "",
 ) -> dict[str, Any]:
     """Assemble full live Django Discovery V2 overview (zero preview fixtures)."""
+    from apps.commerce.google_trends_rss import (
+        get_google_trends_feed_health,
+        get_workspace_trend_evidence_map,
+        list_workspace_trend_opportunities,
+    )
+
     config = get_workspace_discovery_v2_config(workspace)
     state = _load_workspace_v2_state(workspace)
     dedup_cutoff = timezone.now() - timedelta(days=int(config["dedup_content_window_days"]))
+    trend_map = get_workspace_trend_evidence_map(workspace)
+    trends_health = get_google_trends_feed_health(workspace)
+    trend_opportunities = list_workspace_trend_opportunities(workspace)
+    if category_slug and category_slug != "all":
+        trend_opportunities = [
+            opp for opp in trend_opportunities if opp.get("category_v2") == category_slug
+        ]
 
     products = list(
         Product.objects.filter(workspace=workspace)
@@ -1101,6 +1160,7 @@ def build_discovery_v2_overview(
         convs = conversions_by_product.get(pid, 0)
         price_count = len(list(p.price_history.all()))
 
+        trend_ev = trend_map.get(pid)
         scoring = compute_trend_opportunity_score_v2(
             p,
             config,
@@ -1113,6 +1173,7 @@ def build_discovery_v2_overview(
             media_check=media_check,
             has_active_link=bool(link),
             preferred_categories=preferred_cats,
+            trend_evidence=trend_ev,
         )
         bucket = classify_product_bucket(
             p,
@@ -1155,6 +1216,7 @@ def build_discovery_v2_overview(
                 "image_url": media_check.get("image_url"),
                 "media_check": media_check,
                 "opportunity": scoring,
+                "trend_evidence": trend_ev,
                 "is_duplicate": is_dup,
                 "recently_promoted": recent_used,
                 "rejected_reason": rej_info["reason"] if rej_info else None,
@@ -1177,6 +1239,8 @@ def build_discovery_v2_overview(
             workspace=workspace,
             action__in=[
                 "product.discovery_v2.run",
+                "product.discovery_v2.trends_rss_sync",
+                "product.discovery_v2.trend_opportunity",
                 "product.discovery.run",
                 "product.csv_imported",
                 "product.affiliate_link_submitted",
@@ -1218,6 +1282,8 @@ def build_discovery_v2_overview(
         },
         "telegram": get_telegram_workspace_status(workspace),
         "sources": sources,
+        "google_trends_health": trends_health,
+        "trend_opportunities": trend_opportunities,
         "bucket_counts": bucket_counts,
         "products": cards,
         "duplicate_count": sum(g["count"] - 1 for g in duplicate_groups),
@@ -1250,6 +1316,7 @@ def build_discovery_v2_overview(
             "media_rights_required_for_reels": True,
             "no_auto_approval": True,
             "strict_free_mode": True,
+            "google_trends_search_interest_only": True,
         },
     }
 
@@ -1555,12 +1622,52 @@ def run_product_research_v2(
             continue
         ready_count += 1
 
+    # Refresh official Google Trends India RSS inside existing 06:00 / 12:00 / 18:00 IST slots (cached).
+    google_trends_summary: dict[str, Any]
+    try:
+        from apps.commerce.google_trends_rss import sync_google_trends_for_workspace
+
+        trends_res = sync_google_trends_for_workspace(
+            workspace,
+            slot_label=slot_label,
+            source=source,
+            actor=actor,
+            force=bool(slot_label == "manual" and force),
+            send_telegram=True,
+        )
+        google_trends_summary = {
+            "ok": bool(trends_res.get("ok")),
+            "cached": bool(trends_res.get("cached")),
+            "raw_items_count": int(trends_res.get("raw_items_count") or 0),
+            "product_trends_count": int(trends_res.get("product_trends_count") or 0),
+            "matched_catalog_count": len(trends_res.get("matched_trends") or []),
+            "new_opportunities_count": len(trends_res.get("new_opportunities") or []),
+            "telegram_sent": int(trends_res.get("telegram_sent") or 0),
+            "error": trends_res.get("error"),
+            "evidence_type": "trending_search_interest",
+            "sales_verified": False,
+        }
+    except Exception as exc:
+        google_trends_summary = {
+            "ok": False,
+            "cached": False,
+            "raw_items_count": 0,
+            "product_trends_count": 0,
+            "matched_catalog_count": 0,
+            "new_opportunities_count": 0,
+            "telegram_sent": 0,
+            "error": str(exc)[:200],
+            "evidence_type": "trending_search_interest",
+            "sales_verified": False,
+        }
+
     duplicate_groups = find_workspace_duplicate_groups(products)
     summary_text = (
         f"Discovery V2 ({slot_label} IST via {source}): {len(products)} analyzed, "
         f"{ready_count} ready for content, {affiliate_required_count} need affiliate link, "
         f"{media_required_flagged} need media, {exclusions['expired_excluded']} expired / "
-        f"{exclusions['unavailable_excluded']} unavailable excluded."
+        f"{exclusions['unavailable_excluded']} unavailable excluded; "
+        f"Google Trends RSS: {google_trends_summary['new_opportunities_count']} new research opp(s)."
     )
     AuditLog.objects.create(
         workspace=workspace,
@@ -1579,6 +1686,7 @@ def run_product_research_v2(
             "media_required_flagged": media_required_flagged,
             "link_requests_sent": link_requests_sent,
             "duplicate_groups": len(duplicate_groups),
+            "google_trends": google_trends_summary,
             **exclusions,
         },
     )
@@ -1591,6 +1699,7 @@ def run_product_research_v2(
         "affiliate_required_count": affiliate_required_count,
         "media_required_flagged": media_required_flagged,
         "link_requests_sent": link_requests_sent,
+        "google_trends": google_trends_summary,
         "exclusions": exclusions,
         "duplicate_groups": duplicate_groups,
         "next_research_at_ist": compute_next_research_slot_ist(config["research_slots_ist"]),
