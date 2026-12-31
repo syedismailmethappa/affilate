@@ -2307,6 +2307,63 @@ export interface AutopilotV6Config {
   };
 }
 
+export type AutopilotV6SchedulingOutcomeKey =
+  | 'automatically_scheduled'
+  | 'daily_quota_reached'
+  | 'product_already_scheduled_for_day'
+  | 'deferred_to_next_eligible_date'
+  | 'quality_validation_blocked'
+  | 'recovery_failed';
+
+export interface AutopilotV6CreativeDiagnostic {
+  asset_id: string;
+  product_id: string | null;
+  product_title: string;
+  content_kind: 'image' | 'reel' | string;
+  storage_url?: string;
+  width?: number | null;
+  height?: number | null;
+  duration_seconds?: number | null;
+  created_at?: string | null;
+  outcome: AutopilotV6SchedulingOutcomeKey;
+  outcome_label: string;
+  reason: string;
+  quality_gate_passed?: boolean;
+  quality_errors?: string[];
+  candidate_next_date_ist?: string | null;
+  candidate_next_time_ist?: string | null;
+  scheduled_post_id?: string | null;
+  date_ist?: string | null;
+  time_ist?: string | null;
+}
+
+export interface AutopilotV6RecoverySummary {
+  workspace_id?: string;
+  worker_id?: string;
+  ran_at?: string;
+  summary?: string;
+  skipped?: boolean;
+  evaluated_count: number;
+  attached_posts: number;
+  validated_count: number;
+  scheduled_count: number;
+  deferred_count: number;
+  blocked_count: number;
+  failed_count: number;
+  reason_counts: Record<AutopilotV6SchedulingOutcomeKey, number>;
+  outcome_labels?: Record<AutopilotV6SchedulingOutcomeKey, string>;
+  creatives: AutopilotV6CreativeDiagnostic[];
+}
+
+export interface AutopilotV6SchedulingDiagnostics {
+  search_window_days_ist: number;
+  unscheduled_creatives_count: number;
+  unscheduled_creatives: AutopilotV6CreativeDiagnostic[];
+  reason_counts: Record<AutopilotV6SchedulingOutcomeKey, number>;
+  outcome_labels: Record<AutopilotV6SchedulingOutcomeKey, string>;
+  last_recovery: AutopilotV6RecoverySummary | null;
+}
+
 export interface AutopilotV6StatusResponse {
   workspace_id: string;
   version: string;
@@ -2323,8 +2380,11 @@ export interface AutopilotV6StatusResponse {
     heartbeat: {
       healthy: boolean;
       last_tick_at: string | null;
+      last_tick_ist?: string | null;
+      age_seconds?: number | null;
       worker_id: string | null;
-      summary: Record<string, unknown>;
+      tick_count?: number;
+      summary?: Record<string, unknown>;
     };
   };
   metrics: {
@@ -2338,7 +2398,9 @@ export interface AutopilotV6StatusResponse {
     dry_run_simulations_today: number;
     auto_skipped_count: number;
     active_errors_count: number;
+    unscheduled_creatives_count?: number;
   };
+  scheduling_diagnostics?: AutopilotV6SchedulingDiagnostics;
   auto_skipped_products: Array<{
     product_id: string;
     product_title: string;
@@ -2401,6 +2463,7 @@ export function runAutopilotV6Cycle(
   baseUrl: string,
   workspaceId: string
 ): Promise<{
+  recovery?: AutopilotV6RecoverySummary;
   today: Record<string, unknown>;
   tomorrow: Record<string, unknown>;
   status: AutopilotV6StatusResponse;

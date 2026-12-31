@@ -21,10 +21,19 @@ from apps.automation.autopilot_v6 import (
     ACTION_V6_PRODUCT_AUTO_VALIDATED,
     ACTION_V6_QUALITY_GATE_FAILED,
     ACTION_V6_QUALITY_GATE_PASSED,
+    ACTION_V6_RECOVERY_EXECUTED,
     LIVE_AUTH_CONFIRM_PHRASE,
+    OUTCOME_AUTOMATICALLY_SCHEDULED,
+    OUTCOME_DAILY_QUOTA_REACHED,
+    OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE,
+    OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY,
+    OUTCOME_QUALITY_VALIDATION_BLOCKED,
+    OUTCOME_RECOVERY_FAILED,
+    SCHEDULING_OUTCOME_LABELS,
     acquire_authorized_product_media_v6,
     authorize_autopilot_live_v6,
     check_autopilot_live_publish_gate,
+    diagnose_unscheduled_completed_creatives_v6,
     evaluate_content_quality_gate_v6,
     get_autopilot_v6_status,
     recover_and_schedule_autopilot_v6_creatives,
@@ -1287,5 +1296,399 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
     manual_post.refresh_from_db()
     assert manual_post.status == ScheduledPost.Status.SKIPPED
     assert PublishedPost.objects.filter(scheduled_post=manual_post).count() == 0
+
+
+def test_scheduling_diagnostics_seven_day_search_and_skipped_slot_reuse(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    morning_ist = timezone.now().astimezone(IST).replace(hour=6, minute=0, second=0, microsecond=0)
+    today_ist = morning_ist.date()
+    tomorrow_ist = today_ist + timedelta(days=1)
+    day2_ist = today_ist + timedelta(days=2)
+
+    realme_prod = _create_verified_product(ws, net, asin="B09REALME6")
+    realme_prod.title = "realme Buds Air 6 Pro Wireless Earbuds"
+    realme_prod.status = Product.Status.APPROVED
+    realme_prod.verified_at = morning_ist
+    realme_prod.save(update_fields=["title", "status", "verified_at"])
+
+    draft = ContentDraft.objects.create(
+        workspace=ws,
+        product=realme_prod,
+        language="en",
+        short_caption="realme Buds Air 6 Pro music-only Reel.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True, "approval_basis": "autopilot_v6_policy"},
+    )
+    realme_reel = MediaAsset.objects.create(
+        workspace=ws,
+        product=realme_prod,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/realme_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    # Today (day 0): product already has an active Image scheduled (non-repetition blocks Reel today)
+    img_slot = ws.publishing_slots.filter(content_kind="image").order_by("time_ist").first()
+    assert img_slot is not None
+    ScheduledPost.objects.create(
+        workspace=ws,
+        product=realme_prod,
+        slot=img_slot,
+        channel="instagram",
+        content_kind="image",
+        scheduled_for=datetime.combine(today_ist, img_slot.time_ist, tzinfo=IST),
+        prepare_after=datetime.combine(today_ist, img_slot.time_ist, tzinfo=IST) - timedelta(minutes=30),
+        status=ScheduledPost.Status.PLANNED,
+        is_dry_run=True,
+        idempotency_key=f"campaign:{ws.id}:{today_ist.isoformat()}:{img_slot.id}",
+    )
+
+    # Tomorrow (day 1): Reel daily quota (2/2) is completely full with other products
+    reel_slots = list(ws.publishing_slots.filter(content_kind="reel").order_by("time_ist"))
+    assert len(reel_slots) >= 2
+    for idx, rslot in enumerate(reel_slots[:2]):
+        filler = _create_verified_product(ws, net, asin=f"B09FILL7D{idx}")
+        r_dt = datetime.combine(tomorrow_ist, rslot.time_ist, tzinfo=IST)
+        ScheduledPost.objects.create(
+            workspace=ws,
+            product=filler,
+            slot=rslot,
+            channel="instagram",
+            content_kind="reel",
+            scheduled_for=r_dt,
+            prepare_after=r_dt - timedelta(minutes=30),
+            status=ScheduledPost.Status.PLANNED,
+            is_dry_run=True,
+            idempotency_key=f"campaign:{ws.id}:{tomorrow_ist.isoformat()}:{rslot.id}",
+        )
+
+    # Day +2 first Reel slot previously SKIPPED -> must still be reusable without idempotency_key collision
+    first_reel_slot = reel_slots[0]
+    day2_dt = datetime.combine(day2_ist, first_reel_slot.time_ist, tzinfo=IST)
+    ScheduledPost.objects.create(
+        workspace=ws,
+        product=realme_prod,
+        slot=first_reel_slot,
+        channel="instagram",
+        content_kind="reel",
+        scheduled_for=day2_dt,
+        prepare_after=day2_dt - timedelta(minutes=30),
+        status=ScheduledPost.Status.SKIPPED,
+        skip_reason="Cancelled earlier slot",
+        is_dry_run=True,
+        idempotency_key=f"campaign:{ws.id}:{day2_ist.isoformat()}:{first_reel_slot.id}",
+    )
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        diag = diagnose_unscheduled_completed_creatives_v6(ws)
+    assert diag["unscheduled_creatives_count"] == 1
+    assert diag["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+    item = diag["unscheduled_creatives"][0]
+    assert item["outcome"] == OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+    assert item["outcome_label"] == "Deferred to next eligible date"
+    assert item["candidate_next_date_ist"] == day2_ist.isoformat()
+
+    vp_before = VideoProject.objects.filter(workspace=ws).count()
+    jobs_before = AutomationJob.objects.filter(workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO).count()
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-7day-recovery")
+
+    assert rec["scheduled_count"] == 1
+    assert rec["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+    scheduled = ScheduledPost.objects.filter(
+        workspace=ws,
+        product=realme_prod,
+        media_asset=realme_reel,
+    ).exclude(status=ScheduledPost.Status.SKIPPED).first()
+    assert scheduled is not None
+    assert scheduled.scheduled_for.astimezone(IST).date() == day2_ist
+    assert scheduled.is_dry_run is True
+    assert VideoProject.objects.filter(workspace=ws).count() == vp_before
+    assert AutomationJob.objects.filter(workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO).count() == jobs_before
+
+    rec_log = AuditLog.objects.filter(workspace=ws, action=ACTION_V6_RECOVERY_EXECUTED).order_by("-created_at").first()
+    assert rec_log is not None
+    assert rec_log.metadata["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+
+
+def test_all_six_scheduling_outcomes_diagnostics_and_api_payload(autopilot_ctx):
+    ws = autopilot_ctx["ws"]
+    owner = autopilot_ctx["owner"]
+    net = autopilot_ctx["net"]
+    save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+
+    morning_ist = timezone.now().astimezone(IST).replace(hour=6, minute=0, second=0, microsecond=0)
+    today_ist = morning_ist.date()
+
+    # Exact canonical labels check
+    assert SCHEDULING_OUTCOME_LABELS == {
+        OUTCOME_AUTOMATICALLY_SCHEDULED: "Automatically scheduled",
+        OUTCOME_DAILY_QUOTA_REACHED: "Daily quota reached",
+        OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY: "Product already scheduled for that day",
+        OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE: "Deferred to next eligible date",
+        OUTCOME_QUALITY_VALIDATION_BLOCKED: "Quality validation blocked",
+        OUTCOME_RECOVERY_FAILED: "Recovery failed",
+    }
+
+    # 1. Automatically scheduled (open Today image slot)
+    p_auto = _create_verified_product(ws, net, asin="B09OUTCM01")
+    p_auto.status = Product.Status.APPROVED
+    p_auto.verified_at = morning_ist
+    p_auto.save(update_fields=["status", "verified_at"])
+    ContentDraft.objects.create(
+        workspace=ws,
+        product=p_auto,
+        language="en",
+        short_caption="Ready image caption.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    MediaAsset.objects.create(
+        workspace=ws,
+        product=p_auto,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/auto_img.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+        codec_info={"fallback_text_only": False},
+    )
+
+    # 2. Deferred to next eligible date (Today reel slots full -> scheduled for Tomorrow)
+    reel_slots = list(ws.publishing_slots.filter(content_kind="reel").order_by("time_ist"))
+    for idx, rslot in enumerate(reel_slots[:2]):
+        filler = _create_verified_product(ws, net, asin=f"B09TDYF{idx}9")
+        r_dt = datetime.combine(today_ist, rslot.time_ist, tzinfo=IST)
+        ScheduledPost.objects.create(
+            workspace=ws,
+            product=filler,
+            slot=rslot,
+            channel="instagram",
+            content_kind="reel",
+            scheduled_for=r_dt,
+            prepare_after=r_dt - timedelta(minutes=30),
+            status=ScheduledPost.Status.PLANNED,
+            is_dry_run=True,
+            idempotency_key=f"campaign:{ws.id}:{today_ist.isoformat()}:{rslot.id}",
+        )
+    p_def = _create_verified_product(ws, net, asin="B09OUTCM02")
+    p_def.status = Product.Status.APPROVED
+    p_def.verified_at = morning_ist
+    p_def.save(update_fields=["status", "verified_at"])
+    ContentDraft.objects.create(
+        workspace=ws,
+        product=p_def,
+        language="en",
+        short_caption="Deferred reel caption.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    MediaAsset.objects.create(
+        workspace=ws,
+        product=p_def,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/def_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+
+    # 3. Product already scheduled for that day (active image post already queued for this product)
+    p_dup = _create_verified_product(ws, net, asin="B09OUTCM03")
+    p_dup.status = Product.Status.APPROVED
+    p_dup.verified_at = morning_ist
+    p_dup.save(update_fields=["status", "verified_at"])
+    ContentDraft.objects.create(
+        workspace=ws,
+        product=p_dup,
+        language="en",
+        short_caption="Duplicate product caption.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    existing_img_asset = MediaAsset.objects.create(
+        workspace=ws,
+        product=p_dup,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/dup_existing.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+    )
+    img_slot_dup = ws.publishing_slots.filter(content_kind="image").order_by("time_ist").last()
+    dup_dt = datetime.combine(today_ist + timedelta(days=1), img_slot_dup.time_ist, tzinfo=IST)
+    ScheduledPost.objects.create(
+        workspace=ws,
+        product=p_dup,
+        media_asset=existing_img_asset,
+        slot=img_slot_dup,
+        channel="instagram",
+        content_kind="image",
+        scheduled_for=dup_dt,
+        prepare_after=dup_dt - timedelta(minutes=30),
+        status=ScheduledPost.Status.PLANNED,
+        is_dry_run=True,
+        idempotency_key=f"campaign:{ws.id}:{(today_ist + timedelta(days=1)).isoformat()}:{img_slot_dup.id}",
+    )
+    MediaAsset.objects.create(
+        workspace=ws,
+        product=p_dup,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/dup_extra.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+    )
+
+    # 4. Quality validation blocked (Reel missing music metadata)
+    p_qblk = _create_verified_product(ws, net, asin="B09OUTCM04")
+    p_qblk.status = Product.Status.APPROVED
+    p_qblk.verified_at = morning_ist
+    p_qblk.save(update_fields=["status", "verified_at"])
+    ContentDraft.objects.create(
+        workspace=ws,
+        product=p_qblk,
+        language="en",
+        short_caption="Quality blocked caption.",
+        affiliate_disclosure=ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    MediaAsset.objects.create(
+        workspace=ws,
+        product=p_qblk,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/qblk_reel.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True},
+    )
+
+    # 5. Recovery failed (completed asset with missing ContentDraft)
+    p_fail = _create_verified_product(ws, net, asin="B09OUTCM05")
+    p_fail.status = Product.Status.APPROVED
+    p_fail.verified_at = morning_ist
+    p_fail.save(update_fields=["status", "verified_at"])
+    MediaAsset.objects.create(
+        workspace=ws,
+        product=p_fail,
+        asset_type=MediaAsset.AssetType.IMAGE,
+        storage_url="https://res.cloudinary.com/demo/image/upload/v1/missing_draft.png",
+        width=1080,
+        height=1080,
+        used_text_only_fallback=False,
+    )
+
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        rec = recover_and_schedule_autopilot_v6_creatives(ws, worker_id="test-all-outcomes")
+
+    assert rec["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
+    assert rec["reason_counts"][OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE] == 1
+    assert rec["reason_counts"][OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] == 1
+    assert rec["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
+    assert rec["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
+
+    # 6. Daily quota reached across all 7 IST calendar days (isolated workspace check)
+    quota_ws = Workspace.objects.create(
+        name="Quota Full V6 WS",
+        slug="quota-full-v6-ws",
+        owner=owner,
+        automation_enabled=True,
+        global_pause=False,
+        max_images_per_day=6,
+        max_reels_per_day=2,
+    )
+    WorkspaceMember.objects.create(workspace=quota_ws, user=owner, role=WorkspaceMember.Role.OWNER, is_active=True)
+    seed_default_schedule(quota_ws)
+    save_autopilot_v6_config(quota_ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
+    q_slots = list(quota_ws.publishing_slots.filter(content_kind="reel").order_by("time_ist"))[:2]
+    for offset in range(7):
+        d = today_ist + timedelta(days=offset)
+        for s_idx, qslot in enumerate(q_slots):
+            fp = _create_verified_product(quota_ws, net, asin=f"B09QF{offset:02d}{s_idx:02d}X")
+            dt = datetime.combine(d, qslot.time_ist, tzinfo=IST)
+            ScheduledPost.objects.create(
+                workspace=quota_ws,
+                product=fp,
+                slot=qslot,
+                channel="instagram",
+                content_kind="reel",
+                scheduled_for=dt,
+                prepare_after=dt - timedelta(minutes=30),
+                status=ScheduledPost.Status.PLANNED,
+                is_dry_run=True,
+                idempotency_key=f"campaign:{quota_ws.id}:{d.isoformat()}:{qslot.id}",
+            )
+    p_quota = _create_verified_product(quota_ws, net, asin="B09OUTCM06")
+    p_quota.status = Product.Status.APPROVED
+    p_quota.verified_at = morning_ist
+    p_quota.save(update_fields=["status", "verified_at"])
+    ContentDraft.objects.create(
+        workspace=quota_ws,
+        product=p_quota,
+        language="en",
+        short_caption="7-day quota full caption.",
+        affiliate_disclosure=quota_ws.affiliate_disclosure_en,
+        script_validation_passed=True,
+        approval_status=ContentDraft.ApprovalStatus.AWAITING_REVIEW,
+        advantages_limitations={"autopilot_v6": True},
+    )
+    MediaAsset.objects.create(
+        workspace=quota_ws,
+        product=p_quota,
+        asset_type=MediaAsset.AssetType.VIDEO,
+        storage_url="https://res.cloudinary.com/demo/video/upload/v1/quota_blocked.mp4",
+        width=1080,
+        height=1920,
+        duration_seconds=20.0,
+        used_text_only_fallback=False,
+        verified_by_ffprobe=True,
+        codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
+    )
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        rec_quota = recover_and_schedule_autopilot_v6_creatives(quota_ws, worker_id="test-quota-7d")
+    assert rec_quota["reason_counts"][OUTCOME_DAILY_QUOTA_REACHED] == 1
+    assert rec_quota["deferred_count"] == 1
+
+    # Verify scheduler tick surfaces blocked recovery diagnostics and status API exposes them cleanly
+    client = APIClient()
+    client.force_authenticate(user=owner)
+    with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
+        status_resp = client.get(f"/api/v1/automation/autopilot-v6/?workspace={ws.id}")
+    assert status_resp.status_code == 200
+    payload = status_resp.json()
+    diag_payload = payload["scheduling_diagnostics"]
+    assert diag_payload["search_window_days_ist"] == 7
+    assert diag_payload["outcome_labels"] == SCHEDULING_OUTCOME_LABELS
+    assert diag_payload["last_recovery"] is not None
+    assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_AUTOMATICALLY_SCHEDULED] == 1
+    assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_QUALITY_VALIDATION_BLOCKED] == 1
+    assert diag_payload["last_recovery"]["reason_counts"][OUTCOME_RECOVERY_FAILED] == 1
+
 
 

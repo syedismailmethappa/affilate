@@ -1302,6 +1302,9 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
                     or rec_res.get("validated_count")
                     or rec_res.get("scheduled_count")
                     or rec_res.get("deferred_count")
+                    or rec_res.get("blocked_count")
+                    or rec_res.get("failed_count")
+                    or rec_res.get("evaluated_count")
                 ):
                     recovery_results.append(rec_res)
         except Exception as exc:

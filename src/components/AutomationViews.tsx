@@ -51,6 +51,7 @@ import {
 } from '../types';
 import {
   AutopilotV6Mode,
+  AutopilotV6SchedulingOutcomeKey,
   AutopilotV6StatusResponse,
   approveWorkspaceDraft,
   authorizeAutopilotV6Live,
@@ -95,6 +96,61 @@ import {
 import { SchedulePostModal } from './SchedulePostModal';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+const AUTOPILOT_OUTCOME_ORDER: Array<{
+  key: AutopilotV6SchedulingOutcomeKey;
+  label: string;
+  toneClass: string;
+  dotClass: string;
+}> = [
+  {
+    key: 'automatically_scheduled',
+    label: 'Automatically scheduled',
+    toneClass: 'text-emerald-700 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/5',
+    dotClass: 'bg-emerald-500',
+  },
+  {
+    key: 'deferred_to_next_eligible_date',
+    label: 'Deferred to next eligible date',
+    toneClass: 'text-blue-700 dark:text-blue-300 border-blue-500/30 bg-blue-500/5',
+    dotClass: 'bg-blue-500',
+  },
+  {
+    key: 'daily_quota_reached',
+    label: 'Daily quota reached',
+    toneClass: 'text-amber-700 dark:text-amber-300 border-amber-500/30 bg-amber-500/5',
+    dotClass: 'bg-amber-500',
+  },
+  {
+    key: 'product_already_scheduled_for_day',
+    label: 'Product already scheduled for that day',
+    toneClass: 'text-amber-700 dark:text-amber-300 border-amber-500/30 bg-amber-500/5',
+    dotClass: 'bg-amber-500',
+  },
+  {
+    key: 'quality_validation_blocked',
+    label: 'Quality validation blocked',
+    toneClass: 'text-rose-700 dark:text-rose-300 border-rose-500/30 bg-rose-500/5',
+    dotClass: 'bg-rose-500',
+  },
+  {
+    key: 'recovery_failed',
+    label: 'Recovery failed',
+    toneClass: 'text-rose-700 dark:text-rose-300 border-rose-500/30 bg-rose-500/5',
+    dotClass: 'bg-rose-500',
+  },
+];
+
+function getOutcomeMeta(key: string) {
+  return (
+    AUTOPILOT_OUTCOME_ORDER.find((o) => o.key === key) ?? {
+      key: 'recovery_failed' as AutopilotV6SchedulingOutcomeKey,
+      label: 'Recovery failed',
+      toneClass: 'text-rose-700 dark:text-rose-300 border-rose-500/30 bg-rose-500/5',
+      dotClass: 'bg-rose-500',
+    }
+  );
+}
 
 function formatIst(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -1252,10 +1308,17 @@ export function AutomationCenterView({
         queryClient.invalidateQueries({ queryKey: ['daily-campaign'] }),
         queryClient.invalidateQueries({ queryKey: ['workspace-scheduled-posts'] }),
         queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs'] }),
+        queryClient.invalidateQueries({ queryKey: ['workspace-drafts'] }),
       ]);
       const todayCount = Number((res.today as { planned_count?: number }).planned_count ?? 0);
       const tomorrowCount = Number((res.tomorrow as { planned_count?: number }).planned_count ?? 0);
-      const msg = `Autopilot V6 scheduled ${todayCount} open Today slot(s) and ${tomorrowCount} Tomorrow slot(s).`;
+      const rec = res.recovery;
+      const recoveredTotal = rec ? rec.scheduled_count + rec.attached_posts : 0;
+      const blockedTotal = rec ? rec.blocked_count + rec.failed_count : 0;
+      const recoveryNote = rec
+        ? ` Recovered ${recoveredTotal} completed creative(s)${blockedTotal > 0 ? ` (${blockedTotal} blocked/failed)` : ''}.`
+        : '';
+      const msg = `Autopilot V6 scheduled ${todayCount} open Today slot(s) and ${tomorrowCount} Tomorrow slot(s).${recoveryNote}`;
       setCampaignFeedback({ tone: 'ok', text: msg });
       onNotify?.(msg);
     } catch (err) {
@@ -1588,6 +1651,128 @@ export function AutomationCenterView({
               </div>
             </div>
           )}
+
+          {autopilotV6.scheduling_diagnostics && (() => {
+            const diag = autopilotV6.scheduling_diagnostics;
+            const lastRec = diag.last_recovery;
+            const hasUnscheduled = diag.unscheduled_creatives.length > 0;
+            const displayCounts = hasUnscheduled
+              ? diag.reason_counts
+              : (lastRec?.reason_counts ?? diag.reason_counts);
+            const displayItems = hasUnscheduled
+              ? diag.unscheduled_creatives
+              : (lastRec?.creatives ?? []);
+            const countsSubtitle = hasUnscheduled
+              ? `${diag.unscheduled_creatives_count} completed unscheduled creative(s)`
+              : lastRec
+                ? `Latest recovery run (${lastRec.evaluated_count} evaluated)`
+                : 'No pending unscheduled creatives';
+
+            return (
+              <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <CalendarClock className="w-3.5 h-3.5 text-emerald-500" />
+                      <span className="font-semibold">
+                        Scheduling Diagnostics &amp; Deferred Media ({diag.search_window_days_ist}-Day IST Window)
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {countsSubtitle}
+                      {lastRec?.ran_at && (
+                        <>
+                          {' · '}Last recovery <span className="font-mono">{formatIst(lastRec.ran_at)}</span>
+                          {lastRec.worker_id ? ` (${lastRec.worker_id})` : ''}
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  {lastRec && (
+                    <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {lastRec.scheduled_count + lastRec.attached_posts} scheduled · {lastRec.deferred_count} deferred · {lastRec.blocked_count} quality-blocked · {lastRec.failed_count} failed
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                  {AUTOPILOT_OUTCOME_ORDER.map((item) => {
+                    const count = Number(displayCounts?.[item.key] ?? 0);
+                    return (
+                      <div
+                        key={item.key}
+                        className={`px-2.5 py-2 rounded-md border ${
+                          count > 0
+                            ? item.toneClass
+                            : 'border-slate-200/70 dark:border-slate-800/80 text-slate-500 dark:text-slate-400 bg-white/60 dark:bg-[#0C1527]/50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${count > 0 ? item.dotClass : 'bg-slate-400/50'}`} />
+                          <span className="font-mono tabular-nums text-sm font-semibold">{count}</span>
+                        </div>
+                        <p className="text-[11px] leading-snug mt-0.5">{item.label}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {displayItems.length > 0 ? (
+                  <div className="divide-y divide-slate-200/80 dark:divide-slate-800/80 border border-slate-200/80 dark:border-slate-800/80 rounded-md bg-white dark:bg-[#0C1527] max-h-60 overflow-y-auto">
+                    {displayItems.map((creative, idx) => {
+                      const meta = getOutcomeMeta(creative.outcome);
+                      const nextDate = creative.candidate_next_date_ist || creative.date_ist;
+                      const nextTime = creative.candidate_next_time_ist || creative.time_ist;
+                      const dims =
+                        creative.width && creative.height ? `${creative.width}×${creative.height}` : null;
+                      const dur =
+                        creative.duration_seconds != null ? `${Math.round(creative.duration_seconds)}s` : null;
+                      const metaParts = [
+                        creative.content_kind.toUpperCase(),
+                        dims,
+                        dur,
+                        nextDate ? `Slot ${nextDate}${nextTime ? ` ${nextTime} IST` : ''}` : null,
+                      ].filter(Boolean);
+
+                      return (
+                        <div
+                          key={`${creative.asset_id}-${idx}`}
+                          className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-medium text-xs truncate max-w-[320px]">
+                                {creative.product_title}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                                {metaParts.join(' · ')}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300">{creative.reason}</p>
+                            {creative.quality_errors && creative.quality_errors.length > 0 && (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {creative.quality_errors.join(' · ')}
+                              </p>
+                            )}
+                          </div>
+                          <div className="shrink-0 flex items-center gap-1.5 self-start sm:self-center">
+                            <span className={`w-1.5 h-1.5 rounded-full ${meta.dotClass}`} />
+                            <span className="text-[11px] font-medium whitespace-nowrap">
+                              {creative.outcome_label || meta.label}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    All completed Autopilot creatives are scheduled across the 7-day IST window.
+                  </p>
+                )}
+              </div>
+            );
+          })()}
 
           {(autopilotV6.auto_skipped_products.length > 0 || autopilotV6.recent_errors.length > 0) && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">

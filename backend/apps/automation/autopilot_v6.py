@@ -90,6 +90,27 @@ ACTION_V6_QUALITY_GATE_PASSED = "autopilot_v6.content.quality_gate_passed"
 ACTION_V6_QUALITY_GATE_FAILED = "autopilot_v6.content.quality_gate_failed"
 ACTION_V6_AUTO_SCHEDULED = "autopilot_v6.post.auto_scheduled"
 ACTION_V6_AUTO_PUBLISHED_LIVE = "autopilot_v6.post.auto_published_live"
+ACTION_V6_RECOVERY_EXECUTED = "autopilot_v6.recovery.executed"
+
+OUTCOME_AUTOMATICALLY_SCHEDULED = "automatically_scheduled"
+OUTCOME_DAILY_QUOTA_REACHED = "daily_quota_reached"
+OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY = "product_already_scheduled_for_day"
+OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE = "deferred_to_next_eligible_date"
+OUTCOME_QUALITY_VALIDATION_BLOCKED = "quality_validation_blocked"
+OUTCOME_RECOVERY_FAILED = "recovery_failed"
+
+SCHEDULING_OUTCOME_LABELS: dict[str, str] = {
+    OUTCOME_AUTOMATICALLY_SCHEDULED: "Automatically scheduled",
+    OUTCOME_DAILY_QUOTA_REACHED: "Daily quota reached",
+    OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY: "Product already scheduled for that day",
+    OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE: "Deferred to next eligible date",
+    OUTCOME_QUALITY_VALIDATION_BLOCKED: "Quality validation blocked",
+    OUTCOME_RECOVERY_FAILED: "Recovery failed",
+}
+
+
+def _empty_reason_counts() -> dict[str, int]:
+    return {key: 0 for key in SCHEDULING_OUTCOME_LABELS}
 
 DEFAULT_AUTOPILOT_V6_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -999,24 +1020,47 @@ def evaluate_content_quality_gate_v6(post: ScheduledPost) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # End-to-End Autopilot V6 Onboarding Orchestrator (Telegram Link -> Ready/Scheduled)
 # ---------------------------------------------------------------------------
-def _find_open_future_slot_for_product(
+def _build_unique_campaign_idempotency_key(
+    workspace: Workspace,
+    target_date: date,
+    slot: PublishingSlot,
+) -> str:
+    """Return campaign idempotency_key, minting a retry suffix only if a SKIPPED post holds the base key."""
+    base = f"campaign:{workspace.id}:{target_date.isoformat()}:{slot.id}"
+    existing = ScheduledPost.objects.filter(workspace=workspace, idempotency_key=base).only("id", "status").first()
+    if not existing or existing.status != ScheduledPost.Status.SKIPPED:
+        return base
+    for idx in range(1, 25):
+        cand = f"{base}:r{idx}"
+        row = ScheduledPost.objects.filter(workspace=workspace, idempotency_key=cand).only("id", "status").first()
+        if not row or row.status != ScheduledPost.Status.SKIPPED:
+            return cand
+    return f"{base}:r{uuid.uuid4().hex[:8]}"
+
+
+def _search_open_future_slot_for_product(
     workspace: Workspace,
     product: Product,
     content_kind: str,
     *,
     max_days_ahead: int = 7,
-) -> tuple[date, PublishingSlot] | None:
-    """Locate earliest open future IST slot (Today through +max_days_ahead-1) respecting caps & non-repetition."""
+) -> dict[str, Any]:
+    """Search the next 7 IST calendar days for an eligible slot and return full scheduling diagnostics."""
     if not PublishingSlot.objects.filter(workspace=workspace).exists():
         seed_default_schedule(workspace)
 
     now_ist = _ist_now()
-    for day_offset in range(0, max(1, int(max_days_ahead))):
-        target_date = now_ist.date() + timedelta(days=day_offset)
+    today_date = now_ist.date()
+    day_checks: list[dict[str, Any]] = []
+    horizon = max(1, int(max_days_ahead))
+
+    for day_offset in range(0, horizon):
+        target_date = today_date + timedelta(days=day_offset)
+        date_str = target_date.isoformat()
         day_start = datetime.combine(target_date, time(0, 0), tzinfo=IST)
         day_end = day_start + timedelta(days=1)
 
-        # Prevent repeating same product on same date
+        # Rule 1: Never repeat the same product on the same IST date
         if (
             ScheduledPost.objects.filter(
                 workspace=workspace,
@@ -1027,8 +1071,18 @@ def _find_open_future_slot_for_product(
             .exclude(status=ScheduledPost.Status.SKIPPED)
             .exists()
         ):
+            day_checks.append(
+                {
+                    "date_ist": date_str,
+                    "day_offset": day_offset,
+                    "status": "blocked",
+                    "outcome": OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY,
+                    "reason": f"Product already scheduled on {date_str} (IST).",
+                }
+            )
             continue
 
+        # Rule 2: Enforce workspace daily Image/Reel quota
         day_ref = datetime.combine(target_date, time(12, 0), tzinfo=IST)
         active_count = count_active_scheduled_posts(workspace, content_kind, target_dt=day_ref)
         limit = (
@@ -1037,20 +1091,177 @@ def _find_open_future_slot_for_product(
             else int(workspace.max_images_per_day or 6)
         )
         if active_count >= limit:
+            day_checks.append(
+                {
+                    "date_ist": date_str,
+                    "day_offset": day_offset,
+                    "status": "blocked",
+                    "outcome": OUTCOME_DAILY_QUOTA_REACHED,
+                    "active_count": active_count,
+                    "limit": limit,
+                    "reason": f"Daily {content_kind} quota reached on {date_str} ({active_count}/{limit}).",
+                }
+            )
             continue
 
-        slots = PublishingSlot.objects.filter(
-            workspace=workspace,
-            is_active=True,
-            content_kind=content_kind,
-        ).order_by("time_ist")
+        # Rule 3: Locate earliest open future slot (> now_ist + 5 min)
+        slots = list(
+            PublishingSlot.objects.filter(
+                workspace=workspace,
+                is_active=True,
+                content_kind=content_kind,
+            ).order_by("time_ist")
+        )
+        if not slots:
+            day_checks.append(
+                {
+                    "date_ist": date_str,
+                    "day_offset": day_offset,
+                    "status": "blocked",
+                    "outcome": OUTCOME_RECOVERY_FAILED,
+                    "reason": f"No active {content_kind} publishing slots configured.",
+                }
+            )
+            continue
+
+        passed_windows = 0
+        claimed_slots = 0
         for slot in slots:
             slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
             if slot_dt_ist <= now_ist + timedelta(minutes=5):
+                passed_windows += 1
                 continue
-            idem = f"campaign:{workspace.id}:{target_date.isoformat()}:{slot.id}"
-            if not ScheduledPost.objects.filter(workspace=workspace, idempotency_key=idem).exists():
-                return target_date, slot
+            idem = f"campaign:{workspace.id}:{date_str}:{slot.id}"
+            slot_taken = (
+                ScheduledPost.objects.filter(
+                    workspace=workspace,
+                    slot=slot,
+                    scheduled_for__gte=day_start,
+                    scheduled_for__lt=day_end,
+                )
+                .exclude(status=ScheduledPost.Status.SKIPPED)
+                .exists()
+            )
+            idem_taken = (
+                ScheduledPost.objects.filter(workspace=workspace, idempotency_key=idem)
+                .exclude(status=ScheduledPost.Status.SKIPPED)
+                .exists()
+            )
+            if slot_taken or idem_taken:
+                claimed_slots += 1
+                continue
+
+            deferred_from_today = day_offset > 0
+            if deferred_from_today:
+                today_notes = [c["reason"] for c in day_checks if c.get("day_offset") == 0]
+                prefix = today_notes[0] if today_notes else "Today IST slots unavailable"
+                outcome = OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                reason = (
+                    f"{prefix}; assigned next eligible IST slot on "
+                    f"{date_str} {slot.time_ist.strftime('%H:%M')} IST."
+                )
+            else:
+                outcome = OUTCOME_AUTOMATICALLY_SCHEDULED
+                reason = f"Assigned open IST slot on {date_str} {slot.time_ist.strftime('%H:%M')} IST."
+
+            day_checks.append(
+                {
+                    "date_ist": date_str,
+                    "day_offset": day_offset,
+                    "status": "open",
+                    "outcome": outcome,
+                    "time_ist": slot.time_ist.strftime("%H:%M"),
+                    "reason": reason,
+                }
+            )
+            return {
+                "found": True,
+                "target_date": target_date,
+                "slot": slot,
+                "day_offset": day_offset,
+                "deferred_from_today": deferred_from_today,
+                "outcome": outcome,
+                "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                "reason": reason,
+                "day_checks": day_checks,
+            }
+
+        day_outcome = (
+            OUTCOME_DAILY_QUOTA_REACHED
+            if claimed_slots >= len(slots)
+            else (
+                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                if passed_windows > 0 and claimed_slots == 0
+                else OUTCOME_DAILY_QUOTA_REACHED
+            )
+        )
+        day_reason = (
+            f"Today {content_kind} slot windows on {date_str} already passed."
+            if passed_windows > 0 and claimed_slots == 0
+            else f"All {content_kind} slots on {date_str} already claimed."
+        )
+        day_checks.append(
+            {
+                "date_ist": date_str,
+                "day_offset": day_offset,
+                "status": "blocked",
+                "outcome": day_outcome,
+                "reason": day_reason,
+            }
+        )
+
+    outcomes_seen = [c.get("outcome") for c in day_checks]
+    if OUTCOME_RECOVERY_FAILED in outcomes_seen and all(o == OUTCOME_RECOVERY_FAILED for o in outcomes_seen):
+        blocking_outcome = OUTCOME_RECOVERY_FAILED
+        blocking_reason = day_checks[0]["reason"]
+    elif OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY in outcomes_seen and not all(
+        o == OUTCOME_DAILY_QUOTA_REACHED for o in outcomes_seen
+    ):
+        blocking_outcome = OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY
+        first_match = next(c for c in day_checks if c.get("outcome") == OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY)
+        blocking_reason = (
+            f"{first_match['reason']} No open {content_kind} slot without repeating the product "
+            f"across the next {horizon} IST days."
+        )
+    elif OUTCOME_DAILY_QUOTA_REACHED in outcomes_seen:
+        blocking_outcome = OUTCOME_DAILY_QUOTA_REACHED
+        blocking_reason = (
+            f"Daily {content_kind} quota reached across all {horizon} upcoming IST calendar days; "
+            f"completed media preserved without rerendering."
+        )
+    else:
+        blocking_outcome = OUTCOME_RECOVERY_FAILED
+        blocking_reason = f"No eligible {content_kind} slot available in the next {horizon} IST days."
+
+    return {
+        "found": False,
+        "target_date": None,
+        "slot": None,
+        "day_offset": None,
+        "deferred_from_today": False,
+        "outcome": blocking_outcome,
+        "outcome_label": SCHEDULING_OUTCOME_LABELS[blocking_outcome],
+        "reason": blocking_reason,
+        "day_checks": day_checks,
+    }
+
+
+def _find_open_future_slot_for_product(
+    workspace: Workspace,
+    product: Product,
+    content_kind: str,
+    *,
+    max_days_ahead: int = 7,
+) -> tuple[date, PublishingSlot] | None:
+    """Locate earliest open future IST slot (Today through +max_days_ahead-1) respecting caps & non-repetition."""
+    search = _search_open_future_slot_for_product(
+        workspace,
+        product,
+        content_kind,
+        max_days_ahead=max_days_ahead,
+    )
+    if search["found"] and search["target_date"] and search["slot"]:
+        return search["target_date"], search["slot"]
     return None
 
 
@@ -1231,6 +1442,21 @@ def _schedule_validated_creative_v6(
             "scheduled": True,
             "created_post": False,
             "deferred": False,
+            "outcome": (
+                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                if existing.scheduled_for.astimezone(IST).date() > _ist_now().date()
+                else OUTCOME_AUTOMATICALLY_SCHEDULED
+            ),
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[
+                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                if existing.scheduled_for.astimezone(IST).date() > _ist_now().date()
+                else OUTCOME_AUTOMATICALLY_SCHEDULED
+            ],
+            "reason": (
+                f"Attached completed {content_kind} to existing scheduled slot on "
+                f"{existing.scheduled_for.astimezone(IST).date().isoformat()} "
+                f"{existing.scheduled_for.astimezone(IST).strftime('%H:%M')} IST."
+            ),
             "scheduled_post_id": str(existing.id),
             "date_ist": existing.scheduled_for.astimezone(IST).date().isoformat(),
             "time_ist": existing.scheduled_for.astimezone(IST).strftime("%H:%M"),
@@ -1250,42 +1476,68 @@ def _schedule_validated_creative_v6(
         ],
     ).first()
     if active_same_kind:
+        active_dt_ist = active_same_kind.scheduled_for.astimezone(IST)
         return {
             "scheduled": True,
             "created_post": False,
             "deferred": False,
             "duplicate_prevented": True,
+            "outcome": OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY],
+            "reason": (
+                f"Product already has an active {content_kind} post scheduled for "
+                f"{active_dt_ist.date().isoformat()} {active_dt_ist.strftime('%H:%M')} IST."
+            ),
             "scheduled_post_id": str(active_same_kind.id),
-            "date_ist": active_same_kind.scheduled_for.astimezone(IST).date().isoformat(),
-            "time_ist": active_same_kind.scheduled_for.astimezone(IST).strftime("%H:%M"),
+            "date_ist": active_dt_ist.date().isoformat(),
+            "time_ist": active_dt_ist.strftime("%H:%M"),
             "is_dry_run": active_same_kind.is_dry_run,
         }
 
     if not cfg.get("auto_schedule_incremental", True) or workspace.global_pause or not workspace.automation_enabled:
-        reason = "Workspace automation is paused or incremental auto-scheduling is disabled."
+        reason = "Workspace automation is paused or incremental auto-scheduling is disabled; media preserved for next eligible date."
         dmeta = dict(draft.advantages_limitations or {})
         dmeta["auto_schedule_deferred"] = True
         dmeta["auto_schedule_deferred_reason"] = reason
+        dmeta["auto_schedule_outcome"] = OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
         draft.advantages_limitations = dmeta
         draft.save(update_fields=["advantages_limitations", "updated_at"])
-        return {"scheduled": False, "created_post": False, "deferred": True, "reason": reason}
+        return {
+            "scheduled": False,
+            "created_post": False,
+            "deferred": True,
+            "outcome": OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE],
+            "reason": reason,
+        }
 
-    slot_choice = _find_open_future_slot_for_product(workspace, product, content_kind, max_days_ahead=7)
-    if not slot_choice:
-        reason = f"Daily {content_kind} quota reached across upcoming IST window; media preserved for next eligible day."
+    slot_search = _search_open_future_slot_for_product(workspace, product, content_kind, max_days_ahead=7)
+    if not slot_search["found"]:
+        reason = slot_search["reason"]
+        block_outcome = slot_search["outcome"]
         dmeta = dict(draft.advantages_limitations or {})
         dmeta["auto_schedule_deferred"] = True
         dmeta["auto_schedule_deferred_reason"] = reason
+        dmeta["auto_schedule_outcome"] = block_outcome
         draft.advantages_limitations = dmeta
         draft.save(update_fields=["advantages_limitations", "updated_at"])
-        return {"scheduled": False, "created_post": False, "deferred": True, "reason": reason}
+        return {
+            "scheduled": False,
+            "created_post": False,
+            "deferred": True,
+            "outcome": block_outcome,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[block_outcome],
+            "reason": reason,
+            "day_checks": slot_search["day_checks"],
+        }
 
-    target_date, slot = slot_choice
+    target_date = slot_search["target_date"]
+    slot = slot_search["slot"]
     date_str = target_date.isoformat()
     slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
     prep_lead = max(10, int(slot.prep_lead_minutes or workspace.prep_lead_minutes or 35))
     prepare_after = slot_dt_ist - timedelta(minutes=prep_lead)
-    idem = f"campaign:{workspace.id}:{date_str}:{slot.id}"
+    idem = _build_unique_campaign_idempotency_key(workspace, target_date, slot)
 
     live_permitted, _ = check_autopilot_live_publish_gate(workspace)
     is_dry_run = not live_permitted
@@ -1308,12 +1560,21 @@ def _schedule_validated_creative_v6(
             },
         )
         if not created:
-            return {"scheduled": False, "created_post": False, "deferred": True, "reason": "Slot claimed concurrently."}
+            return {
+                "scheduled": False,
+                "created_post": False,
+                "deferred": True,
+                "outcome": OUTCOME_RECOVERY_FAILED,
+                "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+                "reason": "Slot claimed concurrently before scheduling completed.",
+            }
 
+        outcome_key = slot_search["outcome"]
         dmeta = dict(draft.advantages_limitations or {})
         dmeta["scheduled_post_id"] = str(post.id)
         dmeta["campaign_date_ist"] = date_str
         dmeta["campaign_time_ist"] = slot.time_ist.strftime("%H:%M")
+        dmeta["auto_schedule_outcome"] = outcome_key
         dmeta.pop("auto_schedule_deferred", None)
         dmeta.pop("auto_schedule_deferred_reason", None)
         draft.advantages_limitations = dmeta
@@ -1335,6 +1596,7 @@ def _schedule_validated_creative_v6(
                 "product_id": str(product.id),
                 "product_title": product.title[:120],
                 "draft_id": str(draft.id),
+                "media_asset_id": str(asset.id),
                 "channel": "instagram",
                 "content_kind": content_kind,
                 "is_dry_run": post.is_dry_run,
@@ -1358,6 +1620,9 @@ def _schedule_validated_creative_v6(
                 "product_id": str(product.id),
                 "media_asset_id": str(asset.id),
                 "is_dry_run": post.is_dry_run,
+                "outcome": outcome_key,
+                "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome_key],
+                "deferred_to_next_date": bool(slot_search["deferred_from_today"]),
             },
         )
 
@@ -1372,6 +1637,11 @@ def _schedule_validated_creative_v6(
         "scheduled": True,
         "created_post": True,
         "deferred": False,
+        "deferred_to_next_date": bool(slot_search["deferred_from_today"]),
+        "outcome": slot_search["outcome"],
+        "outcome_label": slot_search["outcome_label"],
+        "reason": slot_search["reason"],
+        "day_checks": slot_search["day_checks"],
         "scheduled_post_id": str(post.id),
         "date_ist": date_str,
         "time_ist": slot.time_ist.strftime("%H:%M"),
@@ -1392,7 +1662,14 @@ def finalize_autopilot_v6_rendered_creative(
         return {"autopilot_v6": False, "ran": False}
 
     if asset.workspace_id != workspace.id:
-        return {"autopilot_v6": True, "ran": False, "ok": False, "reason": "Asset belongs to another workspace."}
+        return {
+            "autopilot_v6": True,
+            "ran": False,
+            "ok": False,
+            "outcome": OUTCOME_RECOVERY_FAILED,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+            "reason": "Asset belongs to another workspace.",
+        }
 
     product = (
         (scheduled_post.product if scheduled_post and scheduled_post.product_id else None)
@@ -1400,7 +1677,14 @@ def finalize_autopilot_v6_rendered_creative(
         or asset.product
     )
     if not product or product.workspace_id != workspace.id:
-        return {"autopilot_v6": True, "ran": False, "ok": False, "reason": "Product not found in workspace."}
+        return {
+            "autopilot_v6": True,
+            "ran": False,
+            "ok": False,
+            "outcome": OUTCOME_RECOVERY_FAILED,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+            "reason": "Product not found in workspace.",
+        }
 
     content_kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
     resolved_draft = _resolve_draft_for_asset_v6(
@@ -1467,12 +1751,16 @@ def finalize_autopilot_v6_rendered_creative(
             jpay["quality_gate_passed"] = False
             job.payload = jpay
             job.save(update_fields=["payload", "updated_at"])
+        err_summary = "; ".join(gate_res.get("errors") or ["Quality gate validation failed."])
         return {
             "autopilot_v6": True,
             "ran": True,
             "ok": False,
             "quality_gate": gate_res,
             "scheduled": False,
+            "outcome": OUTCOME_QUALITY_VALIDATION_BLOCKED,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_QUALITY_VALIDATION_BLOCKED],
+            "reason": err_summary,
         }
 
     if target_post is not None:
@@ -1492,6 +1780,7 @@ def finalize_autopilot_v6_rendered_creative(
                     "product_id": str(product.id),
                     "product_title": product.title[:120],
                     "draft_id": str(resolved_draft.id) if resolved_draft else None,
+                    "media_asset_id": str(asset.id),
                     "channel": target_post.channel,
                     "content_kind": content_kind,
                     "is_dry_run": target_post.is_dry_run,
@@ -1507,6 +1796,12 @@ def finalize_autopilot_v6_rendered_creative(
             jpay["scheduled_post_id"] = str(target_post.id)
             job.payload = jpay
             job.save(update_fields=["payload", "updated_at"])
+        post_dt_ist = target_post.scheduled_for.astimezone(IST)
+        post_outcome = (
+            OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+            if post_dt_ist.date() > _ist_now().date()
+            else OUTCOME_AUTOMATICALLY_SCHEDULED
+        )
         return {
             "autopilot_v6": True,
             "ran": True,
@@ -1514,6 +1809,14 @@ def finalize_autopilot_v6_rendered_creative(
             "quality_gate": gate_res,
             "scheduled": True,
             "created_post": False,
+            "outcome": post_outcome,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[post_outcome],
+            "reason": (
+                f"Attached completed {content_kind} to scheduled slot on "
+                f"{post_dt_ist.date().isoformat()} {post_dt_ist.strftime('%H:%M')} IST."
+            ),
+            "date_ist": post_dt_ist.date().isoformat(),
+            "time_ist": post_dt_ist.strftime("%H:%M"),
             "scheduled_post_id": str(target_post.id),
         }
 
@@ -1524,6 +1827,8 @@ def finalize_autopilot_v6_rendered_creative(
             "ok": False,
             "quality_gate": gate_res,
             "scheduled": False,
+            "outcome": OUTCOME_RECOVERY_FAILED,
+            "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
             "reason": "Missing ContentDraft for completed creative.",
         }
 
@@ -1553,23 +1858,460 @@ def finalize_autopilot_v6_rendered_creative(
     }
 
 
+def _collect_completed_creative_candidates(
+    workspace: Workspace,
+    *,
+    lookback_days: int = 60,
+) -> tuple[list[MediaAsset], dict[str, AutomationJob]]:
+    """Collect completed rendered Image/Reel MediaAssets (excluding raw product_media) + linked jobs."""
+    cutoff = timezone.now() - timedelta(days=max(1, int(lookback_days)))
+    completed_jobs = list(
+        AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO],
+            status=AutomationJob.Status.COMPLETED,
+            updated_at__gte=cutoff,
+        ).order_by("-updated_at")[:80]
+    )
+    job_by_asset_id: dict[str, AutomationJob] = {}
+    for cj in completed_jobs:
+        pl = cj.payload if isinstance(cj.payload, dict) else {}
+        aid = pl.get("media_asset_id")
+        if aid and str(aid) not in job_by_asset_id:
+            job_by_asset_id[str(aid)] = cj
+
+    recent_assets = list(
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
+            created_at__gte=cutoff,
+        )
+        .exclude(storage_url="")
+        .select_related("product")
+        .order_by("-created_at")[:150]
+    )
+    seen_ids = {str(a.id) for a in recent_assets}
+    extra_ids: list[str] = [aid for aid in job_by_asset_id if aid not in seen_ids]
+    completed_vps = (
+        VideoProject.objects.filter(
+            workspace=workspace,
+            render_status=VideoProject.RenderStatus.COMPLETED,
+            video_asset__isnull=False,
+            updated_at__gte=cutoff,
+        )
+        .only("video_asset_id")
+        .order_by("-updated_at")[:50]
+    )
+    for vp in completed_vps:
+        vid = str(vp.video_asset_id)
+        if vid not in seen_ids and vid not in extra_ids:
+            extra_ids.append(vid)
+
+    if extra_ids:
+        extra_assets = list(
+            MediaAsset.objects.filter(
+                workspace=workspace,
+                id__in=extra_ids,
+                asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
+            )
+            .exclude(storage_url="")
+            .select_related("product")
+        )
+        recent_assets.extend(extra_assets)
+
+    creative_assets = [
+        a
+        for a in recent_assets
+        if (a.codec_info if isinstance(a.codec_info, dict) else {}).get("kind") != "product_media"
+    ]
+    return creative_assets, job_by_asset_id
+
+
+def diagnose_unscheduled_completed_creatives_v6(
+    workspace: Workspace,
+    *,
+    lookback_days: int = 60,
+) -> dict[str, Any]:
+    """Read-only diagnostic summary of every completed unscheduled creative and its scheduling outcome."""
+    cfg = get_autopilot_v6_config(workspace)
+    creative_assets, job_by_asset_id = _collect_completed_creative_candidates(
+        workspace, lookback_days=lookback_days
+    )
+    reason_counts = _empty_reason_counts()
+    items: list[dict[str, Any]] = []
+    seen_product_kinds: set[tuple[str, str]] = set()
+
+    for asset in creative_assets:
+        if ScheduledPost.objects.filter(workspace=workspace, media_asset=asset).exists():
+            continue
+
+        kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
+        product = asset.product
+        prod_title = product.title if product else "Unknown product"
+
+        if not product or product.workspace_id != workspace.id:
+            outcome = OUTCOME_RECOVERY_FAILED
+            reason = "Product not found in workspace."
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(asset.product_id) if asset.product_id else None,
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": reason,
+                    "quality_gate_passed": False,
+                    "quality_errors": [reason],
+                    "candidate_next_date_ist": None,
+                    "candidate_next_time_ist": None,
+                }
+            )
+            continue
+
+        pk = (str(product.id), kind)
+        if pk in seen_product_kinds:
+            continue
+        seen_product_kinds.add(pk)
+
+        linked_job = job_by_asset_id.get(str(asset.id))
+        resolved_draft = _resolve_draft_for_asset_v6(
+            workspace,
+            product,
+            asset,
+            job=linked_job,
+        )
+
+        # Read-only quality checks matching evaluate_creative_quality_gate_v6
+        q_errors: list[str] = []
+        if product.status != Product.Status.APPROVED or product.merchant_restricted:
+            q_errors.append("Product is not verified/approved or is merchant-restricted.")
+        if not product.affiliate_url or "pending-affiliate-link" in product.affiliate_url.lower():
+            q_errors.append("Valid product affiliate link is missing.")
+        if not resolved_draft or resolved_draft.approval_status == ContentDraft.ApprovalStatus.REJECTED:
+            q_errors.append("Content draft is missing or rejected.")
+        else:
+            if not (resolved_draft.short_caption or "").strip():
+                q_errors.append("Caption is empty.")
+            if not (resolved_draft.affiliate_disclosure or "").strip():
+                q_errors.append("Affiliate disclosure is missing.")
+            if resolved_draft.language == "ta" and not bool(resolved_draft.script_validation_passed):
+                q_errors.append("Tamil script check failed.")
+
+        codec = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+        if asset.used_text_only_fallback:
+            q_errors.append("Render fell back to text-only mode without authorized product image.")
+        if kind == "reel":
+            if (asset.width and int(asset.width) != 1080) or (asset.height and int(asset.height) != 1920):
+                q_errors.append(f"Reel dimensions invalid ({asset.width}x{asset.height}).")
+            if float(asset.duration_seconds or 0.0) < 15.0:
+                q_errors.append(f"Reel duration too short ({asset.duration_seconds or 0}s < 15s).")
+            if not (bool(codec.get("music_only", True)) and bool(codec.get("music_track_id") or codec.get("music_style"))):
+                q_errors.append("Music-only soundtrack metadata missing.")
+        else:
+            if (asset.width and int(asset.width) < 1080) or (asset.height and int(asset.height) < 1080):
+                q_errors.append(f"Image resolution invalid ({asset.width}x{asset.height}).")
+
+        media_check = verify_media_identity_and_quality(product)
+        if not bool(media_check.get("ready_for_content")):
+            q_errors.append("Product lacks verified authorized source media.")
+
+        if q_errors:
+            outcome = OUTCOME_QUALITY_VALIDATION_BLOCKED
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(product.id),
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": "; ".join(q_errors),
+                    "quality_gate_passed": False,
+                    "quality_errors": q_errors,
+                    "candidate_next_date_ist": None,
+                    "candidate_next_time_ist": None,
+                }
+            )
+            continue
+
+        # Check active post of same kind awaiting attachment vs another active post already carrying media
+        unattached_post = (
+            ScheduledPost.objects.filter(
+                workspace=workspace,
+                product=product,
+                content_kind=kind,
+                media_asset__isnull=True,
+                status__in=[
+                    ScheduledPost.Status.PLANNED,
+                    ScheduledPost.Status.PREPARING,
+                    ScheduledPost.Status.READY,
+                ],
+            )
+            .order_by("scheduled_for")
+            .first()
+        )
+        if unattached_post:
+            p_dt = unattached_post.scheduled_for.astimezone(IST)
+            outcome = (
+                OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                if p_dt.date() > _ist_now().date()
+                else OUTCOME_AUTOMATICALLY_SCHEDULED
+            )
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(product.id),
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": (
+                        f"Ready to attach to existing scheduled {kind} slot on "
+                        f"{p_dt.date().isoformat()} {p_dt.strftime('%H:%M')} IST."
+                    ),
+                    "quality_gate_passed": True,
+                    "quality_errors": [],
+                    "candidate_next_date_ist": p_dt.date().isoformat(),
+                    "candidate_next_time_ist": p_dt.strftime("%H:%M"),
+                }
+            )
+            continue
+
+        active_same_kind = ScheduledPost.objects.filter(
+            workspace=workspace,
+            product=product,
+            content_kind=kind,
+            status__in=[
+                ScheduledPost.Status.PLANNED,
+                ScheduledPost.Status.PREPARING,
+                ScheduledPost.Status.READY,
+                ScheduledPost.Status.PUBLISHING,
+            ],
+        ).first()
+        if active_same_kind:
+            a_dt = active_same_kind.scheduled_for.astimezone(IST)
+            outcome = OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(product.id),
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": (
+                        f"Product already has an active {kind} post scheduled for "
+                        f"{a_dt.date().isoformat()} {a_dt.strftime('%H:%M')} IST."
+                    ),
+                    "quality_gate_passed": True,
+                    "quality_errors": [],
+                    "candidate_next_date_ist": a_dt.date().isoformat(),
+                    "candidate_next_time_ist": a_dt.strftime("%H:%M"),
+                }
+            )
+            continue
+
+        search = _search_open_future_slot_for_product(workspace, product, kind, max_days_ahead=7)
+        if not search["found"]:
+            outcome = search["outcome"]
+            reason_counts[outcome] += 1
+            items.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(product.id),
+                    "product_title": prod_title,
+                    "content_kind": kind,
+                    "storage_url": asset.storage_url,
+                    "width": asset.width,
+                    "height": asset.height,
+                    "duration_seconds": asset.duration_seconds,
+                    "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                    "reason": search["reason"],
+                    "quality_gate_passed": True,
+                    "quality_errors": [],
+                    "checked_days": search["day_checks"],
+                    "candidate_next_date_ist": None,
+                    "candidate_next_time_ist": None,
+                }
+            )
+            continue
+
+        next_date_str = search["target_date"].isoformat()
+        next_time_str = search["slot"].time_ist.strftime("%H:%M")
+        if not cfg.get("enabled") or not cfg.get("auto_schedule_incremental", True) or workspace.global_pause or not workspace.automation_enabled:
+            outcome = OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+            reason = (
+                f"Workspace automation paused or disabled; next eligible IST slot is "
+                f"{next_date_str} {next_time_str} IST."
+            )
+        else:
+            outcome = search["outcome"]
+            reason = search["reason"]
+
+        reason_counts[outcome] += 1
+        items.append(
+            {
+                "asset_id": str(asset.id),
+                "product_id": str(product.id),
+                "product_title": prod_title,
+                "content_kind": kind,
+                "storage_url": asset.storage_url,
+                "width": asset.width,
+                "height": asset.height,
+                "duration_seconds": asset.duration_seconds,
+                "created_at": asset.created_at.astimezone(IST).isoformat() if asset.created_at else None,
+                "outcome": outcome,
+                "outcome_label": SCHEDULING_OUTCOME_LABELS[outcome],
+                "reason": reason,
+                "quality_gate_passed": True,
+                "quality_errors": [],
+                "checked_days": search["day_checks"],
+                "candidate_next_date_ist": next_date_str,
+                "candidate_next_time_ist": next_time_str,
+            }
+        )
+
+    return {
+        "unscheduled_creatives_count": len(items),
+        "unscheduled_creatives": items,
+        "reason_counts": reason_counts,
+        "outcome_labels": SCHEDULING_OUTCOME_LABELS,
+    }
+
+
+def _record_recovery_audit_log_v6(
+    workspace: Workspace,
+    *,
+    worker_id: str,
+    evaluated_count: int,
+    attached_posts: int,
+    validated_count: int,
+    scheduled_count: int,
+    deferred_count: int,
+    blocked_count: int,
+    failed_count: int,
+    reason_counts: dict[str, int],
+    creatives: list[dict[str, Any]],
+) -> None:
+    """Persist Autopilot V6 recovery results and reason counts to AuditLog without noisy duplicate chatter."""
+    has_activity = bool(
+        evaluated_count
+        or attached_posts
+        or scheduled_count
+        or deferred_count
+        or blocked_count
+        or failed_count
+        or worker_id == "autopilot_v6_manual"
+    )
+    if not has_activity:
+        return
+
+    latest = (
+        AuditLog.objects.filter(workspace=workspace, action=ACTION_V6_RECOVERY_EXECUTED)
+        .order_by("-created_at")
+        .first()
+    )
+    if (
+        latest
+        and worker_id != "autopilot_v6_manual"
+        and scheduled_count == 0
+        and attached_posts == 0
+        and (timezone.now() - latest.created_at) < timedelta(minutes=15)
+    ):
+        prev_meta = latest.metadata if isinstance(latest.metadata, dict) else {}
+        if prev_meta.get("reason_counts") == reason_counts and prev_meta.get("evaluated_count") == evaluated_count:
+            return
+
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=None,
+        action=ACTION_V6_RECOVERY_EXECUTED,
+        resource_type="Workspace",
+        resource_id=str(workspace.id),
+        summary=(
+            f"Autopilot V6 recovery evaluated {evaluated_count} creative(s): "
+            f"{scheduled_count + attached_posts} scheduled, {deferred_count} deferred, "
+            f"{blocked_count} quality-blocked, {failed_count} failed."
+        ),
+        metadata={
+            "automated_decision": worker_id != "autopilot_v6_manual",
+            "worker_id": worker_id,
+            "evaluated_count": evaluated_count,
+            "attached_posts": attached_posts,
+            "validated_count": validated_count,
+            "scheduled_count": scheduled_count,
+            "deferred_count": deferred_count,
+            "blocked_count": blocked_count,
+            "failed_count": failed_count,
+            "reason_counts": reason_counts,
+            "outcome_labels": SCHEDULING_OUTCOME_LABELS,
+            "creatives": creatives[:25],
+        },
+    )
+
+
 def recover_and_schedule_autopilot_v6_creatives(
     workspace: Workspace,
     *,
     worker_id: str = "scheduler",
-    lookback_days: int = 30,
+    lookback_days: int = 60,
 ) -> dict[str, Any]:
-    """Reevaluate completed unscheduled Autopilot creatives and attach/schedule them without duplicate renders."""
+    """Reevaluate completed unscheduled Autopilot creatives across 7 IST days and record per-creative outcomes."""
     if not is_autopilot_v6_enabled(workspace):
-        return {"workspace_id": str(workspace.id), "skipped": True, "reason": "Autopilot V6 disabled."}
+        return {
+            "workspace_id": str(workspace.id),
+            "skipped": True,
+            "reason": "Autopilot V6 disabled.",
+            "evaluated_count": 0,
+            "attached_posts": 0,
+            "validated_count": 0,
+            "scheduled_count": 0,
+            "deferred_count": 0,
+            "blocked_count": 0,
+            "failed_count": 0,
+            "reason_counts": _empty_reason_counts(),
+            "outcome_labels": SCHEDULING_OUTCOME_LABELS,
+            "creatives": [],
+        }
 
-    cutoff = timezone.now() - timedelta(days=max(1, int(lookback_days)))
     attached_posts = 0
     validated_count = 0
     scheduled_count = 0
     deferred_count = 0
+    blocked_count = 0
+    failed_count = 0
+    reason_counts = _empty_reason_counts()
+    creatives: list[dict[str, Any]] = []
+    processed_asset_ids: set[str] = set()
 
-    # 1. Attach any completed MediaAssets to existing PLANNED ScheduledPosts lacking media_asset
+    # 1. Attach any valid completed MediaAssets to existing PLANNED ScheduledPosts lacking media_asset
     unattached_posts = list(
         ScheduledPost.objects.filter(
             workspace=workspace,
@@ -1584,78 +2326,105 @@ def recover_and_schedule_autopilot_v6_creatives(
         reusable = find_reusable_completed_media_v6(workspace, post.product, kind)
         if not reusable:
             continue
-        res = finalize_autopilot_v6_rendered_creative(
-            workspace,
-            asset=reusable,
-            draft=post.draft,
-            scheduled_post=post,
-        )
-        if res.get("ok"):
-            attached_posts += 1
-            if res.get("quality_gate", {}).get("passed"):
-                validated_count += 1
-
-    # 2. Recover completed MediaAssets (from RENDER_IMAGE / RENDER_VIDEO jobs or direct assets) lacking a ScheduledPost
-    completed_jobs = list(
-        AutomationJob.objects.filter(
-            workspace=workspace,
-            job_type__in=[AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO],
-            status=AutomationJob.Status.COMPLETED,
-            updated_at__gte=cutoff,
-        ).order_by("-updated_at")[:50]
-    )
-    job_by_asset_id: dict[str, AutomationJob] = {}
-    for cj in completed_jobs:
-        pl = cj.payload if isinstance(cj.payload, dict) else {}
-        aid = pl.get("media_asset_id")
-        if aid and str(aid) not in job_by_asset_id:
-            job_by_asset_id[str(aid)] = cj
-
-    recent_assets = list(
-        MediaAsset.objects.filter(
-            workspace=workspace,
-            asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
-            used_text_only_fallback=False,
-            created_at__gte=cutoff,
-        )
-        .exclude(storage_url="")
-        .select_related("product")
-        .order_by("-created_at")[:120]
-    )
-    if job_by_asset_id:
-        seen_ids = {str(a.id) for a in recent_assets}
-        missing_ids = [aid for aid in job_by_asset_id if aid not in seen_ids]
-        if missing_ids:
-            extra_assets = list(
-                MediaAsset.objects.filter(
-                    workspace=workspace,
-                    id__in=missing_ids,
-                    asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
-                    used_text_only_fallback=False,
-                )
-                .exclude(storage_url="")
-                .select_related("product")
+        processed_asset_ids.add(str(reusable.id))
+        try:
+            res = finalize_autopilot_v6_rendered_creative(
+                workspace,
+                asset=reusable,
+                draft=post.draft,
+                scheduled_post=post,
             )
-            recent_assets.extend(extra_assets)
+            outcome = res.get("outcome") or (
+                OUTCOME_QUALITY_VALIDATION_BLOCKED
+                if not res.get("quality_gate", {}).get("passed", True)
+                else OUTCOME_AUTOMATICALLY_SCHEDULED
+            )
+            if res.get("ok"):
+                attached_posts += 1
+                if res.get("quality_gate", {}).get("passed"):
+                    validated_count += 1
+            elif outcome == OUTCOME_QUALITY_VALIDATION_BLOCKED:
+                blocked_count += 1
+            else:
+                failed_count += 1
 
+            reason_counts[outcome] = reason_counts.get(outcome, 0) + 1
+            creatives.append(
+                {
+                    "asset_id": str(reusable.id),
+                    "product_id": str(post.product_id),
+                    "product_title": post.product.title if post.product else "Product",
+                    "content_kind": kind,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS.get(outcome, outcome),
+                    "reason": res.get("reason") or SCHEDULING_OUTCOME_LABELS.get(outcome, ""),
+                    "scheduled_post_id": str(post.id),
+                    "date_ist": res.get("date_ist") or post.scheduled_for.astimezone(IST).date().isoformat(),
+                    "time_ist": res.get("time_ist") or post.scheduled_for.astimezone(IST).strftime("%H:%M"),
+                    "quality_errors": (res.get("quality_gate") or {}).get("errors") or [],
+                }
+            )
+        except Exception as exc:
+            failed_count += 1
+            reason_counts[OUTCOME_RECOVERY_FAILED] += 1
+            creatives.append(
+                {
+                    "asset_id": str(reusable.id),
+                    "product_id": str(post.product_id),
+                    "product_title": post.product.title if post.product else "Product",
+                    "content_kind": kind,
+                    "outcome": OUTCOME_RECOVERY_FAILED,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+                    "reason": sanitize_error_message(str(exc)),
+                    "scheduled_post_id": str(post.id),
+                    "date_ist": None,
+                    "time_ist": None,
+                    "quality_errors": [],
+                }
+            )
+
+    # 2. Recover completed MediaAssets (from RENDER_IMAGE / RENDER_VIDEO jobs, VideoProjects, or direct assets)
+    recent_assets, job_by_asset_id = _collect_completed_creative_candidates(
+        workspace, lookback_days=lookback_days
+    )
     seen_product_kinds: set[tuple[str, str]] = set()
+
     for asset in recent_assets:
-        if not asset.product_id or not asset.product:
+        if str(asset.id) in processed_asset_ids:
             continue
         kind = "reel" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image"
-        if not _is_valid_completed_creative_asset(asset, kind):
-            continue
-        pk = (str(asset.product_id), kind)
-        if pk in seen_product_kinds:
-            continue
-        seen_product_kinds.add(pk)
 
         # Skip assets already linked to any ScheduledPost (active, published, or explicitly cancelled)
         if ScheduledPost.objects.filter(workspace=workspace, media_asset=asset).exists():
             continue
 
-        # Also skip if product already has an active upcoming post of the same content_kind
-        if ScheduledPost.objects.filter(
+        if not asset.product_id or not asset.product:
+            failed_count += 1
+            reason_counts[OUTCOME_RECOVERY_FAILED] += 1
+            creatives.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": None,
+                    "product_title": "Unknown product",
+                    "content_kind": kind,
+                    "outcome": OUTCOME_RECOVERY_FAILED,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+                    "reason": "Product not found in workspace.",
+                    "scheduled_post_id": None,
+                    "date_ist": None,
+                    "time_ist": None,
+                    "quality_errors": ["Product not found in workspace."],
+                }
+            )
+            continue
+
+        pk = (str(asset.product_id), kind)
+        if pk in seen_product_kinds:
+            continue
+        seen_product_kinds.add(pk)
+
+        # Record diagnostic & skip creating duplicates if product already has an active upcoming post of same kind
+        active_same_kind = ScheduledPost.objects.filter(
             workspace=workspace,
             product=asset.product,
             content_kind=kind,
@@ -1665,30 +2434,128 @@ def recover_and_schedule_autopilot_v6_creatives(
                 ScheduledPost.Status.READY,
                 ScheduledPost.Status.PUBLISHING,
             ],
-        ).exists():
+        ).first()
+        if active_same_kind:
+            active_dt = active_same_kind.scheduled_for.astimezone(IST)
+            reason_counts[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY] += 1
+            creatives.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(asset.product_id),
+                    "product_title": asset.product.title,
+                    "content_kind": kind,
+                    "outcome": OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_PRODUCT_ALREADY_SCHEDULED_FOR_DAY],
+                    "reason": (
+                        f"Product already has an active {kind} post scheduled for "
+                        f"{active_dt.date().isoformat()} {active_dt.strftime('%H:%M')} IST."
+                    ),
+                    "scheduled_post_id": str(active_same_kind.id),
+                    "date_ist": active_dt.date().isoformat(),
+                    "time_ist": active_dt.strftime("%H:%M"),
+                    "quality_errors": [],
+                }
+            )
             continue
 
         linked_job = job_by_asset_id.get(str(asset.id))
-        res = finalize_autopilot_v6_rendered_creative(
-            workspace,
-            asset=asset,
-            job=linked_job,
-        )
-        if res.get("quality_gate", {}).get("passed"):
-            validated_count += 1
-        if res.get("created_post"):
-            scheduled_count += 1
-        elif res.get("deferred"):
-            deferred_count += 1
+        try:
+            res = finalize_autopilot_v6_rendered_creative(
+                workspace,
+                asset=asset,
+                job=linked_job,
+            )
+            gate = res.get("quality_gate") or {}
+            if gate.get("passed"):
+                validated_count += 1
+
+            outcome = res.get("outcome")
+            if not outcome:
+                if not gate.get("passed", True):
+                    outcome = OUTCOME_QUALITY_VALIDATION_BLOCKED
+                elif res.get("created_post"):
+                    outcome = (
+                        OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                        if res.get("deferred_to_next_date")
+                        else OUTCOME_AUTOMATICALLY_SCHEDULED
+                    )
+                elif res.get("deferred"):
+                    outcome = OUTCOME_DEFERRED_TO_NEXT_ELIGIBLE_DATE
+                else:
+                    outcome = OUTCOME_RECOVERY_FAILED
+
+            if res.get("created_post"):
+                scheduled_count += 1
+            elif outcome == OUTCOME_QUALITY_VALIDATION_BLOCKED:
+                blocked_count += 1
+            elif outcome == OUTCOME_RECOVERY_FAILED:
+                failed_count += 1
+            elif res.get("deferred"):
+                deferred_count += 1
+
+            reason_counts[outcome] = reason_counts.get(outcome, 0) + 1
+            creatives.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(asset.product_id),
+                    "product_title": asset.product.title,
+                    "content_kind": kind,
+                    "outcome": outcome,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS.get(outcome, outcome),
+                    "reason": res.get("reason") or SCHEDULING_OUTCOME_LABELS.get(outcome, ""),
+                    "scheduled_post_id": res.get("scheduled_post_id"),
+                    "date_ist": res.get("date_ist"),
+                    "time_ist": res.get("time_ist"),
+                    "quality_errors": gate.get("errors") or [],
+                }
+            )
+        except Exception as exc:
+            failed_count += 1
+            reason_counts[OUTCOME_RECOVERY_FAILED] += 1
+            creatives.append(
+                {
+                    "asset_id": str(asset.id),
+                    "product_id": str(asset.product_id),
+                    "product_title": asset.product.title,
+                    "content_kind": kind,
+                    "outcome": OUTCOME_RECOVERY_FAILED,
+                    "outcome_label": SCHEDULING_OUTCOME_LABELS[OUTCOME_RECOVERY_FAILED],
+                    "reason": sanitize_error_message(str(exc)),
+                    "scheduled_post_id": None,
+                    "date_ist": None,
+                    "time_ist": None,
+                    "quality_errors": [],
+                }
+            )
+
+    _record_recovery_audit_log_v6(
+        workspace,
+        worker_id=worker_id,
+        evaluated_count=len(creatives),
+        attached_posts=attached_posts,
+        validated_count=validated_count,
+        scheduled_count=scheduled_count,
+        deferred_count=deferred_count,
+        blocked_count=blocked_count,
+        failed_count=failed_count,
+        reason_counts=reason_counts,
+        creatives=creatives,
+    )
 
     return {
         "workspace_id": str(workspace.id),
         "worker_id": worker_id,
         "skipped": False,
+        "evaluated_count": len(creatives),
         "attached_posts": attached_posts,
         "validated_count": validated_count,
         "scheduled_count": scheduled_count,
         "deferred_count": deferred_count,
+        "blocked_count": blocked_count,
+        "failed_count": failed_count,
+        "reason_counts": reason_counts,
+        "outcome_labels": SCHEDULING_OUTCOME_LABELS,
+        "creatives": creatives,
     }
 
 
@@ -1890,7 +2757,7 @@ def run_autopilot_v6_for_product(
             slot_dt_ist = datetime.combine(target_date, slot.time_ist, tzinfo=IST)
             prep_lead = max(10, int(slot.prep_lead_minutes or workspace.prep_lead_minutes or 35))
             prepare_after = slot_dt_ist - timedelta(minutes=prep_lead)
-            idem = f"campaign:{workspace.id}:{date_str}:{slot.id}"
+            idem = _build_unique_campaign_idempotency_key(workspace, target_date, slot)
 
             with transaction.atomic():
                 post, created = ScheduledPost.objects.get_or_create(
@@ -2196,6 +3063,41 @@ def get_autopilot_v6_status(workspace: Workspace) -> dict[str, Any]:
     cld = quotas.get("cloudinary") or {}
     gem = quotas.get("gemini_free_tier") or {}
 
+    live_diag = diagnose_unscheduled_completed_creatives_v6(workspace)
+    latest_recovery_log = (
+        AuditLog.objects.filter(workspace=workspace, action=ACTION_V6_RECOVERY_EXECUTED)
+        .order_by("-created_at")
+        .first()
+    )
+    last_recovery_meta = (
+        latest_recovery_log.metadata if latest_recovery_log and isinstance(latest_recovery_log.metadata, dict) else {}
+    )
+    last_recovery = (
+        {
+            "ran_at": latest_recovery_log.created_at.astimezone(IST).isoformat(),
+            "worker_id": last_recovery_meta.get("worker_id") or "scheduler",
+            "summary": latest_recovery_log.summary,
+            "evaluated_count": int(last_recovery_meta.get("evaluated_count") or 0),
+            "attached_posts": int(last_recovery_meta.get("attached_posts") or 0),
+            "validated_count": int(last_recovery_meta.get("validated_count") or 0),
+            "scheduled_count": int(last_recovery_meta.get("scheduled_count") or 0),
+            "deferred_count": int(last_recovery_meta.get("deferred_count") or 0),
+            "blocked_count": int(last_recovery_meta.get("blocked_count") or 0),
+            "failed_count": int(last_recovery_meta.get("failed_count") or 0),
+            "reason_counts": {
+                **_empty_reason_counts(),
+                **(
+                    last_recovery_meta.get("reason_counts")
+                    if isinstance(last_recovery_meta.get("reason_counts"), dict)
+                    else {}
+                ),
+            },
+            "creatives": last_recovery_meta.get("creatives") if isinstance(last_recovery_meta.get("creatives"), list) else [],
+        }
+        if latest_recovery_log
+        else None
+    )
+
     return {
         "workspace_id": str(workspace.id),
         "version": "autopilot_v6",
@@ -2222,6 +3124,15 @@ def get_autopilot_v6_status(workspace: Workspace) -> dict[str, Any]:
             "dry_run_simulations_today": dry_run_today,
             "auto_skipped_count": len(skipped_products),
             "active_errors_count": len(errors),
+            "unscheduled_creatives_count": live_diag["unscheduled_creatives_count"],
+        },
+        "scheduling_diagnostics": {
+            "search_window_days_ist": 7,
+            "unscheduled_creatives_count": live_diag["unscheduled_creatives_count"],
+            "unscheduled_creatives": live_diag["unscheduled_creatives"],
+            "reason_counts": live_diag["reason_counts"],
+            "outcome_labels": SCHEDULING_OUTCOME_LABELS,
+            "last_recovery": last_recovery,
         },
         "auto_skipped_products": skipped_products,
         "recent_errors": errors,
