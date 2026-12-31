@@ -845,11 +845,13 @@ def prepare_daily_campaign(
                 scheduled_for=prepare_after,
                 payload={
                     "daily_campaign": True,
+                    "autopilot_v6": bool(is_autopilot_v6_enabled(workspace)),
                     "campaign_date_ist": date_str,
                     "scheduled_post_id": str(post.id),
                     "product_id": str(product.id),
                     "product_title": product.title[:120],
                     "draft_id": str(draft.id),
+                    "media_asset_id": str(reusable_asset.id) if reusable_asset else None,
                     "channel": "instagram",
                     "content_kind": kind,
                     "is_dry_run": post.is_dry_run,
@@ -864,6 +866,8 @@ def prepare_daily_campaign(
                     "scheduled_post_id": str(post.id),
                     "draft_id": str(draft.id),
                     "render_job_id": str(render_job.id) if render_job else None,
+                    "media_asset_id": str(reusable_asset.id) if reusable_asset else None,
+                    "reused_media": bool(reusable_asset),
                     "product_id": str(product.id),
                     "product_title": product.title,
                     "content_kind": kind,
@@ -1056,12 +1060,15 @@ def build_daily_report_payload(workspace: Workspace, report_date_ist: date) -> d
     )
     failed_posts = sum(1 for p in day_scheduled if p.status == ScheduledPost.Status.FAILED)
 
-    rendered_images = MediaAsset.objects.filter(
+    rendered_image_assets = MediaAsset.objects.filter(
         workspace=workspace,
         asset_type=MediaAsset.AssetType.IMAGE,
         created_at__gte=day_start,
         created_at__lt=day_end,
-    ).exclude(codec_info__kind="product_media").count()
+    ).only("id", "codec_info")
+    rendered_images = sum(
+        1 for asset in rendered_image_assets if (asset.codec_info or {}).get("kind") != "product_media"
+    )
     rendered_reels = MediaAsset.objects.filter(
         workspace=workspace,
         asset_type=MediaAsset.AssetType.VIDEO,

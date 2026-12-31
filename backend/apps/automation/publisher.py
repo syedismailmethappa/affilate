@@ -394,17 +394,19 @@ def _resolve_candidate_media_asset(post: ScheduledPost) -> MediaAsset | None:
             if asset and (asset.codec_info or {}).get("kind") != "product_media":
                 return asset
 
-    return (
+    candidates = (
         MediaAsset.objects.filter(
             workspace=post.workspace,
             product=post.product,
             asset_type=required_type,
         )
         .exclude(storage_url="")
-        .exclude(codec_info__kind="product_media")
-        .order_by("-created_at")
-        .first()
+        .order_by("-created_at")[:25]
     )
+    for asset in candidates:
+        if (asset.codec_info or {}).get("kind") != "product_media":
+            return asset
+    return None
 
 
 def _validate_media_asset(asset: MediaAsset | None, post: ScheduledPost) -> list[str]:

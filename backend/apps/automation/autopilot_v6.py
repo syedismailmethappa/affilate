@@ -1087,7 +1087,7 @@ def find_reusable_completed_media_v6(
 ) -> MediaAsset | None:
     """Return an existing unused completed MediaAsset for (workspace, product, kind) to avoid duplicate renders."""
     expected_type = MediaAsset.AssetType.VIDEO if content_kind == "reel" else MediaAsset.AssetType.IMAGE
-    candidates = (
+    candidates = list(
         MediaAsset.objects.filter(
             workspace=workspace,
             product=product,
@@ -1095,8 +1095,7 @@ def find_reusable_completed_media_v6(
             used_text_only_fallback=False,
         )
         .exclude(storage_url="")
-        .exclude(codec_info__kind="product_media")
-        .order_by("-created_at")[:10]
+        .order_by("-created_at")[:30]
     )
     for asset in candidates:
         if not _is_valid_completed_creative_asset(asset, content_kind):
@@ -1620,10 +1619,24 @@ def recover_and_schedule_autopilot_v6_creatives(
             created_at__gte=cutoff,
         )
         .exclude(storage_url="")
-        .exclude(codec_info__kind="product_media")
         .select_related("product")
-        .order_by("-created_at")[:60]
+        .order_by("-created_at")[:120]
     )
+    if job_by_asset_id:
+        seen_ids = {str(a.id) for a in recent_assets}
+        missing_ids = [aid for aid in job_by_asset_id if aid not in seen_ids]
+        if missing_ids:
+            extra_assets = list(
+                MediaAsset.objects.filter(
+                    workspace=workspace,
+                    id__in=missing_ids,
+                    asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
+                    used_text_only_fallback=False,
+                )
+                .exclude(storage_url="")
+                .select_related("product")
+            )
+            recent_assets.extend(extra_assets)
 
     seen_product_kinds: set[tuple[str, str]] = set()
     for asset in recent_assets:

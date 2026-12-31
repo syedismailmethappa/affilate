@@ -797,7 +797,7 @@ def test_post_render_quality_gate_and_auto_schedule_for_unscheduled_reel_and_ima
     )
 
     # 1. Worker completes Reel with scheduled_post_id=None on a clean morning IST clock
-    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    morning_ist = timezone.now().astimezone(IST).replace(hour=6, minute=0, second=0, microsecond=0)
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
         res = _attach_rendered_asset_to_draft_and_post(
             reel_asset,
@@ -887,7 +887,7 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
     net = autopilot_ctx["net"]
     save_autopilot_v6_config(ws, {"enabled": True, "execution_mode": "auto_dry_run"}, actor=owner)
 
-    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    morning_ist = timezone.now().astimezone(IST).replace(hour=6, minute=0, second=0, microsecond=0)
     today_ist = morning_ist.date()
     reel_slots = list(ws.publishing_slots.filter(content_kind="reel", is_active=True).order_by("time_ist"))
     assert len(reel_slots) >= 2
@@ -936,6 +936,23 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
         verified_by_ffprobe=True,
         codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
     )
+    deferred_job, _ = enqueue_job(
+        ws,
+        AutomationJob.JobType.RENDER_VIDEO,
+        idempotency_key="render_video:deferred:1",
+        payload={
+            "product_id": str(target_prod.id),
+            "draft_id": str(draft.id),
+            "scheduled_post_id": None,
+        },
+    )
+    deferred_job.status = AutomationJob.Status.COMPLETED
+    deferred_job.payload = {
+        **(deferred_job.payload or {}),
+        "media_asset_id": str(reel_asset.id),
+        "scheduled_post_id": None,
+    }
+    deferred_job.save(update_fields=["status", "payload", "updated_at"])
 
     # A. Today is full -> automatically schedules onto tomorrow / next eligible day
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
@@ -944,12 +961,18 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
             workspace=ws,
             draft_id=str(draft.id),
             scheduled_post_id=None,
+            job=deferred_job,
         )
     assert res_tomorrow["ok"] is True
     assert res_tomorrow["scheduled"] is True
     post_tomorrow = ScheduledPost.objects.get(id=res_tomorrow["scheduled_post_id"])
     assert post_tomorrow.scheduled_for.astimezone(IST).date() > today_ist
     post_tomorrow.delete()
+    deferred_job.payload = {
+        **(deferred_job.payload or {}),
+        "scheduled_post_id": None,
+    }
+    deferred_job.save(update_fields=["payload", "updated_at"])
 
     # B. Temporarily paused during render -> preserves asset + quality gate & marks deferred;
     #    once unpaused, scheduler tick recovers it without duplicate VideoProject or RENDER_VIDEO jobs
@@ -964,6 +987,7 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
             workspace=ws,
             draft_id=str(draft.id),
             scheduled_post_id=None,
+            job=deferred_job,
         )
     assert res_paused["quality_gate"]["passed"] is True
     assert res_paused["deferred"] is True
@@ -984,12 +1008,17 @@ def test_quota_full_today_defers_completed_reel_to_next_day_and_recovers_on_tick
         "apps.commerce.discovery_v2.run_product_research_v2", return_value={"skipped": True}
     ), patch("apps.automation.campaign.send_campaign_approval_reminders", return_value={"sent": 0}):
         tick_res = run_due_daily_automation_ticks(worker_id="tick-recovery-test")
+        second_tick_res = run_due_daily_automation_ticks(worker_id="tick-recovery-test-2")
 
     recoveries = tick_res["autopilot_v6_recovery"]
     assert any(r["scheduled_count"] >= 1 for r in recoveries)
     recovered_post = ScheduledPost.objects.filter(workspace=ws, product=target_prod, media_asset=reel_asset).first()
     assert recovered_post is not None
     assert recovered_post.scheduled_for.astimezone(IST).date() > today_ist
+    deferred_job.refresh_from_db()
+    assert deferred_job.payload.get("scheduled_post_id") == str(recovered_post.id)
+    assert ScheduledPost.objects.filter(workspace=ws, product=target_prod, content_kind="reel").count() == 1
+    assert not any(r["scheduled_count"] > 0 for r in second_tick_res["autopilot_v6_recovery"])
     assert VideoProject.objects.filter(workspace=ws, product=target_prod).count() == vp_count_before
     assert AutomationJob.objects.filter(workspace=ws, job_type=AutomationJob.JobType.RENDER_VIDEO).count() == render_jobs_before
 
@@ -1002,7 +1031,7 @@ def test_autopilot_v6_reuses_completed_media_without_duplicate_renders(autopilot
 
     # A. Daily campaign preparation at 13:30 IST (1 open Reel slot at 19:00 + 3 open Image slots at 15:00/17:00/20:00).
     #    Two eligible products respect zero same-day product repetition and reuse both completed assets.
-    afternoon_ist = datetime(2026, 12, 31, 13, 30, tzinfo=IST)
+    afternoon_ist = timezone.now().astimezone(IST).replace(hour=13, minute=30, second=0, microsecond=0)
     prod_reel = _create_verified_product(ws, net, asin="B09REUSE01")
     prod_reel.status = Product.Status.APPROVED
     prod_reel.verified_at = afternoon_ist - timedelta(days=1)
@@ -1079,7 +1108,7 @@ def test_autopilot_v6_reuses_completed_media_without_duplicate_renders(autopilot
         codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
     )
 
-    clean_day_ist = datetime(2027, 1, 2, 6, 0, tzinfo=IST)
+    clean_day_ist = (afternoon_ist + timedelta(days=2)).replace(hour=6, minute=0, second=0, microsecond=0)
     with override_settings(GEMINI_API_KEY=""), patch(
         "apps.automation.autopilot_v6._ist_now", return_value=clean_day_ist
     ), patch("apps.automation.autopilot_v6.timezone.now", return_value=clean_day_ist), patch(
@@ -1138,7 +1167,7 @@ def test_auto_validated_dry_run_post_executes_publishing_pipeline_and_preserves_
         verified_by_ffprobe=True,
         codec_info={"music_only": True, "music_track_id": "upbeat_pulse_1"},
     )
-    morning_ist = datetime(2026, 12, 31, 6, 0, tzinfo=IST)
+    morning_ist = timezone.now().astimezone(IST).replace(hour=6, minute=0, second=0, microsecond=0)
     with patch("apps.automation.autopilot_v6.timezone.now", return_value=morning_ist):
         res = _attach_rendered_asset_to_draft_and_post(
             reel_asset,
