@@ -37,5 +37,6 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "wrangler": "^4.177.0"
-  }
+  },
+  "packageManager": "npm@11.4.2"
 }
