@@ -484,6 +484,10 @@ def resolve_scene_backgrounds(
                 "bg_bottom": bg_bottom,
                 "primary": contrast["effective_accent"],
                 "secondary": contrast["secondary"],
+                "raw_primary": primary,
+                "raw_secondary": secondary,
+                "custom_primary_color": cfg["primary_color"],
+                "custom_secondary_color": cfg["secondary_color"],
                 "is_light": contrast["is_light"],
                 "luminance": contrast["luminance"],
                 "text_primary": contrast["text_primary"],
@@ -500,12 +504,17 @@ def resolve_scene_backgrounds(
         )
 
     lead = scene_specs[0]
+    excluded_ids = [str(x).strip().lower() for x in recent_background_ids if x]
     return {
         "mode": mode,
         "preset_id": base["id"],
+        "primary_preset_id": base["id"],
         "preset_label": base["label"],
         "primary_color": lead["primary"],
         "secondary_color": lead["secondary"],
+        "custom_primary_color": cfg["primary_color"],
+        "custom_secondary_color": cfg["secondary_color"],
+        "excluded_background_ids": excluded_ids,
         "gradient_intensity": intensity,
         "spotlight_position": cfg["spotlight_position"],
         "bg_blur": cfg["bg_blur"],

@@ -320,6 +320,9 @@ def build_layer_motion_expr(
     style_id: str,
     speed: float = 1.0,
     intensity: float = 0.75,
+    output_width: int = REEL_WIDTH,
+    output_height: int = REEL_HEIGHT,
+    fps: int = REEL_FPS,
 ) -> str:
     """Build safe, aspect-preserving FFmpeg 4.4+ zoompan expression per independent layer.
 
@@ -329,6 +332,10 @@ def build_layer_motion_expr(
     total_f = max(1, int(frames))
     sp = max(0.5, min(2.0, float(speed)))
     amp = max(0.0, min(1.0, float(intensity)))
+    out_w = max(2, int(output_width))
+    out_h = max(2, int(output_height))
+    out_fps = max(1, int(fps))
+    px_scale = max(0.2, float(out_w) / float(REEL_WIDTH))
     # Effective motion progress rate: faster speeds complete motion arcs sooner while holding smoothly
     prog = f"min(on*{sp:.2f}/{total_f},1)"
     osc = f"sin(2*PI*on*{sp:.2f}/{total_f})"
@@ -338,14 +345,14 @@ def build_layer_motion_expr(
     variant = scene_idx % 4
 
     # Base zoompan dimensions match each layer's target canvas to preserve exact aspect ratio
-    out_size = f"{REEL_WIDTH}x{REEL_HEIGHT}"
+    out_size = f"{out_w}x{out_h}"
 
     if layer == "bg":
         z_delta = round(0.02 + 0.065 * amp, 4)
-        pan_px = round(10 + 28 * amp, 1)
+        pan_px = round((10 + 28 * amp) * px_scale, 1)
         if canonical in ("minimal_studio_motion", "luxury_pedestal"):
             z_delta = round(0.015 + 0.03 * amp, 4)
-            pan_px = round(6 + 14 * amp, 1)
+            pan_px = round((6 + 14 * amp) * px_scale, 1)
         if variant % 2 == 0:
             z_expr = f"min(1.0+{z_delta}*{prog},{_clamp_zoom(1.0 + z_delta, 1.0, 1.14)})"
             x_expr = f"iw/2-(iw/zoom/2)+{pan_px}*{osc}"
@@ -355,40 +362,40 @@ def build_layer_motion_expr(
             z_expr = f"max({z_top}-{z_delta}*{prog},1.0)"
             x_expr = f"iw/2-(iw/zoom/2)-{pan_px}*{osc}"
             y_expr = f"ih/2-(ih/zoom/2)+{round(pan_px * 0.65, 1)}*{osc}"
-        return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={REEL_FPS}"
+        return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={out_fps}"
 
     if layer == "shadow":
         # Shadow breathes subtly opposite to the floating subject for grounded 3D depth
         z_delta = round(0.015 + 0.06 * amp, 4)
-        sx = round(8 + 26 * amp, 1)
-        sy = round(6 + 18 * amp, 1)
+        sx = round((8 + 26 * amp) * px_scale, 1)
+        sy = round((6 + 18 * amp) * px_scale, 1)
         sign = -1 if canonical in ("dramatic_shadow_reveal", "dynamic_parallax") else 1
         if canonical == "dramatic_shadow_reveal":
-            sx = round(18 + 44 * amp, 1)
-            sy = round(10 + 26 * amp, 1)
+            sx = round((18 + 44 * amp) * px_scale, 1)
+            sy = round((10 + 26 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_delta}*{prog},{_clamp_zoom(1.0 + z_delta, 1.0, 1.16)})"
         x_expr = f"iw/2-(iw/zoom/2)+{sign * sx}*{osc}"
         y_expr = f"ih/2-(ih/zoom/2)-{sy}*{cos_osc}"
-        return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={REEL_FPS}"
+        return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={out_fps}"
 
     # Subject hero layer: 12 distinct unmistakable motion signatures (aspect-ratio safe)
     if canonical == "floating_reveal":
         z_d = round(0.04 + 0.07 * amp, 4)
-        bob = round(10 + 26 * amp, 1)
+        bob = round((10 + 26 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
         x_expr = f"iw/2-(iw/zoom/2)+{round(bob * 0.45, 1)}*{osc}"
         y_expr = f"ih/2-(ih/zoom/2)+{bob}*{osc}"
     elif canonical == "luxury_pedestal":
         z_d = round(0.03 + 0.055 * amp, 4)
-        rise = round(8 + 18 * amp, 1)
+        rise = round((8 + 18 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round(6 + 10 * amp, 1)}*{osc}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((6 + 10 * amp) * px_scale, 1)}*{osc}"
         y_expr = f"ih/2-(ih/zoom/2)+{rise}*(1-{prog})"
     elif canonical == "spotlight_reveal":
         z_d = round(0.05 + 0.09 * amp, 4)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round(10 + 20 * amp, 1)}*{cos_osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round(8 + 16 * amp, 1)}*{osc}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((10 + 20 * amp) * px_scale, 1)}*{cos_osc}"
+        y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 16 * amp) * px_scale, 1)}*{osc}"
     elif canonical == "macro_detail_zoom":
         z_d = round(0.08 + 0.14 * amp, 4)
         if variant % 2 == 0:
@@ -405,13 +412,13 @@ def build_layer_motion_expr(
         z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
         if variant % 2 == 0:
             x_expr = f"(iw-iw/zoom)*(0.10+0.80*{prog})"
-            y_expr = f"ih/2-(ih/zoom/2)-{round(8 + 14 * amp, 1)}*{osc}"
+            y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 14 * amp) * px_scale, 1)}*{osc}"
         else:
             x_expr = f"(iw-iw/zoom)*(0.90-0.80*{prog})"
             y_expr = f"(ih-ih/zoom)*(0.25+0.50*{prog})"
     elif canonical == "dynamic_parallax":
         z_d = round(0.05 + 0.09 * amp, 4)
-        drift = round(12 + 24 * amp, 1)
+        drift = round((12 + 24 * amp) * px_scale, 1)
         if variant % 2 == 0:
             z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
             x_expr = f"(iw-iw/zoom)*(0.18+0.64*{prog})+{drift}*{osc}"
@@ -432,20 +439,20 @@ def build_layer_motion_expr(
             y_expr = f"(ih-ih/zoom)*(0.14+0.72*{prog})"
     elif canonical == "animated_reflection":
         z_d = round(0.03 + 0.06 * amp, 4)
-        sway = round(8 + 16 * amp, 1)
+        sway = round((8 + 16 * amp) * px_scale, 1)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
         x_expr = f"iw/2-(iw/zoom/2)+{sway}*{osc}"
         y_expr = f"ih/2-(ih/zoom/2)+{round(sway * 0.45, 1)}*{cos_osc}"
     elif canonical == "split_screen_features":
         z_d = round(0.04 + 0.07 * amp, 4)
         z_expr = f"min(1.01+{z_d}*{prog},{_clamp_zoom(1.01 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)-{round(6 + 12 * amp, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round(8 + 16 * amp, 1)}*{prog}"
+        x_expr = f"iw/2-(iw/zoom/2)-{round((6 + 12 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"ih/2-(ih/zoom/2)-{round((8 + 16 * amp) * px_scale, 1)}*{prog}"
     elif canonical == "dramatic_shadow_reveal":
         z_d = round(0.05 + 0.09 * amp, 4)
         z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
-        x_expr = f"iw/2-(iw/zoom/2)+{round(10 + 22 * amp, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)-{round(12 + 20 * amp, 1)}*{prog}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((10 + 22 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"ih/2-(ih/zoom/2)-{round((12 + 20 * amp) * px_scale, 1)}*{prog}"
     elif canonical == "minimal_studio_motion":
         z_d = round(0.02 + 0.045 * amp, 4)
         if variant % 2 == 0:
@@ -453,17 +460,17 @@ def build_layer_motion_expr(
         else:
             z_top = _clamp_zoom(1.0 + z_d, 1.0, 1.09)
             z_expr = f"max({z_top}-{z_d}*{prog},1.0)"
-        x_expr = f"iw/2-(iw/zoom/2)+{round(4 + 8 * amp, 1)}*{osc}"
-        y_expr = f"ih/2-(ih/zoom/2)+{round(4 + 8 * amp, 1)}*{cos_osc}"
+        x_expr = f"iw/2-(iw/zoom/2)+{round((4 + 8 * amp) * px_scale, 1)}*{osc}"
+        y_expr = f"ih/2-(ih/zoom/2)+{round((4 + 8 * amp) * px_scale, 1)}*{cos_osc}"
     elif canonical == "ugc_handheld":
         z_d = round(0.05 + 0.09 * amp, 4)
         z_expr = f"min(1.02+{z_d}*{prog},{_clamp_zoom(1.02 + z_d)})"
         x_expr = f"(iw-iw/zoom)*(0.48+0.12*{osc})"
-        y_expr = f"(ih-ih/zoom)*(0.54-0.12*{prog})+{round(8 + 12 * amp, 1)}*sin(3*PI*on*{sp:.2f}/{total_f})"
+        y_expr = f"(ih-ih/zoom)*(0.54-0.12*{prog})+{round((8 + 12 * amp) * px_scale, 1)}*sin(3*PI*on*{sp:.2f}/{total_f})"
     else:
         # cinematic_zoom
         z_d = round(0.05 + 0.09 * amp, 4)
-        drift = round(8 + 18 * amp, 1)
+        drift = round((8 + 18 * amp) * px_scale, 1)
         if variant % 2 == 0:
             z_expr = f"min(1.0+{z_d}*{prog},{_clamp_zoom(1.0 + z_d)})"
             x_expr = f"iw/2-(iw/zoom/2)+{drift}*{osc}"
@@ -474,7 +481,7 @@ def build_layer_motion_expr(
             x_expr = f"(iw-iw/zoom)*(0.28+0.44*{prog})"
             y_expr = f"ih/2-(ih/zoom/2)+{drift}*{osc}"
 
-    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={REEL_FPS}"
+    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d={total_f}:s={out_size}:fps={out_fps}"
 
 
 def hud_entrance_overlay_y(dur: float, speed: float = 1.0, intensity: float = 0.75) -> str:

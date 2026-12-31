@@ -105,7 +105,12 @@ def _parse_fps(rate_str: str | None) -> float:
         return 0.0
 
 
-def probe_video(video_path: str | Path) -> dict:
+def probe_video(
+    video_path: str | Path,
+    *,
+    expected_width: int = REEL_WIDTH,
+    expected_height: int = REEL_HEIGHT,
+) -> dict:
     """Validate rendered MP4 stream metadata using FFprobe."""
     path = Path(video_path)
     if not path.exists() or path.stat().st_size == 0:
@@ -131,8 +136,8 @@ def probe_video(video_path: str | Path) -> dict:
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if not v_stream or v_stream.get("codec_name") != "h264":
         raise ValueError("Rendered output is missing an H.264 video stream.")
-    if int(v_stream.get("width", 0)) != REEL_WIDTH or int(v_stream.get("height", 0)) != REEL_HEIGHT:
-        raise ValueError(f"Rendered output dimensions must be {REEL_WIDTH}x{REEL_HEIGHT}.")
+    if int(v_stream.get("width", 0)) != int(expected_width) or int(v_stream.get("height", 0)) != int(expected_height):
+        raise ValueError(f"Rendered output dimensions must be {expected_width}x{expected_height}.")
     if not a_stream or a_stream.get("codec_name") != "aac":
         raise ValueError("Rendered output is missing an AAC audio stream.")
     fps = _parse_fps(v_stream.get("r_frame_rate") or v_stream.get("avg_frame_rate"))
@@ -200,7 +205,11 @@ def compute_showcase_scene_timings(
         return [round(total, 3)], 0.0, []
 
     max_safe_trans = min(float(transition_duration), total / (n * 3.5))
-    eff_trans = round(max(0.18, max_safe_trans), 3) if total >= 3.5 else 0.0
+    eff_trans = (
+        round(max(0.18, max_safe_trans), 3)
+        if total >= 3.5
+        else (round(max(0.08, max_safe_trans), 3) if float(transition_duration) > 0 and total >= 1.5 else 0.0)
+    )
 
     # Target showcase cut fractions (excluding overlap)
     if n == 4:
@@ -223,7 +232,7 @@ def compute_showcase_scene_timings(
     # Snap each cut to nearest musical beat within safe bounds
     snapped_cuts: list[float] = []
     prev_cut = 0.0
-    min_seg = max(1.8, eff_trans * 2.5)
+    min_seg = max(1.8, eff_trans * 2.5) if total >= 5.0 else max(0.32, eff_trans * 2.0)
     for idx, ideal in enumerate(ideal_cuts):
         remaining_after = (n - 1 - idx) * min_seg
         low = prev_cut + min_seg
@@ -236,11 +245,12 @@ def compute_showcase_scene_timings(
     # Convert visible segment lengths into pre-overlap clip lengths for xfade
     boundaries = [0.0] + snapped_cuts + [total]
     visible_durs = [boundaries[i + 1] - boundaries[i] for i in range(n)]
+    min_clip = 0.6 if total >= 5.0 else 0.32
     clip_durs: list[float] = []
     for i, vd in enumerate(visible_durs):
         # Each interior cut overlaps eff_trans between clip[i] and clip[i+1]
         pad = eff_trans if i < n - 1 else 0.0
-        clip_durs.append(round(max(0.6, vd + pad), 3))
+        clip_durs.append(round(max(min_clip, vd + pad), 3))
 
     return clip_durs, eff_trans, snapped_cuts
 
@@ -781,6 +791,10 @@ def build_cinematic_layered_ffmpeg_cmd(
     music_volume: float = 0.75,
     enable_transitions: bool = True,
     motion_config: dict | None = None,
+    output_width: int = REEL_WIDTH,
+    output_height: int = REEL_HEIGHT,
+    fps: int = REEL_FPS,
+    preset: str = "medium",
 ) -> list[str]:
     """Build the FFmpeg command for Premium Product Motion V3 layered RGBA compositing.
 
@@ -794,6 +808,13 @@ def build_cinematic_layered_ffmpeg_cmd(
     if n_scenes == 0:
         raise ValueError("At least one scene layer specification is required.")
 
+    out_w = max(2, int(output_width) & ~1)
+    out_h = max(2, int(output_height) & ~1)
+    out_fps = max(1, int(fps))
+    bg_w = max(out_w, int(round(out_w * 1240 / REEL_WIDTH)) & ~1)
+    bg_h = max(out_h, int(round(out_h * 2204 / REEL_HEIGHT)) & ~1)
+    is_test_res = (out_w < REEL_WIDTH or out_h < REEL_HEIGHT)
+
     norm_motion = normalize_motion_config(motion_config) if motion_config else {"mode": "manual", "style": None, "speed": 1.0, "intensity": 0.75}
     raw_style = norm_motion.get("style") or animation_style or "cinematic_zoom"
     resolved_style = resolve_motion_style(str(raw_style))
@@ -801,7 +822,7 @@ def build_cinematic_layered_ffmpeg_cmd(
     motion_speed = float(norm_motion["speed"])
     motion_intensity = float(norm_motion["intensity"])
     default_trans = float(resolved_style["default_transition_sec"])
-    safe_dur = max(5.0, float(total_duration))
+    safe_dur = max(1.5, float(total_duration)) if is_test_res else max(5.0, float(total_duration))
 
     durations, eff_trans, _ = compute_showcase_scene_timings(
         total_duration=safe_dur,
@@ -848,13 +869,14 @@ def build_cinematic_layered_ffmpeg_cmd(
     cmd.extend(["-stream_loop", "-1", "-i", str(music_audio_path)])
 
     filter_parts: list[str] = []
+    blur_scale = max(0.25, float(out_w) / float(REEL_WIDTH))
     for idx in range(n_scenes):
         dur = durations[idx]
-        frames = max(REEL_FPS, int(round(dur * REEL_FPS)))
+        frames = max(4 if is_test_res else out_fps, int(round(dur * out_fps)))
         bg_i, subj_i, hud_i, shd_i = scene_input_indices[idx]
         bg_spec = scene_layers[idx].get("bg_spec") if isinstance(scene_layers[idx], dict) else None
 
-        # 1. Background layer: offset drift + Dynamic Background Engine lighting/blur/spotlight
+        # 1. Background layer: static blur BEFORE zoompan (vastly faster), then drift + hue/vignette
         bg_motion = build_layer_motion_expr(
             layer="bg",
             scene_idx=idx,
@@ -862,19 +884,23 @@ def build_cinematic_layered_ffmpeg_cmd(
             style_id=style_key,
             speed=motion_speed,
             intensity=motion_intensity,
+            output_width=out_w,
+            output_height=out_h,
+            fps=out_fps,
         )
-        bg_extra: list[str] = []
+        bg_pre_filters: list[str] = []
+        bg_post_filters: list[str] = []
         if isinstance(bg_spec, dict):
             bg_int = max(0.0, min(1.0, float(bg_spec.get("gradient_intensity", 0.75))))
             blur_val = max(0, min(100, int(bg_spec.get("bg_blur", 0))))
             spot_pos = str(bg_spec.get("spotlight_position") or "top")
             if blur_val >= 8:
-                sigma = round((blur_val / 100.0) * 8.0, 2)
-                bg_extra.append(f"gblur=sigma={sigma:.2f}")
+                sigma = round(max(0.5, (blur_val / 100.0) * 8.0 * blur_scale), 2)
+                bg_pre_filters.append(f"gblur=sigma={sigma:.2f}")
             if bg_int >= 0.15:
                 hue_deg = round(3.0 + bg_int * 10.0, 2)
                 sat_amp = round(0.04 + bg_int * 0.10, 3)
-                bg_extra.append(
+                bg_post_filters.append(
                     f"hue=h='{hue_deg}*sin(2*PI*t/6.0)':s='1+{sat_amp}*sin(2*PI*t/4.5)'"
                 )
             spot_anchors = {
@@ -886,11 +912,12 @@ def build_cinematic_layered_ffmpeg_cmd(
             }
             vx, vy = spot_anchors.get(spot_pos, ("w/2", "h*0.24"))
             if not bg_spec.get("is_light", False):
-                bg_extra.append(f"vignette=angle=PI/5:x0={vx}:y0={vy}")
-        extra_chain = ("," + ",".join(bg_extra)) if bg_extra else ""
+                bg_post_filters.append(f"vignette=angle=PI/5:x0={vx}:y0={vy}")
+        pre_chain = ("," + ",".join(bg_pre_filters)) if bg_pre_filters else ""
+        post_chain = ("," + ",".join(bg_post_filters)) if bg_post_filters else ""
         filter_parts.append(
-            f"[{bg_i}:v]scale=1240:2204:force_original_aspect_ratio=increase,"
-            f"crop=1240:2204,{bg_motion}{extra_chain},setsar=1,format=rgba[bg{idx}]"
+            f"[{bg_i}:v]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,"
+            f"crop={bg_w}:{bg_h}{pre_chain},{bg_motion}{post_chain},setsar=1,format=rgba[bg{idx}]"
         )
 
         # 2. Optional independent shadow/rim layer (opposite drift & breathing depth)
@@ -903,9 +930,12 @@ def build_cinematic_layered_ffmpeg_cmd(
                 style_id=style_key,
                 speed=motion_speed,
                 intensity=motion_intensity,
+                output_width=out_w,
+                output_height=out_h,
+                fps=out_fps,
             )
             filter_parts.append(
-                f"[{shd_i}:v]scale=1080:1920,"
+                f"[{shd_i}:v]scale={out_w}:{out_h},"
                 f"{shd_motion},setsar=1,format=rgba[shd{idx}]"
             )
             filter_parts.append(f"[{base_lbl}][shd{idx}]overlay=format=auto[bsh{idx}]")
@@ -919,18 +949,21 @@ def build_cinematic_layered_ffmpeg_cmd(
             style_id=style_key,
             speed=motion_speed,
             intensity=motion_intensity,
+            output_width=out_w,
+            output_height=out_h,
+            fps=out_fps,
         )
         filter_parts.append(
-            f"[{subj_i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
+            f"[{subj_i}:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+            f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,{subj_motion},setsar=1,format=rgba[subj{idx}]"
         )
         filter_parts.append(f"[{base_lbl}][subj{idx}]overlay=format=auto[bs{idx}]")
 
         # 4. HUD text, animated feature cards & verified counters (independent slide-up + alpha fade)
-        hud_fade_dur = round(min(0.50, max(0.18, (dur * 0.16) / max(0.5, motion_speed))), 2)
+        hud_fade_dur = round(min(0.50, max(0.12 if is_test_res else 0.18, (dur * 0.16) / max(0.5, motion_speed))), 2)
         hud_y_expr = hud_entrance_overlay_y(dur, speed=motion_speed, intensity=motion_intensity)
         filter_parts.append(
-            f"[{hud_i}:v]scale=1080:1920,"
+            f"[{hud_i}:v]scale={out_w}:{out_h},"
             f"setsar=1,format=rgba,fade=t=in:st=0:d={hud_fade_dur:.2f}:alpha=1[hud{idx}]"
         )
         filter_parts.append(
@@ -959,12 +992,14 @@ def build_cinematic_layered_ffmpeg_cmd(
         merged_label = "vcat"
 
     safe_vol = max(0.05, min(1.0, float(music_volume)))
-    fade_out_start = max(0.0, safe_dur - 1.2)
+    af_in_dur = round(min(0.6, safe_dur * 0.2), 2)
+    af_out_dur = round(min(1.2, safe_dur * 0.35), 2)
+    fade_out_start = max(0.0, safe_dur - af_out_dur)
     filter_parts.append(
         f"[{audio_idx}:a]atrim=0:{safe_dur:.3f},asetpts=PTS-STARTPTS,"
         f"volume={safe_vol:.2f},"
-        f"afade=t=in:st=0:d=0.6,"
-        f"afade=t=out:st={fade_out_start:.2f}:d=1.2[aout]"
+        f"afade=t=in:st=0:d={af_in_dur:.2f},"
+        f"afade=t=out:st={fade_out_start:.2f}:d={af_out_dur:.2f}[aout]"
     )
 
     cmd.extend([
@@ -973,9 +1008,9 @@ def build_cinematic_layered_ffmpeg_cmd(
         "-map", "[aout]",
         "-t", f"{safe_dur:.3f}",
         "-c:v", "libx264",
-        "-preset", "medium",
+        "-preset", str(preset),
         "-crf", "20",
-        "-r", str(REEL_FPS),
+        "-r", str(out_fps),
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "128k",
@@ -997,8 +1032,14 @@ def render_cinematic_layered_reel(
     animation_style: str = "cinematic_zoom",
     music_volume: float = 0.75,
     motion_config: dict | None = None,
+    output_width: int = REEL_WIDTH,
+    output_height: int = REEL_HEIGHT,
+    fps: int = REEL_FPS,
+    preset: str = "medium",
 ) -> dict:
     """Render a Premium Product Motion V3 commercial using independent RGBA layers."""
+    import time
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found on PATH.")
@@ -1009,6 +1050,9 @@ def render_cinematic_layered_reel(
     if n_scenes == 0:
         raise ValueError("At least one scene layer specification is required.")
 
+    out_w = max(2, int(output_width) & ~1)
+    out_h = max(2, int(output_height) & ~1)
+    out_fps = max(1, int(fps))
     norm_motion = normalize_motion_config(motion_config) if motion_config else {"mode": "manual", "style": None, "speed": 1.0, "intensity": 0.75}
     raw_style = norm_motion.get("style") or animation_style or "cinematic_zoom"
     resolved_style = resolve_motion_style(str(raw_style))
@@ -1017,6 +1061,7 @@ def render_cinematic_layered_reel(
     ffmpeg_ver = get_ffmpeg_version(ffmpeg)
     git_sha = get_git_commit_sha()
 
+    t_start = time.monotonic()
     cmd = build_cinematic_layered_ffmpeg_cmd(
         ffmpeg_bin=ffmpeg,
         scene_layers=scene_layers,
@@ -1028,6 +1073,10 @@ def render_cinematic_layered_reel(
         music_volume=music_volume,
         enable_transitions=used_transitions,
         motion_config=norm_motion,
+        output_width=out_w,
+        output_height=out_h,
+        fps=out_fps,
+        preset=preset,
     )
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0 and used_transitions:
@@ -1043,8 +1092,13 @@ def render_cinematic_layered_reel(
             music_volume=music_volume,
             enable_transitions=False,
             motion_config=norm_motion,
+            output_width=out_w,
+            output_height=out_h,
+            fps=out_fps,
+            preset=preset,
         )
         res = subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=360)
+    render_elapsed = round(time.monotonic() - t_start, 3)
 
     if res.returncode != 0:
         first_err = _extract_first_ffmpeg_error(res.stderr)
@@ -1053,13 +1107,14 @@ def render_cinematic_layered_reel(
             f"FFmpeg layered cinematic render error (version: {ffmpeg_ver}): {first_err} | details: {err_tail}"
         )
 
+    eff_dur = max(1.5, float(total_duration)) if (out_w < REEL_WIDTH or out_h < REEL_HEIGHT) else max(5.0, float(total_duration))
     _, _, beat_cuts = compute_showcase_scene_timings(
-        total_duration=total_duration,
+        total_duration=eff_dur,
         scene_count=n_scenes,
         bpm=bpm,
         transition_duration=float(resolved_style["default_transition_sec"]) if used_transitions else 0.0,
     )
-    probe = probe_video(out)
+    probe = probe_video(out, expected_width=out_w, expected_height=out_h)
     dur = float(probe.get("duration_seconds") or 0)
     probe["scene_count"] = n_scenes
     probe["animation_style"] = style_key
@@ -1078,6 +1133,8 @@ def render_cinematic_layered_reel(
     probe["ffmpeg_version"] = ffmpeg_ver
     probe["git_commit_sha"] = git_sha
     probe["has_transitions"] = used_transitions
+    probe["render_elapsed_seconds"] = render_elapsed
+    probe["render_preset"] = str(preset)
     probe["target_15_25s_met"] = TARGET_MIN_DURATION_SECONDS <= dur <= TARGET_MAX_DURATION_SECONDS
     return probe
 

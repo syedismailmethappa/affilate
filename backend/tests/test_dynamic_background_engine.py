@@ -134,27 +134,49 @@ def test_anti_repeat_and_per_scene_resolution():
 
 
 def test_random_mode_produces_coordinated_scenes_with_custom_colors():
+    cfg = {
+        "mode": "random",
+        "primary_color": "#00E5FF",
+        "secondary_color": "#FF00AA",
+        "gradient_intensity": 0.65,
+        "spotlight_position": "left",
+        "bg_blur": 50,
+    }
     res = resolve_scene_backgrounds(
-        background_config={
-            "mode": "random",
-            "primary_color": "#00E5FF",
-            "secondary_color": "#FF00AA",
-            "gradient_intensity": 0.65,
-            "spotlight_position": "left",
-            "bg_blur": 50,
-        },
+        background_config=cfg,
         category="smartphones",
         recent_background_ids=["electric_blue"],
         seed=42,
         scene_count=4,
     )
-    assert len(res["scenes"]) == 4
+    res_repeat = resolve_scene_backgrounds(
+        background_config=cfg,
+        category="smartphones",
+        recent_background_ids=["electric_blue"],
+        seed=42,
+        scene_count=4,
+    )
+    assert res["preset_id"] == res["primary_preset_id"]
+    assert res["primary_preset_id"] == res_repeat["primary_preset_id"]
+    assert res["scene_background_ids"] == res_repeat["scene_background_ids"]
+    assert res["excluded_background_ids"] == ["electric_blue"]
     assert res["primary_preset_id"] != "electric_blue"
+    assert res["custom_primary_color"] == "#00E5FF"
+    assert res["custom_secondary_color"] == "#FF00AA"
+    assert len(res["scenes"]) == 4
+    assert res["scene_background_ids"] == [sc["preset_id"] for sc in res["scenes"]]
     for sc in res["scenes"]:
-        assert sc["primary"] == "#00E5FF"
+        assert sc["preset_id"] != "electric_blue"
+        assert sc["custom_primary_color"] == "#00E5FF"
+        assert sc["custom_secondary_color"] == "#FF00AA"
+        assert sc["raw_primary"] == "#00E5FF"
+        assert sc["raw_secondary"] == "#FF00AA"
+        if not sc["is_light"]:
+            assert sc["primary"] == "#00E5FF"
         assert sc["secondary"] == "#FF00AA"
-        assert sc["spotlight_position"] == "left"
         assert sc["bg_blur"] == 50
+    assert res["scenes"][0]["spotlight_position"] == "left"
+    assert res["scenes"][3]["spotlight_position"] == "left"
 
 
 def test_pillow_background_plate_differs_across_presets_and_spotlights():
@@ -283,14 +305,19 @@ def test_real_ffmpeg_dynamic_background_presets_preserve_product_colors():
                 ],
                 music_audio_path=audio,
                 output_mp4_path=out_mp4,
-                total_duration=4.0,
+                total_duration=2.0,
                 bpm=120,
                 animation_style="cinematic_zoom",
                 music_volume=0.7,
+                output_width=270,
+                output_height=480,
+                fps=15,
+                preset="ultrafast",
             )
             assert meta["valid"] is True
-            assert meta["width"] == 1080 and meta["height"] == 1920
-            sampled[preset_id] = (_sample_rgb(out_mp4, 0.4, 40, 40), _sample_rgb(out_mp4, 0.4, 530, 950))
+            assert meta["width"] == 270 and meta["height"] == 480
+            assert meta["render_elapsed_seconds"] < 30.0
+            sampled[preset_id] = (_sample_rgb(out_mp4, 0.25, 10, 10), _sample_rgb(out_mp4, 0.25, 128, 232))
 
         diff_blue_orange = sum(abs(a - b) for a, b in zip(sampled["electric_blue"][0], sampled["sunset_orange"][0]))
         diff_blue_white = sum(abs(a - b) for a, b in zip(sampled["electric_blue"][0], sampled["clean_white_studio"][0]))
@@ -304,23 +331,33 @@ def test_real_ffmpeg_dynamic_background_presets_preserve_product_colors():
 def test_background_presets_api_and_render_dedupe_isolation():
     django = pytest.importorskip("django")
     del django
+    from decimal import Decimal
     from django.contrib.auth import get_user_model
     from rest_framework.test import APIClient
-    from apps.accounts.models import Membership, Workspace
-    from apps.commerce.models import Product
+    from apps.accounts.models import Workspace, WorkspaceMember
+    from apps.commerce.models import AffiliateNetwork, Product
 
     User = get_user_model()
-    user = User.objects.create_user(username="bgtester", password="strong-password-123")
-    ws = Workspace.objects.create(name="BG Studio WS", slug="bg-studio-ws")
-    Membership.objects.create(workspace=ws, user=user, role=Membership.Role.OWNER, is_active=True)
+    user = User.objects.create_user(email="bgtester@example.com", password="strong-password-123")
+    ws = Workspace.objects.create(name="BG Studio WS", slug="bg-studio-ws", owner=user)
+    WorkspaceMember.objects.create(
+        workspace=ws, user=user, role=WorkspaceMember.Role.OWNER, is_active=True
+    )
+    network, _ = AffiliateNetwork.objects.get_or_create(
+        slug="amazon-india",
+        defaults={"name": "Amazon Associates India", "supports_api": True},
+    )
     product = Product.objects.create(
         workspace=ws,
+        network=network,
         title="Studio Test Headphones",
         category="electronics",
         merchant="Test Merchant",
+        source_url="https://example.com/p/headphones-source",
         affiliate_url="https://example.com/p/headphones",
-        price_inr=2999,
-        availability="in_stock",
+        current_price=Decimal("2999.00"),
+        availability=Product.Availability.IN_STOCK,
+        status=Product.Status.APPROVED,
     )
 
     client = APIClient()

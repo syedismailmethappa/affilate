@@ -981,7 +981,8 @@ class StudioRenderReelView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        animation_style = str(request.data.get("animation_style") or "cinematic_zoom").strip().lower()
+        requested_animation_style = str(request.data.get("animation_style") or "cinematic_zoom").strip().lower()
+        animation_style = requested_animation_style
         if animation_style not in ANIMATION_STYLES:
             return Response(
                 {"detail": f"Unsupported animation_style '{animation_style}'."},
@@ -1159,6 +1160,7 @@ class StudioRenderReelView(APIView):
                 "music_mood": music_mood,
                 "music_track_id": music_track_id,
                 "animation_style": animation_style,
+                "requested_animation_style": requested_animation_style,
                 "animation_intensity": animation_intensity,
                 "template_id": template_id,
                 "layered_composition": bool(music_only),

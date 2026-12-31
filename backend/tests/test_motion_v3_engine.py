@@ -210,57 +210,92 @@ def test_real_ffmpeg_all_12_styles_parse_and_render_frames():
             for _ in range(4)
         ]
 
-        # Smoke-execute every single one of the 12 styles through real FFmpeg 4.4+
+        # Test EVERY ONE of the 12 motion styles through real unmocked FFmpeg + FFprobe
+        # using compact test resolution/fps/duration for fast deterministic execution.
+        style_diagnostics: dict[str, dict] = {}
         for style in MOTION_STYLES:
             out_check = str(td / f"check_{style['id']}.mp4")
-            cmd = build_cinematic_layered_ffmpeg_cmd(
-                ffmpeg_bin="ffmpeg",
+            meta = render_cinematic_layered_reel(
                 scene_layers=layers,
                 music_audio_path=audio,
                 output_mp4_path=out_check,
-                total_duration=4.0,
+                total_duration=2.0,
                 bpm=120,
                 animation_style=style["id"],
                 music_volume=0.7,
-                enable_transitions=True,
                 motion_config={"mode": "manual", "style": style["id"], "speed": 1.2, "intensity": 0.85},
+                output_width=270,
+                output_height=480,
+                fps=15,
+                preset="ultrafast",
             )
-            # Limit to 2 frames for ultra-fast full-graph validation on all 12 styles
-            cmd = cmd[:-1] + ["-frames:v", "2", cmd[-1]]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            assert res.returncode == 0, f"FFmpeg failed for {style['id']}: {res.stderr[-400:]}"
+            assert meta["valid"] is True, f"Invalid FFprobe output for {style['id']}"
+            assert meta["width"] == 270 and meta["height"] == 480
+            assert meta["video_codec"] == "h264" and meta["audio_codec"] == "aac"
+            assert meta["motion_style"] == style["id"]
+            assert meta["independent_shadow_layer"] is True
+            assert meta["render_elapsed_seconds"] < 30.0
+            style_diagnostics[style["id"]] = {
+                "elapsed_s": meta["render_elapsed_seconds"],
+                "duration_s": meta["duration_seconds"],
+                "size_bytes": meta["file_size_bytes"],
+                "has_transitions": meta["has_transitions"],
+            }
+        assert len(style_diagnostics) == 12
 
-        # Full MP4 render proving valid probe, preserved product color, and visible motion difference
-        out_float = str(td / "full_float.mp4")
-        out_diag = str(td / "full_diag.mp4")
-        meta_float = render_cinematic_layered_reel(
+        # Confirm two distinct motion styles produce visibly different frame bytes
+        f_float = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error", "-ss", "0.4", "-i", str(td / "check_floating_reveal.mp4"),
+                "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+        )
+        f_diag = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error", "-ss", "0.4", "-i", str(td / "check_diagonal_product_entry.mp4"),
+                "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+        )
+        avg_diff = sum(abs(a - b) for a, b in zip(f_float, f_diag)) / len(f_float)
+        assert avg_diff > 2.0, f"Expected visibly distinct motion frames, got avg_diff={avg_diff:.3f}"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not available")
+def test_real_ffmpeg_full_hd_1080x1920_end_to_end():
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        audio, bg, shd, subj, hud = _make_test_assets(td)
+        bg_spec = resolve_scene_backgrounds(
+            background_config={"mode": "manual", "preset_id": "electric_blue"}
+        )["scenes"][0]
+        layers = [
+            {"bg_path": bg, "shadow_path": shd, "subject_path": subj, "hud_path": hud, "bg_spec": bg_spec}
+            for _ in range(4)
+        ]
+
+        out_hd = str(td / "full_hd_float.mp4")
+        meta = render_cinematic_layered_reel(
             scene_layers=layers,
             music_audio_path=audio,
-            output_mp4_path=out_float,
-            total_duration=4.0,
+            output_mp4_path=out_hd,
+            total_duration=5.0,
             bpm=120,
             animation_style="floating_reveal",
             music_volume=0.7,
-            motion_config={"mode": "manual", "style": "floating_reveal", "speed": 0.8, "intensity": 0.85},
+            motion_config={"mode": "manual", "style": "floating_reveal", "speed": 1.0, "intensity": 0.85},
         )
-        meta_diag = render_cinematic_layered_reel(
-            scene_layers=layers,
-            music_audio_path=audio,
-            output_mp4_path=out_diag,
-            total_duration=4.0,
-            bpm=120,
-            animation_style="diagonal_product_entry",
-            music_volume=0.7,
-            motion_config={"mode": "manual", "style": "diagonal_product_entry", "speed": 1.8, "intensity": 0.95},
-        )
-        assert meta_float["valid"] is True and meta_float["renderer_version"] == MOTION_RENDERER_VERSION
-        assert meta_float["independent_shadow_layer"] is True
-        assert meta_diag["valid"] is True and meta_diag["width"] == 1080 and meta_diag["height"] == 1920
+        assert meta["valid"] is True
+        assert meta["renderer_version"] == MOTION_RENDERER_VERSION
+        assert meta["independent_shadow_layer"] is True
+        assert meta["width"] == 1080 and meta["height"] == 1920
+        assert meta["fps"] == 30.0
+        assert meta["video_codec"] == "h264" and meta["audio_codec"] == "aac"
+        assert meta["render_elapsed_seconds"] > 0
 
         # Extract center product RGB and verify original green product pixels stay unaltered
         raw_subj = subprocess.check_output(
             [
-                "ffmpeg", "-v", "error", "-ss", "0.5", "-i", out_float,
+                "ffmpeg", "-v", "error", "-ss", "0.5", "-i", out_hd,
                 "-frames:v", "1", "-vf", "crop=16:16:530:950",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
@@ -268,38 +303,38 @@ def test_real_ffmpeg_all_12_styles_parse_and_render_frames():
         r, g, b = sum(raw_subj[0::3]) // 256, sum(raw_subj[1::3]) // 256, sum(raw_subj[2::3]) // 256
         assert g > 180 and g > r + 120 and g > b + 120, f"Product color altered: {(r, g, b)}"
 
-        # Confirm two styles produce distinct frame bytes at mid-scene timestamp
-        f_float = subprocess.check_output(
-            ["ffmpeg", "-v", "error", "-ss", "0.8", "-i", out_float, "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
-        )
-        f_diag = subprocess.check_output(
-            ["ffmpeg", "-v", "error", "-ss", "0.8", "-i", out_diag, "-frames:v", "1", "-vf", "scale=108:192", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
-        )
-        avg_diff = sum(abs(a - b) for a, b in zip(f_float, f_diag)) / len(f_float)
-        assert avg_diff > 2.0, f"Expected visibly distinct motion frames, got avg_diff={avg_diff:.3f}"
-
 
 @pytest.mark.django_db
 def test_motion_styles_api_and_render_dedupe_isolation():
     django = pytest.importorskip("django")
     del django
+    from decimal import Decimal
     from django.contrib.auth import get_user_model
     from rest_framework.test import APIClient
-    from apps.accounts.models import Membership, Workspace
-    from apps.commerce.models import Product
+    from apps.accounts.models import Workspace, WorkspaceMember
+    from apps.commerce.models import AffiliateNetwork, Product
 
     User = get_user_model()
-    user = User.objects.create_user(username="motiontester", password="strong-password-123")
-    ws = Workspace.objects.create(name="Motion V3 WS", slug="motion-v3-ws")
-    Membership.objects.create(workspace=ws, user=user, role=Membership.Role.OWNER, is_active=True)
+    user = User.objects.create_user(email="motiontester@example.com", password="strong-password-123")
+    ws = Workspace.objects.create(name="Motion V3 WS", slug="motion-v3-ws", owner=user)
+    WorkspaceMember.objects.create(
+        workspace=ws, user=user, role=WorkspaceMember.Role.OWNER, is_active=True
+    )
+    network, _ = AffiliateNetwork.objects.get_or_create(
+        slug="amazon-india",
+        defaults={"name": "Amazon Associates India", "supports_api": True},
+    )
     product = Product.objects.create(
         workspace=ws,
+        network=network,
         title="Pro Wireless Monitor",
         category="electronics",
         merchant="Test Merchant",
+        source_url="https://example.com/p/monitor-source",
         affiliate_url="https://example.com/p/monitor",
-        price_inr=14999,
-        availability="in_stock",
+        current_price=Decimal("14999.00"),
+        availability=Product.Availability.IN_STOCK,
+        status=Product.Status.APPROVED,
     )
 
     client = APIClient()

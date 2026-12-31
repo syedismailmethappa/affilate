@@ -166,9 +166,32 @@ def test_v2_frames_differ_substantially_from_legacy(tmp_path: Path):
 
     assert v2["renderer_version"] == RENDERER_VERSION
     assert v2["layered_composition"] is True
-    assert len(v2["layer_hashes"]) == 12
     assert len(legacy["scenes"]) == 4
     assert len(v2["scenes"]) == 4
+
+    from PIL import Image
+
+    expected_layer_keys: set[str] = set()
+    for i in range(1, 5):
+        for role in ("bg", "shadow", "subj", "hud"):
+            expected_layer_keys.add(f"scene_{i}_{role}")
+    assert set(v2["layer_hashes"].keys()) == expected_layer_keys
+    assert len(v2["layer_hashes"]) == 16
+
+    for idx, sc in enumerate(v2["scenes"], start=1):
+        for field, expected_size in (
+            ("bg_path", (1240, 2204)),
+            ("shadow_path", (1080, 1920)),
+            ("subject_path", (1080, 1920)),
+            ("hud_path", (1080, 1920)),
+        ):
+            layer_file = Path(sc[field])
+            assert layer_file.exists(), f"Scene {idx} missing {field}: {layer_file}"
+            with Image.open(layer_file) as im:
+                assert im.size == expected_size, (
+                    f"Scene {idx} {field} expected size {expected_size}, got {im.size}"
+                )
+                assert im.mode == "RGBA", f"Scene {idx} {field} expected RGBA alpha mode, got {im.mode}"
 
     for idx, (leg_sc, v2_sc) in enumerate(zip(legacy["scenes"], v2["scenes"]), start=1):
         mean_diff, changed_ratio = _image_diff_metrics(Path(leg_sc["path"]), Path(v2_sc["path"]))
@@ -271,36 +294,47 @@ def test_v2_real_ffmpeg_render_and_frame_progression(tmp_path: Path):
 
 @pytest.mark.django_db
 def test_studio_and_campaign_route_to_v2_with_diagnostics(tmp_path: Path):
+    from decimal import Decimal
     from django.contrib.auth import get_user_model
     from rest_framework.test import APIClient
 
-    from apps.accounts.models import Workspace, WorkspaceMembership
+    from apps.accounts.models import Workspace, WorkspaceMember
     from apps.automation.campaign import _choose_music_and_animation
     from apps.automation.models import AutomationJob
     from apps.automation.queue import claim_job_by_id, complete_job
-    from apps.commerce.models import Product, ProductMedia
+    from apps.commerce.models import AffiliateNetwork, Product, ProductMedia
     from apps.content.models import MediaAsset, VideoProject
     from apps.media_pipeline.worker import execute_video_render
 
     User = get_user_model()
-    user = User.objects.create_user(username="v2_owner", email="v2@example.com", password="pw")
-    ws = Workspace.objects.create(name="V2 Workspace", slug=f"v2-{uuid.uuid4().hex[:8]}")
-    WorkspaceMembership.objects.create(workspace=ws, user=user, role=WorkspaceMembership.Role.OWNER)
+    user = User.objects.create_user(email="v2@example.com", password="pw")
+    ws = Workspace.objects.create(name="V2 Workspace", slug=f"v2-{uuid.uuid4().hex[:8]}", owner=user)
+    WorkspaceMember.objects.create(
+        workspace=ws, user=user, role=WorkspaceMember.Role.OWNER, is_active=True
+    )
+    network, _ = AffiliateNetwork.objects.get_or_create(
+        slug="amazon-india",
+        defaults={"name": "Amazon Associates India", "supports_api": True},
+    )
 
     product = Product.objects.create(
         workspace=ws,
+        network=network,
         title="VoltBook Ultra 14 OLED Developer Laptop",
         merchant="Authorized Store",
         category="computers",
+        current_price=Decimal("89999.00"),
+        source_url="https://example.com/product-source",
         affiliate_url="https://example.com/product?tag=ws-21",
         status=Product.Status.APPROVED,
     )
     ProductMedia.objects.create(
         product=product,
         image_url="https://cdn.example.com/voltbook.png",
-        source=ProductMedia.Source.USER_UPLOAD,
-        rights_confirmed=True,
+        rights_status=ProductMedia.RightsStatus.USER_OWNED,
+        rights_source="Owner studio upload",
         allow_modification=False,
+        is_primary=True,
     )
 
     client = APIClient()
@@ -379,7 +413,15 @@ def test_studio_and_campaign_route_to_v2_with_diagnostics(tmp_path: Path):
     fake_storyboard = {
         "renderer_version": RENDERER_VERSION,
         "scenes": [
-            {"name": "reveal", "window": "0-3s", "path": "p1", "bg_path": "b1", "subject_path": "s1", "hud_path": "h1"}
+            {
+                "name": "reveal",
+                "window": "0-3s",
+                "path": "p1",
+                "bg_path": "b1",
+                "shadow_path": "sh1",
+                "subject_path": "s1",
+                "hud_path": "h1",
+            }
         ],
         "scene_count": 4,
         "template_id": "cinematic_tech_reveal",

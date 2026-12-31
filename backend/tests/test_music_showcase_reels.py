@@ -464,7 +464,8 @@ def test_studio_render_reel_defaults_to_music_only_and_validates_inputs():
     assert data["project"]["duration_target_seconds"] == 25
     assert data["job"]["payload"]["music_only"] is True
     assert data["job"]["payload"]["music_style"] == "cinematic_bass"
-    assert data["job"]["payload"]["animation_style"] == "dynamic_slide"
+    assert data["job"]["payload"]["animation_style"] == "smooth_slide_reveal"
+    assert data["job"]["payload"]["requested_animation_style"] == "dynamic_slide"
 
 
 @pytest.mark.django_db
