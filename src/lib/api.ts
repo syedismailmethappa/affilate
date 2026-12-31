@@ -86,6 +86,7 @@ function formatApiErrorPayload(payload: unknown, fallback: string): string {
   if (!payload || typeof payload !== 'object') return fallback;
   const obj = payload as Record<string, unknown>;
   if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim();
+  if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
   if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
   const parts: string[] = [];
   for (const [field, value] of Object.entries(obj)) {
@@ -994,6 +995,7 @@ export function enqueueReelRender(
   }
 ): Promise<{
   duplicate: boolean;
+  reused_orphan_project?: boolean;
   project?: VideoProjectRecord;
   project_id?: string;
   job: AutomationJobRecord;
@@ -1008,6 +1010,30 @@ export function enqueueReelRender(
   return apiRequest(baseUrl, '/content/studio/render-reel/', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function recoverPendingReels(
+  baseUrl: string,
+  workspaceId: string,
+  opts?: { productId?: string; projectId?: string }
+): Promise<{
+  recovered_count: number;
+  skipped_with_active_job: number;
+  duplicate_orphans_marked: number;
+  blocked_count: number;
+  blocked: Array<{ project_id: string; product_id: string; product_title: string; reason: string }>;
+  recovered_jobs: AutomationJobRecord[];
+  projects: VideoProjectRecord[];
+  dispatch_results: Record<string, string>;
+}> {
+  return apiRequest(baseUrl, '/content/studio/recover-pending-reels/', {
+    method: 'POST',
+    body: JSON.stringify({
+      workspace: workspaceId,
+      ...(opts?.productId ? { product: opts.productId } : {}),
+      ...(opts?.projectId ? { project: opts.projectId } : {}),
+    }),
   });
 }
 

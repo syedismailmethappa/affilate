@@ -1,4 +1,5 @@
 from datetime import timedelta
+import logging
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from rest_framework.views import APIView
 from apps.accounts.models import AuditLog, Workspace
 from apps.automation.models import AutomationJob, ScheduledPost
 from apps.automation.queue import (
+    build_bounded_idempotency_key,
     check_daily_quota,
     dispatch_github_workflow,
     enqueue_job,
@@ -24,6 +26,7 @@ from apps.automation.queue import (
 from apps.automation.serializers import AutomationJobSerializer, ScheduledPostSerializer
 from apps.commerce.models import Product
 from apps.core.permissions import ROLE_RANK, IsWorkspaceMember, get_workspace_role
+from apps.core.security import sanitize_error_message
 from apps.media_pipeline.image_renderer import PRESET_PALETTES, SIZES
 from apps.media_pipeline.music_library import (
     BUILTIN_BY_ID,
@@ -47,6 +50,27 @@ from .services.ugc_prompt import build_ugc_video_prompt
 
 IST = ZoneInfo("Asia/Kolkata")
 ALLOWED_PUBLISH_CHANNELS = {"instagram", "facebook_page"}
+logger = logging.getLogger(__name__)
+
+
+def _collect_video_project_job_refs(workspace) -> tuple[set[str], dict[str, AutomationJob]]:
+    """Return (project_ids_with_any_job, active_job_by_product_id) for render_video jobs in workspace."""
+    referenced_project_ids: set[str] = set()
+    active_job_by_product: dict[str, AutomationJob] = {}
+    jobs = AutomationJob.objects.filter(
+        workspace=workspace,
+        job_type=AutomationJob.JobType.RENDER_VIDEO,
+    ).order_by("-created_at")
+    for job in jobs:
+        payload = job.payload or {}
+        proj_id = str(payload.get("project_id") or "").strip()
+        if proj_id:
+            referenced_project_ids.add(proj_id)
+        if job.status in (AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING):
+            prod_id = str(payload.get("product_id") or "").strip()
+            if prod_id and prod_id not in active_job_by_product:
+                active_job_by_product[prod_id] = job
+    return referenced_project_ids, active_job_by_product
 
 
 def _resolve_studio_workspace(request, workspace_id: str | None, min_role: str = "editor"):
@@ -865,7 +889,7 @@ class StudioRenderImageView(APIView):
         job, _ = enqueue_job(
             ws,
             AutomationJob.JobType.RENDER_IMAGE,
-            idempotency_key=f"{dedupe_key}:{uuid.uuid4().hex[:12]}",
+            idempotency_key=build_bounded_idempotency_key("render_image", dedupe_key, nonce=uuid.uuid4().hex[:12]),
             payload={
                 "dedupe_key": dedupe_key,
                 "manual_render": True,
@@ -1037,21 +1061,24 @@ class StudioRenderReelView(APIView):
         )
         from apps.media_pipeline.templates_library import resolve_cinematic_template
 
-        resolved_template = resolve_cinematic_template(
-            str(request.data.get("template_id") or preset_key).strip()
-        )
-        template_id = str(resolved_template["id"])
-        raw_bg = request.data.get("background_config")
-        bg_config = normalize_background_config(raw_bg) if isinstance(raw_bg, dict) else None
-        bg_hash = background_config_hash(bg_config) if bg_config else "default"
+        try:
+            resolved_template = resolve_cinematic_template(
+                str(request.data.get("template_id") or preset_key).strip()
+            )
+            template_id = str(resolved_template["id"])
+            raw_bg = request.data.get("background_config")
+            bg_config = normalize_background_config(raw_bg) if isinstance(raw_bg, dict) else None
+            bg_hash = background_config_hash(bg_config) if bg_config else "default"
 
-        raw_motion = request.data.get("motion_config")
-        motion_config = normalize_motion_config(raw_motion) if isinstance(raw_motion, dict) else None
-        if motion_config and motion_config.get("style"):
-            animation_style = str(motion_config["style"])
-        else:
-            animation_style = str(resolve_motion_style(animation_style)["id"])
-        motion_hash = motion_config_hash(motion_config) if motion_config else "default"
+            raw_motion = request.data.get("motion_config")
+            motion_config = normalize_motion_config(raw_motion) if isinstance(raw_motion, dict) else None
+            if motion_config and motion_config.get("style"):
+                animation_style = str(motion_config["style"])
+            else:
+                animation_style = str(resolve_motion_style(animation_style)["id"])
+            motion_hash = motion_config_hash(motion_config) if motion_config else "default"
+        except (TypeError, ValueError) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         raw_force = request.data.get("force_rerender", False)
         force_rerender = (
@@ -1097,93 +1124,165 @@ class StudioRenderReelView(APIView):
             if not draft_obj:
                 return Response({"detail": "Draft not found in workspace."}, status=status.HTTP_404_NOT_FOUND)
 
-        existing = (
-            None
-            if force_rerender
-            else find_duplicate_active_render_job(ws, AutomationJob.JobType.RENDER_VIDEO, dedupe_key)
+        ugc_raw = request.data.get("ugc_spec")
+        try:
+            ugc_prompt_spec = (
+                build_ugc_video_prompt(
+                    product,
+                    outfit_style=ugc_raw.get("outfit_style"),
+                    room_setting=ugc_raw.get("room_setting"),
+                    product_name=ugc_raw.get("product_name"),
+                    product_action=ugc_raw.get("product_action"),
+                )
+                if isinstance(ugc_raw, dict)
+                else None
+            )
+        except (TypeError, ValueError) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        music_mood = str(request.data.get("music_mood") or "").strip() or None
+        animation_intensity = str(request.data.get("animation_intensity") or "balanced").strip()
+        brand_primary_color = str(request.data.get("brand_primary_color") or "").strip() or None
+        scene_overrides = (
+            request.data.get("scene_overrides")
+            if isinstance(request.data.get("scene_overrides"), dict)
+            else None
         )
-        if existing:
+        renderer_version = CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1"
+
+        reused_orphan = False
+        duplicate_job = None
+        project = None
+        job = None
+
+        try:
+            with transaction.atomic():
+                if not force_rerender:
+                    existing = find_duplicate_active_render_job(
+                        ws, AutomationJob.JobType.RENDER_VIDEO, dedupe_key
+                    )
+                    if existing:
+                        duplicate_job = existing
+                    else:
+                        referenced_project_ids, _ = _collect_video_project_job_refs(ws)
+                        pending_candidates = VideoProject.objects.filter(
+                            workspace=ws,
+                            product=product,
+                            render_status=VideoProject.RenderStatus.PENDING,
+                        ).order_by("-created_at")
+                        for cand in pending_candidates:
+                            if str(cand.id) not in referenced_project_ids:
+                                project = cand
+                                reused_orphan = True
+                                project.draft = draft_obj
+                                project.language = language
+                                project.voice_name = voice_name
+                                project.narration_script = script
+                                project.normalized_script = normalized
+                                project.duration_target_seconds = duration_target
+                                project.error_reason = ""
+                                project.save(
+                                    update_fields=[
+                                        "draft",
+                                        "language",
+                                        "voice_name",
+                                        "narration_script",
+                                        "normalized_script",
+                                        "duration_target_seconds",
+                                        "error_reason",
+                                        "updated_at",
+                                    ]
+                                )
+                                break
+
+                if duplicate_job is None:
+                    if project is None:
+                        project = VideoProject.objects.create(
+                            workspace=ws,
+                            product=product,
+                            draft=draft_obj,
+                            language=language,
+                            voice_name=voice_name,
+                            narration_script=script,
+                            normalized_script=normalized,
+                            duration_target_seconds=duration_target,
+                            render_status=VideoProject.RenderStatus.PENDING,
+                        )
+
+                    idempotency_key = build_bounded_idempotency_key(
+                        "render_video",
+                        dedupe_key,
+                        nonce=uuid.uuid4().hex[:12],
+                    )
+                    job, _ = enqueue_job(
+                        ws,
+                        AutomationJob.JobType.RENDER_VIDEO,
+                        idempotency_key=idempotency_key,
+                        payload={
+                            "dedupe_key": dedupe_key,
+                            "manual_render": True,
+                            "force_rerender": force_rerender,
+                            "reused_orphan_project": reused_orphan,
+                            "music_only": music_only,
+                            "music_style": music_style,
+                            "music_mood": music_mood,
+                            "music_track_id": music_track_id,
+                            "animation_style": animation_style,
+                            "requested_animation_style": requested_animation_style,
+                            "animation_intensity": animation_intensity,
+                            "template_id": template_id,
+                            "layered_composition": bool(music_only),
+                            "renderer_version": renderer_version,
+                            "brand_primary_color": brand_primary_color,
+                            "scene_overrides": scene_overrides,
+                            **({"background_config": bg_config} if bg_config else {}),
+                            **({"motion_config": motion_config} if motion_config else {}),
+                            "music_volume": music_volume,
+                            "duration_target_seconds": duration_target,
+                            "preset_key": preset_key,
+                            "product_id": str(product.id),
+                            "product_title": product.title[:120],
+                            "project_id": str(project.id),
+                            "draft_id": str(draft_obj.id) if draft_obj else None,
+                            "language": language,
+                            "voice_name": voice_name,
+                            "stage": "queued",
+                            "progress_pct": 0,
+                            "has_authorized_media": has_rights,
+                            **({"ugc_prompt_spec": ugc_prompt_spec} if ugc_prompt_spec else {}),
+                        },
+                    )
+        except Exception as exc:
+            logger.exception(
+                "studio.render_reel.enqueue_failed workspace=%s product=%s error=%s",
+                ws.id,
+                product.id,
+                exc,
+            )
+            return Response(
+                {
+                    "detail": (
+                        f"Unable to queue Reel render job: {sanitize_error_message(str(exc))}. "
+                        "No pending video project was left orphaned."
+                    )
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        if duplicate_job is not None:
             return Response(
                 {
                     "duplicate": True,
-                    "job": AutomationJobSerializer(existing).data,
-                    "project_id": (existing.payload or {}).get("project_id"),
+                    "job": AutomationJobSerializer(duplicate_job).data,
+                    "project_id": (duplicate_job.payload or {}).get("project_id"),
                     "template_id": template_id,
-                    "renderer_version": CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1",
+                    "renderer_version": renderer_version,
                     "dispatch_status": "already_queued",
                     "message": "An identical Reel render job is already queued or running.",
                 },
                 status=status.HTTP_200_OK,
             )
 
-        project = VideoProject.objects.create(
-            workspace=ws,
-            product=product,
-            draft=draft_obj,
-            language=language,
-            voice_name=voice_name,
-            narration_script=script,
-            normalized_script=normalized,
-            duration_target_seconds=duration_target,
-            render_status=VideoProject.RenderStatus.PENDING,
-        )
-
-        ugc_raw = request.data.get("ugc_spec")
-        ugc_prompt_spec = (
-            build_ugc_video_prompt(
-                product,
-                outfit_style=ugc_raw.get("outfit_style"),
-                room_setting=ugc_raw.get("room_setting"),
-                product_name=ugc_raw.get("product_name"),
-                product_action=ugc_raw.get("product_action"),
-            )
-            if isinstance(ugc_raw, dict)
-            else None
-        )
-
-        music_mood = str(request.data.get("music_mood") or "").strip() or None
-        animation_intensity = str(request.data.get("animation_intensity") or "balanced").strip()
-        brand_primary_color = str(request.data.get("brand_primary_color") or "").strip() or None
-        scene_overrides = request.data.get("scene_overrides") if isinstance(request.data.get("scene_overrides"), dict) else None
-        renderer_version = CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1"
-
-        job, _ = enqueue_job(
-            ws,
-            AutomationJob.JobType.RENDER_VIDEO,
-            idempotency_key=f"{dedupe_key}:{uuid.uuid4().hex[:12]}",
-            payload={
-                "dedupe_key": dedupe_key,
-                "manual_render": True,
-                "force_rerender": force_rerender,
-                "music_only": music_only,
-                "music_style": music_style,
-                "music_mood": music_mood,
-                "music_track_id": music_track_id,
-                "animation_style": animation_style,
-                "requested_animation_style": requested_animation_style,
-                "animation_intensity": animation_intensity,
-                "template_id": template_id,
-                "layered_composition": bool(music_only),
-                "renderer_version": renderer_version,
-                "brand_primary_color": brand_primary_color,
-                "scene_overrides": scene_overrides,
-                **({"background_config": bg_config} if bg_config else {}),
-                **({"motion_config": motion_config} if motion_config else {}),
-                "music_volume": music_volume,
-                "duration_target_seconds": duration_target,
-                "preset_key": preset_key,
-                "product_id": str(product.id),
-                "product_title": product.title[:120],
-                "project_id": str(project.id),
-                "draft_id": str(draft_obj.id) if draft_obj else None,
-                "language": language,
-                "voice_name": voice_name,
-                "stage": "queued",
-                "progress_pct": 0,
-                "has_authorized_media": has_rights,
-                **({"ugc_prompt_spec": ugc_prompt_spec} if ugc_prompt_spec else {}),
-            },
-        )
         ok, dispatch_note = dispatch_github_workflow(
             "video-render.yml",
             {"project_id": str(project.id), "job_id": str(job.id)},
@@ -1195,6 +1294,7 @@ class StudioRenderReelView(APIView):
         return Response(
             {
                 "duplicate": False,
+                "reused_orphan_project": reused_orphan,
                 "project": VideoProjectSerializer(project).data,
                 "job": AutomationJobSerializer(job).data,
                 "music_only": music_only,
@@ -1205,6 +1305,218 @@ class StudioRenderReelView(APIView):
                 "text_only_expected": not has_rights,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+class StudioRecoverPendingReelsView(APIView):
+    """Safely recover orphaned pending VideoProject rows without duplicating render_video jobs."""
+
+    permission_classes = [permissions.IsAuthenticated, IsWorkspaceMember]
+    required_role = "editor"
+
+    def post(self, request):
+        from apps.automation.free_tier import check_free_tier_quota_for_generation
+        from apps.media_pipeline.cinematic_storyboard import RENDERER_VERSION as CINEMATIC_RENDERER_VERSION
+
+        ws, err = _resolve_studio_workspace(request, request.data.get("workspace"), min_role="editor")
+        if err:
+            return err
+
+        product_filter = str(request.data.get("product") or request.data.get("product_id") or "").strip() or None
+        project_filter = str(request.data.get("project") or request.data.get("project_id") or "").strip() or None
+
+        pending_qs = (
+            VideoProject.objects.filter(
+                workspace=ws,
+                render_status=VideoProject.RenderStatus.PENDING,
+            )
+            .select_related("product", "draft")
+            .prefetch_related("product__media_items")
+            .order_by("-created_at")
+        )
+        if product_filter:
+            pending_qs = pending_qs.filter(product_id=product_filter)
+        if project_filter:
+            pending_qs = pending_qs.filter(id=project_filter)
+
+        pending_projects = list(pending_qs)
+        referenced_project_ids, active_job_by_product = _collect_video_project_job_refs(ws)
+
+        skipped_with_active_job: list[dict] = []
+        orphans_by_product: dict[str, list[VideoProject]] = {}
+
+        for proj in pending_projects:
+            pid_str = str(proj.id)
+            if pid_str in referenced_project_ids:
+                skipped_with_active_job.append(
+                    {
+                        "project_id": pid_str,
+                        "product_id": str(proj.product_id),
+                        "reason": "already_has_render_job",
+                    }
+                )
+                continue
+            orphans_by_product.setdefault(str(proj.product_id), []).append(proj)
+
+        recovered_jobs: list[dict] = []
+        recovered_projects: list[dict] = []
+        blocked: list[dict] = []
+        duplicate_orphans_marked = 0
+        dispatch_targets: list[tuple[str, str]] = []
+
+        if orphans_by_product:
+            quota_gate = check_free_tier_quota_for_generation(ws, resource_scope="render", record_alert=False)
+            if not quota_gate["allowed"]:
+                return Response(
+                    {
+                        "detail": quota_gate["reason"],
+                        "paused_by_free_quota": True,
+                        "paused_resources": quota_gate["paused_resources"],
+                        "recovered_count": 0,
+                        "skipped_with_active_job": len(skipped_with_active_job),
+                        "duplicate_orphans_marked": 0,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+        for prod_id, orphan_group in orphans_by_product.items():
+            canonical = orphan_group[0]
+            older_duplicates = orphan_group[1:] if not project_filter else []
+            product = canonical.product
+            has_rights = any(m.can_use_in_render for m in product.media_items.all())
+
+            if prod_id in active_job_by_product:
+                active_job = active_job_by_product[prod_id]
+                skipped_with_active_job.append(
+                    {
+                        "project_id": str(canonical.id),
+                        "product_id": prod_id,
+                        "active_job_id": str(active_job.id),
+                        "reason": "product_already_has_active_render_job",
+                    }
+                )
+                continue
+
+            if not has_rights and ws.block_render_without_media_rights:
+                blocked.append(
+                    {
+                        "project_id": str(canonical.id),
+                        "product_id": prod_id,
+                        "product_title": product.title[:120],
+                        "reason": "Workspace policy blocks rendering without authorized product media.",
+                    }
+                )
+                continue
+
+            music_only = not bool((canonical.narration_script or "").strip())
+            duration_target = (
+                max(15, min(int(canonical.duration_target_seconds or 20), 25))
+                if music_only
+                else max(10, min(int(canonical.duration_target_seconds or 28), 90))
+            )
+            preset_key = "electronics_spotlight"
+            template_id = "electronics_spotlight"
+            renderer_version = CINEMATIC_RENDERER_VERSION if music_only else "legacy_narrated_v1"
+            dedupe_key = (
+                f"render_video:{ws.id}:{prod_id}:music:{canonical.language}:"
+                f"{renderer_version}:{template_id}:default:default:auto:auto:cinematic_zoom:{duration_target}:{preset_key}"
+                if music_only
+                else f"render_video:{ws.id}:{prod_id}:{canonical.language}:{canonical.voice_name}"
+            )
+            idempotency_key = build_bounded_idempotency_key(
+                "render_video",
+                dedupe_key,
+                nonce=f"recover-{str(canonical.id)[:8]}",
+            )
+
+            with transaction.atomic():
+                job, created = enqueue_job(
+                    ws,
+                    AutomationJob.JobType.RENDER_VIDEO,
+                    idempotency_key=idempotency_key,
+                    payload={
+                        "dedupe_key": dedupe_key,
+                        "manual_render": True,
+                        "recovered_orphan": True,
+                        "superseded_orphan_project_ids": [str(p.id) for p in older_duplicates],
+                        "music_only": music_only,
+                        "music_style": "auto",
+                        "music_track_id": None,
+                        "animation_style": "cinematic_zoom",
+                        "template_id": template_id,
+                        "layered_composition": bool(music_only),
+                        "renderer_version": renderer_version,
+                        "music_volume": 0.75,
+                        "duration_target_seconds": duration_target,
+                        "preset_key": preset_key,
+                        "product_id": prod_id,
+                        "product_title": product.title[:120],
+                        "project_id": str(canonical.id),
+                        "draft_id": str(canonical.draft_id) if canonical.draft_id else None,
+                        "language": canonical.language,
+                        "voice_name": canonical.voice_name,
+                        "stage": "queued",
+                        "progress_pct": 0,
+                        "has_authorized_media": has_rights,
+                    },
+                )
+                if older_duplicates:
+                    reason = f"Superseded duplicate orphaned pending project; recovered via {canonical.id}."
+                    for dup in older_duplicates:
+                        dup.render_status = VideoProject.RenderStatus.FAILED
+                        dup.error_reason = reason[:400]
+                        dup.save(update_fields=["render_status", "error_reason", "updated_at"])
+                        duplicate_orphans_marked += 1
+
+                if created:
+                    active_job_by_product[prod_id] = job
+                    dispatch_targets.append((str(canonical.id), str(job.id)))
+
+                AuditLog.objects.create(
+                    workspace=ws,
+                    actor=request.user,
+                    action="studio.recover_pending_reels",
+                    resource_type="VideoProject",
+                    resource_id=str(canonical.id),
+                    summary=(
+                        f"Recovered orphaned pending Reel project for '{product.title[:60]}' "
+                        f"and marked {len(older_duplicates)} duplicate orphan(s) superseded."
+                    ),
+                    metadata={
+                        "job_id": str(job.id),
+                        "job_created": created,
+                        "superseded_project_ids": [str(p.id) for p in older_duplicates],
+                    },
+                )
+
+            recovered_jobs.append(AutomationJobSerializer(job).data)
+            recovered_projects.append(VideoProjectSerializer(canonical).data)
+
+        dispatch_results: dict[str, str] = {}
+        for proj_id, job_id in dispatch_targets:
+            ok, dispatch_note = dispatch_github_workflow(
+                "video-render.yml",
+                {"project_id": proj_id, "job_id": job_id},
+            )
+            if ok:
+                mark_job_dispatched(job_id, dispatcher="studio-recover")
+                dispatch_results[job_id] = "dispatched"
+            else:
+                dispatch_results[job_id] = dispatch_note or "queued_for_scheduler"
+
+        return Response(
+            {
+                "recovered_count": len(recovered_jobs),
+                "skipped_with_active_job": len(skipped_with_active_job),
+                "skipped_details": skipped_with_active_job,
+                "duplicate_orphans_marked": duplicate_orphans_marked,
+                "blocked_count": len(blocked),
+                "blocked": blocked,
+                "recovered_jobs": recovered_jobs,
+                "projects": recovered_projects,
+                "dispatch_results": dispatch_results,
+            },
+            status=status.HTTP_200_OK,
         )
 
 

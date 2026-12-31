@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import time, timedelta
+import hashlib
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,36 @@ IST = ZoneInfo("Asia/Kolkata")
 RENDER_JOB_TYPES = (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO)
 PUBLISHING_JOB_TYPES = (AutomationJob.JobType.PREPARE_PUBLISHING, AutomationJob.JobType.PUBLISH_POST)
 DISPATCH_COOLDOWN_SECONDS = 300
+MAX_IDEMPOTENCY_KEY_LENGTH = 180
+
+
+def build_bounded_idempotency_key(
+    prefix: str,
+    dedupe_key: str,
+    *,
+    nonce: str | None = None,
+    max_length: int = MAX_IDEMPOTENCY_KEY_LENGTH,
+) -> str:
+    """Return an idempotency_key guaranteed to fit within AutomationJob.idempotency_key (180 chars).
+
+    Full human-readable dedupe_key remains stored in AutomationJob.payload["dedupe_key"] so
+    duplicate-job matching continues unchanged while preventing PostgreSQL varchar(180) DataError.
+    """
+    clean_prefix = str(prefix or "job").strip(":")[:32] or "job"
+    clean_dedupe = str(dedupe_key or "").strip()
+    clean_nonce = str(nonce or "").strip(":")[:24]
+    candidate = f"{clean_dedupe}:{clean_nonce}" if clean_nonce else clean_dedupe
+    if len(candidate) <= max_length:
+        return candidate
+
+    digest = hashlib.sha256(clean_dedupe.encode("utf-8")).hexdigest()[:32]
+    parts = [clean_prefix, digest]
+    if clean_nonce:
+        parts.append(clean_nonce)
+    hashed = ":".join(parts)
+    if len(hashed) <= max_length:
+        return hashed
+    return hashed[:max_length]
 
 DEFAULT_IST_SCHEDULE = [
     (time(8, 0), "Morning product spotlight", PublishingSlot.ContentKind.IMAGE, "en"),
@@ -70,6 +101,7 @@ def enqueue_job(
     max_retries: int | None = None,
 ) -> tuple[AutomationJob, bool]:
     """Create a job idempotently, preventing duplicates across concurrent cron dispatches."""
+    safe_key = build_bounded_idempotency_key(job_type, idempotency_key)
     defaults: dict[str, Any] = {
         "workspace": workspace,
         "job_type": job_type,
@@ -80,7 +112,7 @@ def enqueue_job(
     if max_retries is not None:
         defaults["max_retries"] = max(1, int(max_retries))
     job, created = AutomationJob.objects.get_or_create(
-        idempotency_key=idempotency_key,
+        idempotency_key=safe_key,
         defaults=defaults,
     )
     return job, created

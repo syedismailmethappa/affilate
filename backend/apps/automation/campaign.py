@@ -52,6 +52,7 @@ from apps.media_pipeline.video_renderer import ANIMATION_STYLES
 from .free_tier import check_free_tier_quota_for_generation, get_free_tier_usage_summary
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
 from .queue import (
+    build_bounded_idempotency_key,
     count_active_scheduled_posts,
     enqueue_job,
     find_duplicate_active_render_job,
@@ -744,52 +745,53 @@ def prepare_daily_campaign(
                     workspace, AutomationJob.JobType.RENDER_VIDEO, dedupe_key
                 )
                 if not render_job:
-                    video_project = VideoProject.objects.create(
-                        workspace=workspace,
-                        product=product,
-                        draft=draft,
-                        language=lang,
-                        voice_name=(
-                            VideoProject.Voice.TA_VALLUVAR if lang == "ta" else VideoProject.Voice.EN_NEERJA
-                        ),
-                        narration_script="",
-                        normalized_script="",
-                        duration_target_seconds=20,
-                        render_status=VideoProject.RenderStatus.PENDING,
-                    )
-                    render_job, _ = enqueue_job(
-                        workspace,
-                        AutomationJob.JobType.RENDER_VIDEO,
-                        idempotency_key=dedupe_key,
-                        scheduled_for=now_utc,
-                        payload={
-                            "dedupe_key": dedupe_key,
-                            "daily_campaign": True,
-                            "campaign_date_ist": date_str,
-                            "scheduled_post_id": str(post.id),
-                            "product_id": str(product.id),
-                            "product_title": product.title[:120],
-                            "project_id": str(video_project.id),
-                            "draft_id": str(draft.id),
-                            "language": lang,
-                            "music_only": True,
-                            "tts_skipped": True,
-                            "music_style": reel_meta["music_style"],
-                            "music_track_id": reel_meta["music_track_id"],
-                            "music_track_title": reel_meta["music_track_title"],
-                            "animation_style": reel_meta["animation_style"],
-                            "music_volume": 0.75,
-                            "duration_target_seconds": 20,
-                            "preset_key": preset_key,
-                            "template_id": reel_meta["template_id"],
-                            "background_config": reel_meta["background_config"],
-                            "layered_composition": True,
-                            "renderer_version": reel_meta["renderer_version"],
-                            "stage": "queued",
-                            "progress_pct": 0,
-                            "has_authorized_media": has_rights,
-                        },
-                    )
+                    with transaction.atomic():
+                        video_project = VideoProject.objects.create(
+                            workspace=workspace,
+                            product=product,
+                            draft=draft,
+                            language=lang,
+                            voice_name=(
+                                VideoProject.Voice.TA_VALLUVAR if lang == "ta" else VideoProject.Voice.EN_NEERJA
+                            ),
+                            narration_script="",
+                            normalized_script="",
+                            duration_target_seconds=20,
+                            render_status=VideoProject.RenderStatus.PENDING,
+                        )
+                        render_job, _ = enqueue_job(
+                            workspace,
+                            AutomationJob.JobType.RENDER_VIDEO,
+                            idempotency_key=build_bounded_idempotency_key("campaign_render_video", dedupe_key),
+                            scheduled_for=now_utc,
+                            payload={
+                                "dedupe_key": dedupe_key,
+                                "daily_campaign": True,
+                                "campaign_date_ist": date_str,
+                                "scheduled_post_id": str(post.id),
+                                "product_id": str(product.id),
+                                "product_title": product.title[:120],
+                                "project_id": str(video_project.id),
+                                "draft_id": str(draft.id),
+                                "language": lang,
+                                "music_only": True,
+                                "tts_skipped": True,
+                                "music_style": reel_meta["music_style"],
+                                "music_track_id": reel_meta["music_track_id"],
+                                "music_track_title": reel_meta["music_track_title"],
+                                "animation_style": reel_meta["animation_style"],
+                                "music_volume": 0.75,
+                                "duration_target_seconds": 20,
+                                "preset_key": preset_key,
+                                "template_id": reel_meta["template_id"],
+                                "background_config": reel_meta["background_config"],
+                                "layered_composition": True,
+                                "renderer_version": reel_meta["renderer_version"],
+                                "stage": "queued",
+                                "progress_pct": 0,
+                                "has_authorized_media": has_rights,
+                            },
+                        )
 
             # Enqueue preparation gate check ahead of slot time
             enqueue_job(

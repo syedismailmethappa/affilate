@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   CalendarClock,
   Check,
   Copy,
@@ -51,6 +52,7 @@ import {
   fetchVideoProjects,
   fetchWorkspaceDrafts,
   fetchWorkspaceProducts,
+  recoverPendingReels,
   rejectWorkspaceDraft,
   requestDraftChanges,
   retryAutomationJob,
@@ -1338,8 +1340,9 @@ export function MediaStudioView({
   const [ugcProductActionOverride, setUgcProductActionOverride] = useState('');
   const [ugcCopied, setUgcCopied] = useState(false);
 
-  const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'review' | null>(null);
+  const [busyAction, setBusyAction] = useState<'image' | 'reel' | 'retry' | 'review' | 'recover' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err' | 'warn'; text: string } | null>(null);
+  const [reelInlineError, setReelInlineError] = useState<string | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     kind: 'image' | 'video' | 'canvas';
     title: string;
@@ -1445,6 +1448,18 @@ export function MediaStudioView({
       ),
     [jobsQuery.data]
   );
+  const orphanedPendingProjects: VideoProjectRecord[] = useMemo(() => {
+    const referencedProjectIds = new Set<string>();
+    for (const job of renderJobs) {
+      if (job.job_type === 'render_video') {
+        const pid = String(job.payload?.project_id ?? '').trim();
+        if (pid) referencedProjectIds.add(pid);
+      }
+    }
+    return videoProjects.filter(
+      (vp) => vp.render_status === 'pending' && !referencedProjectIds.has(vp.id)
+    );
+  }, [renderJobs, videoProjects]);
 
   useEffect(() => {
     if (activeProducts.length === 0) {
@@ -1976,11 +1991,25 @@ export function MediaStudioView({
     workspace.brandKit,
   ]);
 
-  const refreshStudioQueries = () => {
-    queryClient.invalidateQueries({ queryKey: ['workspace-render-jobs', baseUrl, liveWorkspaceId] });
-    queryClient.invalidateQueries({ queryKey: ['workspace-media-assets', baseUrl, liveWorkspaceId] });
-    queryClient.invalidateQueries({ queryKey: ['workspace-video-projects', baseUrl, liveWorkspaceId] });
-    queryClient.invalidateQueries({ queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId] });
+  const refreshStudioQueries = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: ['workspace-render-jobs', baseUrl, liveWorkspaceId],
+        refetchType: 'active',
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ['workspace-media-assets', baseUrl, liveWorkspaceId],
+        refetchType: 'active',
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ['workspace-video-projects', baseUrl, liveWorkspaceId],
+        refetchType: 'active',
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ['workspace-music-library', baseUrl, liveWorkspaceId],
+        refetchType: 'active',
+      }),
+    ]);
   };
 
   const resolvePreviewStyleKey = (): string => {
@@ -2223,6 +2252,7 @@ export function MediaStudioView({
     }
     setBusyAction('reel');
     setFeedback(null);
+    setReelInlineError(null);
     try {
       const payload = musicOnly
         ? {
@@ -2266,23 +2296,74 @@ export function MediaStudioView({
             background_config: buildBackgroundConfig(),
           };
       const res = await enqueueReelRender(baseUrl, payload);
-      refreshStudioQueries();
+      await refreshStudioQueries();
+      if (!res.duplicate && !res.job?.id) {
+        const msg =
+          res.message ||
+          'Reel request returned without a queued render job. Please refresh and check the API response.';
+        setReelInlineError(msg);
+        setFeedback({ kind: 'err', text: msg });
+        return;
+      }
       setFeedback({
         kind: res.duplicate ? 'warn' : 'ok',
         text: res.duplicate
           ? res.message || 'An identical Reel render job is already queued or running.'
-          : res.dispatch_status === 'dispatched'
-            ? musicOnly
-              ? `Music-only ${reelDuration}s showcase Reel dispatched to GitHub Actions (TTS skipped, beat-synced transitions).`
-              : 'Legacy narrated Reel job dispatched to GitHub Actions FFmpeg worker.'
-            : `Reel render job queued (${res.dispatch_status}). ${res.dispatch_note || 'Waiting for scheduler dispatch.'}`,
+          : res.reused_orphan_project
+            ? `Reattached orphaned pending Reel project to render queue (${res.dispatch_status}).`
+            : res.dispatch_status === 'dispatched'
+              ? musicOnly
+                ? `Music-only ${reelDuration}s showcase Reel dispatched to GitHub Actions (TTS skipped, beat-synced transitions).`
+                : 'Legacy narrated Reel job dispatched to GitHub Actions FFmpeg worker.'
+              : `Reel render job queued (${res.dispatch_status}). ${res.dispatch_note || 'Waiting for scheduler dispatch.'}`,
       });
       onNotify?.(musicOnly ? 'Showcase Reel render job submitted.' : 'Reel render job submitted.');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to queue Reel render.';
+      setReelInlineError(msg);
       setFeedback({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to queue Reel render.',
+        text: msg,
       });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRecoverPendingReels = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setBusyAction('recover');
+    setFeedback(null);
+    setReelInlineError(null);
+    try {
+      const res = await recoverPendingReels(baseUrl, liveWorkspaceId);
+      await refreshStudioQueries();
+      const parts: string[] = [];
+      if (res.recovered_count > 0) {
+        parts.push(`Queued ${res.recovered_count} render job(s)`);
+      }
+      if (res.duplicate_orphans_marked > 0) {
+        parts.push(`marked ${res.duplicate_orphans_marked} duplicate orphan(s) superseded`);
+      }
+      if (res.skipped_with_active_job > 0) {
+        parts.push(`skipped ${res.skipped_with_active_job} already-queued project(s)`);
+      }
+      if (res.blocked_count > 0) {
+        parts.push(`${res.blocked_count} blocked by media rights policy`);
+      }
+      const summary =
+        parts.length > 0
+          ? `Orphaned Reel recovery complete: ${parts.join(', ')}.`
+          : 'No orphaned pending Reel projects needed recovery.';
+      setFeedback({
+        kind: res.blocked_count > 0 && res.recovered_count === 0 ? 'warn' : 'ok',
+        text: summary,
+      });
+      onNotify?.(summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to recover pending Reel projects.';
+      setReelInlineError(msg);
+      setFeedback({ kind: 'err', text: msg });
     } finally {
       setBusyAction(null);
     }
@@ -3689,6 +3770,16 @@ export function MediaStudioView({
               </button>
             </div>
 
+            {reelInlineError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="break-words">{reelInlineError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
               <span>1080×1920 H.264/AAC 30 FPS · FFprobe verified · Cloudinary</span>
               <button
@@ -3826,6 +3917,35 @@ export function MediaStudioView({
                 </button>
               )}
             </div>
+            {isLive && orphanedPendingProjects.length > 0 && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-amber-800 dark:text-amber-300">
+                      {orphanedPendingProjects.length} pending Reel project
+                      {orphanedPendingProjects.length === 1 ? '' : 's'} without a queued render job
+                    </p>
+                    <p className="text-[11px] text-amber-700/90 dark:text-amber-200/80 truncate">
+                      {Array.from(
+                        new Set(
+                          orphanedPendingProjects.map((p) => p.product_title || 'Pending product')
+                        )
+                      ).join(', ')}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleRecoverPendingReels}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold disabled:opacity-50 shrink-0"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  {busyAction === 'recover' ? 'Recovering...' : 'Recover Queue Jobs'}
+                </button>
+              </div>
+            )}
             {!isLive ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Sign in to your Django workspace to monitor queued and completed GitHub Actions render jobs.
