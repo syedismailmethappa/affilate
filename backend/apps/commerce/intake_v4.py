@@ -136,7 +136,13 @@ AFFILIATE_DISCLOSURE_TA = (
     "சமீபத்திய விலை மற்றும் கிடைப்பதை விற்பனையாளர் பக்கத்தில் சரிபார்க்கவும்."
 )
 
-_URL_IN_TEXT_RE = re.compile(r"https://[^\s<>()\"']+", re.IGNORECASE)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]+")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_ANY_SCHEME_URL_RE = re.compile(
+    r"(?:https?|ftp|file|javascript|data):[^\s<>\"'`\]]+",
+    re.IGNORECASE,
+)
+_URL_IN_TEXT_RE = re.compile(r"https://[^\s<>()\"'`\]]+", re.IGNORECASE)
 _UUID_PREFIX_RE = re.compile(r"^[0-9a-f-]{6,36}$", re.IGNORECASE)
 _ACTION_VERIFY_META = "product.intake_v4.metadata"
 _ACTION_APPROVED = "product.intake_v4.approved"
@@ -160,14 +166,101 @@ FAILURE_STAGE_LABELS = {
 # ---------------------------------------------------------------------------
 # Pure URL, Shortlink SSRF Resolution, ASIN & Image Header Helpers
 # ---------------------------------------------------------------------------
+def normalize_submitted_url(raw_url: str) -> str:
+    """Safely normalize surrounding whitespace, invisible chars, and link wrappers.
+
+    Never rewrites http:// or unsafe schemes to https:// and never bypasses SSRF checks.
+    """
+    cleaned = _ZERO_WIDTH_RE.sub("", str(raw_url or "")).replace("\u00a0", " ").strip()
+    if not cleaned:
+        return ""
+    md_match = _MARKDOWN_LINK_RE.fullmatch(cleaned)
+    if md_match:
+        cleaned = md_match.group(1).strip()
+    # Strip balanced/surrounding angle brackets, quotes, backticks, and trailing punctuation
+    while len(cleaned) >= 2 and (
+        (cleaned[0] == "<" and cleaned[-1] == ">")
+        or (cleaned[0] == "(" and cleaned[-1] == ")")
+        or (cleaned[0] == '"' and cleaned[-1] == '"')
+        or (cleaned[0] == "'" and cleaned[-1] == "'")
+        or (cleaned[0] == "`" and cleaned[-1] == "`")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    cleaned = cleaned.lstrip("<(\"'`").rstrip(">\"'`.,;!?")
+    # Remove single unmatched trailing ')' only if URL has fewer '(' than ')'
+    while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+        cleaned = cleaned[:-1]
+    return cleaned.strip()
+
+
+def _slice_telegram_utf16(text: str, offset: int, length: int) -> str:
+    """Slice text using Telegram UTF-16 code unit offset/length."""
+    if not text or offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    start = offset * 2
+    end = (offset + length) * 2
+    if start >= len(encoded):
+        return ""
+    return encoded[start:end].decode("utf-16-le", errors="ignore")
+
+
+def extract_urls_from_telegram_message(
+    text: str,
+    entities: list[dict[str, Any]] | None = None,
+    caption_entities: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Extract normalized candidate URLs from Telegram message text and URL/text_link entities."""
+    found: list[str] = []
+
+    def _add(raw_candidate: str) -> None:
+        norm = normalize_submitted_url(raw_candidate)
+        if norm and norm not in found:
+            found.append(norm)
+
+    raw_text = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00a0", " ")
+    all_entities: list[dict[str, Any]] = []
+    if isinstance(entities, list):
+        all_entities.extend(e for e in entities if isinstance(e, dict))
+    if isinstance(caption_entities, list):
+        all_entities.extend(e for e in caption_entities if isinstance(e, dict))
+
+    # 1. Explicit Telegram text_link and url entities
+    for ent in all_entities:
+        etype = str(ent.get("type") or "").strip().lower()
+        if etype == "text_link" and ent.get("url"):
+            _add(str(ent["url"]))
+        elif etype == "url":
+            try:
+                off = int(ent.get("offset", 0))
+                ln = int(ent.get("length", 0))
+            except (TypeError, ValueError):
+                continue
+            snippet = _slice_telegram_utf16(raw_text, off, ln)
+            if snippet:
+                _add(snippet)
+
+    # 2. Markdown [label](url) links in raw text
+    for md in _MARKDOWN_LINK_RE.finditer(raw_text):
+        _add(md.group(1))
+
+    # 3. Direct URLs in text (includes http/unsafe schemes so caller rejects them honestly)
+    for m in _ANY_SCHEME_URL_RE.finditer(raw_text):
+        _add(m.group(0))
+
+    return found
+
+
 def _enforce_https_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
     """Strictly require HTTPS and pass core SSRF validation."""
-    cleaned = (raw_url or "").strip()
+    cleaned = normalize_submitted_url(raw_url)
     if not cleaned:
         raise ValueError("Affiliate URL is required.")
     parsed = urlparse(cleaned)
     if (parsed.scheme or "").lower() != "https":
         raise ValueError("Only HTTPS URLs are permitted.")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs containing embedded credentials are not permitted.")
     return validate_safe_external_url(cleaned, resolve_dns=resolve_dns)
 
 
@@ -665,6 +758,16 @@ def _find_duplicate_product(
             existing_norm = re.sub(r"[^a-z0-9]+", " ", (p.title or "").lower()).strip()
             if existing_norm == norm_title:
                 return p
+    # Match Shopify-style /collections/.../products/<handle> with /products/<handle> on same host
+    from .merchant_enrichment import extract_product_handle, urls_match_exact_product
+
+    for candidate in (canonical_url, original_url):
+        if candidate and extract_product_handle(candidate):
+            for p in products:
+                if (p.source_url and urls_match_exact_product(candidate, p.source_url)) or (
+                    p.affiliate_url and urls_match_exact_product(candidate, p.affiliate_url)
+                ):
+                    return p
     return None
 
 
@@ -908,12 +1011,18 @@ def _record_link_resolution_failure(
         },
     )
     delivered = False
+    submitted_info = _detect_url_merchant(original_url or resolved_url)
+    if submitted_info["route"] == "amazon":
+        action_hint = "Submit a working HTTPS Amazon link with a valid 10-character product ASIN."
+    else:
+        m_label = submitted_info["merchant_label"] or "merchant"
+        action_hint = f"Submit a valid public HTTPS {m_label} product URL supported by an approved Cuelinks campaign."
     msg = (
         f"Link Resolution Failed [Stage: Link Resolution]\n"
         f"Status: {res_status}\n"
         f"Submitted URL: {(original_url or '')[:140]}\n"
         f"Reason: {safe_error}\n"
-        f"Action: Submit a working HTTPS Amazon link with a valid 10-character product ASIN."
+        f"Action: {action_hint}"
     )
     if notify_telegram:
         try:
@@ -1048,6 +1157,24 @@ def intake_affiliate_link_v4(
 
     canonical_resolved = normalize_url_for_dedup(resolved_url)
     canonical_original = normalize_url_for_dedup(original_affiliate_url)
+
+    # Route eligible non-Amazon URLs through Cuelinks BEFORE defaulting to custom/manual entry.
+    is_amazon_resolved = bool(
+        asin or _is_amazon_domain(resolved_host) or _is_amazon_shortlink_host(resolved_host)
+    )
+    if not is_amazon_resolved:
+        return intake_merchant_via_cuelinks_v4(
+            workspace,
+            resolved_url,
+            title=title,
+            product_id=product_id,
+            actor=actor,
+            source=source,
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+            notify_telegram=notify_telegram,
+        )
+
     opportunity = _match_research_opportunity(workspace, opportunity_id=opportunity_id, title=title)
 
     # Locate existing product: explicit product_id > duplicate/existing unverified candidate detection
@@ -2232,11 +2359,17 @@ def _format_telegram_link_failure_reply(res: dict[str, Any]) -> str:
     )
     res_status = str(res.get("resolution_status") or "failed")
     reason = str(res.get("error") or "Invalid affiliate link.")
+    merchant_label = str(res.get("merchant_label") or "").strip()
+    is_non_amazon = bool(merchant_label and "amazon" not in merchant_label.lower())
+    if is_non_amazon:
+        action = f"Submit a valid public HTTPS {merchant_label} product URL supported by an approved Cuelinks campaign."
+    else:
+        action = "Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN."
     return (
         f"Link rejected [Stage: {stage_label}]\n"
         f"Status: {res_status}\n"
         f"Reason: {reason}\n"
-        f"Action: Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN."
+        f"Action: {action}"
     )
 
 
@@ -2259,12 +2392,94 @@ def _format_telegram_v6_skip_reply(
     return f"{header}\nAutopilot V6 Skipped [Stage: {stage_label}]: {v6.get('reason')}{next_action}"
 
 
+_CUELINKS_TRACKING_HOSTS = (
+    "clnk.in",
+    "links.cuelinks.com",
+    "go.cuelinks.com",
+    "track.cuelinks.com",
+    "cuelinks.com",
+)
+
+
 def _is_amazon_host_url(raw_url: str) -> bool:
-    host = (urlparse((raw_url or "").strip()).hostname or "").lower()
+    norm = normalize_submitted_url(raw_url)
+    host = (urlparse(norm).hostname or "").lower()
     return any(
         host == d or host.endswith(f".{d}")
         for d in ("amazon.in", "amazon.com", "amzn.to", "amzn.in", "a.co", "link.amazon.com", "link.amazon")
     )
+
+
+def _is_cuelinks_tracking_url(raw_url: str) -> bool:
+    norm = normalize_submitted_url(raw_url)
+    host = (urlparse(norm).hostname or "").lower().removeprefix("www.")
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in _CUELINKS_TRACKING_HOSTS)
+
+
+def _detect_url_merchant(raw_url: str) -> dict[str, Any]:
+    norm = normalize_submitted_url(raw_url)
+    parsed = urlparse(norm)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if not host:
+        return {"route": "invalid", "domain": "", "merchant_label": "Unknown"}
+    if _is_amazon_host_url(norm):
+        return {"route": "amazon", "domain": host, "merchant_label": "Amazon"}
+    if _is_cuelinks_tracking_url(norm):
+        return {"route": "cuelinks_existing", "domain": host, "merchant_label": "Cuelinks"}
+    if host == "agarolifestyle.com" or host.endswith(".agarolifestyle.com"):
+        return {"route": "cuelinks_merchant", "domain": host, "merchant_label": "AGARO"}
+    label = host.split(".")[0].replace("-", " ").replace("_", " ").title() or host
+    return {"route": "cuelinks_merchant", "domain": host, "merchant_label": label}
+
+
+def _format_merchant_failure_reply(res: dict[str, Any], domain: str = "") -> str:
+    merchant = res.get("merchant_label") or domain or "merchant"
+    stage_label = FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION]
+    detail_status = res.get("detail_status") or "blocked"
+    reason = res.get("error") or res.get("message") or "Link could not be validated."
+    if detail_status == "invalid_url":
+        action = f"Submit a valid public HTTPS link for {merchant} (avoid http://, private IPs, or embedded credentials)."
+    elif detail_status == "campaign_approval_required":
+        action = f"Apply for/approve the {merchant} campaign in your Cuelinks dashboard and retry."
+    elif detail_status == "deeplink_not_supported":
+        action = f"Use an approved campaign homepage link or another merchant that supports Cuelinks deep linking."
+    elif detail_status == "no_eligible_campaign":
+        action = f"Confirm '{domain or merchant}' has an active campaign in Cuelinks, or add the product manually."
+    elif detail_status == "rate_limit_exceeded":
+        action = "Wait for the Cuelinks rate limit window to reset and retry."
+    elif detail_status in ("missing_api_key", "invalid_credentials", "insufficient_permissions"):
+        action = "Check CUELINKS_API_KEY and required scopes on the Django server."
+    else:
+        action = f"Check the {merchant} HTTPS URL and retry."
+    return (
+        f"Link rejected [Stage: {stage_label}]\n"
+        f"Merchant: {merchant}\n"
+        f"Status: {detail_status}\n"
+        f"Reason: {reason}\n"
+        f"Action: {action}"
+    )
+
+
+def _format_merchant_stage_report(stages: dict[str, dict[str, Any]]) -> str:
+    ordered = (
+        ("merchant_detection", "Merchant detection"),
+        ("campaign_matching", "Campaign matching"),
+        ("affiliate_conversion", "Affiliate URL conversion"),
+        ("product_metadata", "Product metadata retrieval"),
+        ("authorized_image", "Authorized image retrieval"),
+        ("catalog_update", "Catalog update"),
+        ("autopilot_processing", "Autopilot processing"),
+    )
+    lines: list[str] = []
+    for key, label in ordered:
+        st = stages.get(key) or {}
+        status_txt = str(st.get("status") or "skipped")
+        detail_txt = str(st.get("detail") or "").strip()
+        suffix = f" — {detail_txt}" if detail_txt else ""
+        lines.append(f"- {label}: {status_txt}{suffix}")
+    return "\n".join(lines)
 
 
 def intake_merchant_via_cuelinks_v4(
@@ -2272,29 +2487,82 @@ def intake_merchant_via_cuelinks_v4(
     raw_url: str,
     *,
     title: str = "",
+    product_id: str = "",
     actor: User | None = None,
     source: str = "telegram_bare_url",
     resolve_dns: bool = True,
+    http_get=None,
+    feed_items: list[dict[str, Any]] | None = None,
+    allow_structured_metadata: bool = True,
+    run_autopilot: bool = True,
+    notify_telegram: bool = False,
 ) -> dict[str, Any]:
-    """Detect merchant -> check eligible Cuelinks campaign -> convert link -> save DRAFT pending enrichment.
+    """Route non-Amazon merchants (and existing Cuelinks links) through Cuelinks API v3 + enrichment.
 
-    Never fabricates product titles, prices, specs, warranties, or stock/Unsplash images.
+    Guarantees:
+    - Preserves HTTPS and SSRF validation strictly.
+    - Existing Cuelinks tracking URLs are preserved without double monetization.
+    - Eligible merchant URLs resolve a verified channel, verify campaign approval & deep-link
+      support, convert via POST /links/convert, and NEVER treat an unchanged merchant URL as monetized.
+    - Runs the separate permission-respecting merchant enrichment pipeline without fabricating
+      titles, prices, specs, or assuming public webpage images are licensed for reuse.
+    - Supports in-place recovery of an existing product via ``product_id`` (no duplicates).
+    - Reports every individual pipeline stage cleanly without requesting Amazon credentials.
     """
     from apps.automation.free_tier import check_connector_operation_free_mode
     from .connectors.cuelinks import CuelinksApiClient, CuelinksConfig
     from .connectors.registry import get_connector
+    from .merchant_enrichment import enrich_merchant_product
+    from .models import ProductPriceHistory
+
+    stages: dict[str, dict[str, Any]] = {
+        "merchant_detection": {"status": "pending", "detail": ""},
+        "campaign_matching": {"status": "pending", "detail": ""},
+        "affiliate_conversion": {"status": "pending", "detail": ""},
+        "product_metadata": {"status": "pending", "detail": ""},
+        "authorized_image": {"status": "pending", "detail": ""},
+        "catalog_update": {"status": "pending", "detail": ""},
+        "autopilot_processing": {"status": "pending", "detail": ""},
+    }
+
+    normalized_url = normalize_submitted_url(raw_url)
+    merchant_info = _detect_url_merchant(normalized_url)
+    detected_domain = merchant_info["domain"]
+    detected_label = merchant_info["merchant_label"]
 
     try:
-        safe_url = _enforce_https_safe_url(raw_url, resolve_dns=resolve_dns)
+        safe_url = _enforce_https_safe_url(normalized_url, resolve_dns=resolve_dns)
     except ValueError as exc:
-        return {
+        stages["merchant_detection"] = {"status": "blocked", "detail": str(exc)}
+        err_payload = {
             "ok": False,
             "detail_status": "invalid_url",
+            "status": "blocked",
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "domain": detected_domain,
+            "merchant_label": detected_label,
+            "stages": stages,
             "error": str(exc),
-            "reply": f"Blocked unsafe or invalid URL: {exc}",
         }
+        err_payload["reply"] = (
+            f"{_format_merchant_failure_reply(err_payload, detected_domain)}\n\n"
+            f"Stages:\n{_format_merchant_stage_report(stages)}"
+        )
+        return err_payload
 
-    domain = (urlparse(safe_url).hostname or "").lower().removeprefix("www.")
+    merchant_info = _detect_url_merchant(safe_url)
+    domain = merchant_info["domain"]
+    merchant_label = merchant_info["merchant_label"]
+    is_existing_cuelinks = merchant_info["route"] == "cuelinks_existing"
+    stages["merchant_detection"] = {
+        "status": "ok",
+        "detail": (
+            f"Existing Cuelinks tracking link ({domain})"
+            if is_existing_cuelinks
+            else f"{merchant_label} ({domain}) routed to Cuelinks"
+        ),
+    }
+
     cuelinks_net, _ = AffiliateNetwork.objects.get_or_create(
         slug="cuelinks",
         defaults={
@@ -2312,137 +2580,495 @@ def intake_merchant_via_cuelinks_v4(
         .order_by("-last_verified_at", "-created_at")
         .first()
     )
-    connector = get_connector("cuelinks")
-    gate = check_connector_operation_free_mode(connector, "links_convert", workspace)
-    if not gate["allowed"]:
-        return {
-            "ok": False,
-            "detail_status": gate["detail_status"],
-            "error": gate["reason"],
-            "reply": f"Cuelinks operation blocked: {gate['reason']}",
+
+    double_monetization_prevented = False
+    campaign: dict[str, Any] = {}
+    access_status = ""
+    deeplink_supported: bool | None = None
+    resolved_channel_id: str | int | None = None
+    resolved_channel_name = ""
+    conv_rate_remaining: int | None = None
+
+    if is_existing_cuelinks:
+        monetized_url = safe_url
+        merchant_name = "Cuelinks"
+        double_monetization_prevented = True
+        stages["campaign_matching"] = {"status": "skipped", "detail": "Existing Cuelinks tracking link preserved"}
+        stages["affiliate_conversion"] = {"status": "skipped", "detail": "No double monetization performed"}
+    else:
+        connector = get_connector("cuelinks")
+        gate = check_connector_operation_free_mode(connector, "links_convert", workspace)
+        if not gate["allowed"]:
+            stages["campaign_matching"] = {"status": "blocked", "detail": str(gate["reason"])}
+            err_payload = {
+                "ok": False,
+                "detail_status": gate["detail_status"],
+                "status": gate["status"],
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "domain": domain,
+                "merchant_label": merchant_label,
+                "stages": stages,
+                "error": gate["reason"],
+            }
+            err_payload["reply"] = (
+                f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                f"Stages:\n{_format_merchant_stage_report(stages)}"
+            )
+            return err_payload
+
+        raw_creds = aff_account.get_credentials() if aff_account else ""
+        creds_dict = json.loads(raw_creds) if raw_creds else {}
+        if aff_account and aff_account.partner_tag and not creds_dict.get("tracking_tag"):
+            creds_dict["tracking_tag"] = aff_account.partner_tag
+        cfg = CuelinksConfig.from_credentials(creds_dict)
+        if not cfg.is_configured:
+            stages["campaign_matching"] = {"status": "blocked", "detail": "CUELINKS_API_KEY missing on server"}
+            err_payload = {
+                "ok": False,
+                "detail_status": "missing_api_key",
+                "status": "not_configured",
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "domain": domain,
+                "merchant_label": merchant_label,
+                "stages": stages,
+                "error": "CUELINKS_API_KEY is missing or empty on the Django server.",
+            }
+            err_payload["reply"] = (
+                f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                f"Stages:\n{_format_merchant_stage_report(stages)}"
+            )
+            return err_payload
+
+        client = CuelinksApiClient(cfg)
+
+        # Stage 2: Campaign matching & deep-link eligibility
+        camp_res = client.find_matching_campaign(safe_url)
+        if not camp_res.get("ok"):
+            if aff_account and camp_res.get("rate_limit_remaining") is not None:
+                aff_account.rate_limit_remaining = camp_res["rate_limit_remaining"]
+                aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
+            camp_detail = camp_res.get("message") or f"No eligible Cuelinks campaign found for '{domain}'."
+            stages["campaign_matching"] = {"status": camp_res.get("detail_status") or "blocked", "detail": camp_detail}
+            err_payload = {
+                "ok": False,
+                "detail_status": camp_res.get("detail_status") or "no_eligible_campaign",
+                "status": "blocked",
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "domain": domain,
+                "merchant_label": merchant_label,
+                "deeplink_supported": camp_res.get("deeplink_supported"),
+                "stages": stages,
+                "error": camp_detail,
+            }
+            err_payload["reply"] = (
+                f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                f"Stages:\n{_format_merchant_stage_report(stages)}"
+            )
+            return err_payload
+
+        campaign = camp_res.get("campaign") or {}
+        access_status = str(camp_res.get("access_status") or "open")
+        deeplink_supported = camp_res.get("deeplink_supported")
+        merchant_name = str(campaign.get("name") or merchant_label or domain)[:120]
+        stages["campaign_matching"] = {
+            "status": "ok",
+            "detail": f"Matched '{merchant_name}' (access={access_status}, deeplink={deeplink_supported})",
         }
 
-    raw_creds = aff_account.get_credentials() if aff_account else ""
-    creds_dict = json.loads(raw_creds) if raw_creds else {}
-    if aff_account and aff_account.partner_tag and not creds_dict.get("tracking_tag"):
-        creds_dict["tracking_tag"] = aff_account.partner_tag
-    cfg = CuelinksConfig.from_credentials(creds_dict)
-    if not cfg.is_configured:
-        return {
-            "ok": False,
-            "detail_status": "missing_api_key",
-            "error": "CUELINKS_API_KEY is missing or empty on the Django server.",
-            "reply": "Cannot convert merchant link via Cuelinks: CUELINKS_API_KEY is missing on the Django server.",
-        }
+        # Stage 3a: Resolve verified channel (optional; degrades gracefully if read:channels scope unavailable)
+        preferred_channel = creds_dict.get("channel_id")
+        ch_res = client.resolve_verified_channel(preferred_channel_id=preferred_channel)
+        if ch_res.get("ok") and ch_res.get("channel_id") not in (None, ""):
+            resolved_channel_id = ch_res["channel_id"]
+            ch_obj = ch_res.get("channel") or {}
+            resolved_channel_name = str(ch_obj.get("name") or resolved_channel_id)
+        elif ch_res.get("detail_status") in ("insufficient_permissions", "unsupported_api_version"):
+            resolved_channel_id = preferred_channel or None
+        elif ch_res.get("detail_status") == "channel_not_found":
+            resolved_channel_id = None
 
-    client = CuelinksApiClient(cfg)
-    camp_res = client.find_matching_campaign(safe_url)
-    if not camp_res.get("ok"):
-        if aff_account and camp_res.get("rate_limit_remaining") is not None:
-            aff_account.rate_limit_remaining = camp_res["rate_limit_remaining"]
-            aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
-        return {
-            "ok": False,
-            "detail_status": camp_res.get("detail_status") or "no_eligible_campaign",
-            "domain": domain,
-            "error": camp_res.get("message") or "No eligible Cuelinks campaign found.",
-            "reply": f"Cuelinks check for '{domain}': {camp_res.get('message')}",
-        }
-
-    conv_res = client.convert_link(safe_url, subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag))
-    if not conv_res.get("ok"):
-        if aff_account and conv_res.get("rate_limit_remaining") is not None:
-            aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
-            aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
-        return {
-            "ok": False,
-            "detail_status": conv_res.get("detail_status") or "api_error",
-            "domain": domain,
-            "error": conv_res.get("message") or "Cuelinks link conversion failed.",
-            "reply": f"Cuelinks link conversion failed for '{domain}': {conv_res.get('message')}",
-        }
-
-    monetized_url = str(conv_res["affiliate_url"])
-    campaign = camp_res.get("campaign") or {}
-    merchant_name = str(campaign.get("name") or domain.split(".")[0].title() or domain)[:120]
-    cleaned_title = (title or "").strip()
-    display_title = cleaned_title or f"Pending enrichment — {merchant_name} link"
-
-    canonical_source = normalize_url_for_dedup(safe_url)
-    with transaction.atomic():
-        existing = _find_duplicate_product(
-            workspace,
-            asin=None,
-            canonical_url=canonical_source,
-            original_url=canonical_source,
-            title=cleaned_title,
+        # Stage 3b: Real Cuelinks API v3 affiliate URL conversion (rejects unchanged merchant URL)
+        conv_res = client.convert_link(
+            safe_url,
+            subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag),
+            channel_id=resolved_channel_id,
         )
+        if not conv_res.get("ok"):
+            if aff_account and conv_res.get("rate_limit_remaining") is not None:
+                aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
+                aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
+            conv_detail = conv_res.get("message") or f"Cuelinks link conversion failed for '{domain}'."
+            stages["affiliate_conversion"] = {
+                "status": conv_res.get("detail_status") or "error",
+                "detail": conv_detail,
+            }
+            err_payload = {
+                "ok": False,
+                "detail_status": conv_res.get("detail_status") or "api_error",
+                "status": "error",
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "domain": domain,
+                "merchant_label": merchant_label,
+                "channel_id": resolved_channel_id,
+                "stages": stages,
+                "error": conv_detail,
+            }
+            err_payload["reply"] = (
+                f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                f"Stages:\n{_format_merchant_stage_report(stages)}"
+            )
+            return err_payload
+
+        monetized_url = str(conv_res["affiliate_url"])
+        conv_rate_remaining = conv_res.get("rate_limit_remaining")
+        ch_note = f", channel={resolved_channel_name}" if resolved_channel_name else ""
+        stages["affiliate_conversion"] = {
+            "status": "ok",
+            "detail": f"Monetized URL generated{ch_note}",
+        }
+
+    # Stage 4: Separate permission-respecting merchant product enrichment
+    enrich_res: dict[str, Any] = {
+        "ok": False,
+        "sources_checked": [],
+        "metadata_status": "skipped_existing_tracking_link",
+        "enriched_fields": [],
+        "title": "",
+        "brand": "",
+        "model": "",
+        "sku": "",
+        "specifications": "",
+        "price": None,
+        "currency": "INR",
+        "availability": "unknown",
+        "exact_match": False,
+        "image_status": "missing_authorized_image",
+        "authorized_image_url": "",
+        "authorized_image_rights_source": "",
+        "candidate_image_urls": [],
+        "warnings": [],
+    }
+    if not is_existing_cuelinks:
+        enrich_res = enrich_merchant_product(
+            workspace,
+            safe_url,
+            merchant_label=merchant_name,
+            feed_items=feed_items,
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+            allow_structured_metadata=allow_structured_metadata,
+        )
+        if enrich_res.get("ok"):
+            fields_txt = ", ".join(enrich_res.get("enriched_fields") or []) or "metadata"
+            stages["product_metadata"] = {
+                "status": "ok",
+                "detail": f"{enrich_res.get('metadata_status')} ({fields_txt})",
+            }
+        else:
+            stages["product_metadata"] = {
+                "status": str(enrich_res.get("metadata_status") or "pending"),
+                "detail": (enrich_res.get("warnings") or ["Pending authorized merchant metadata"])[0],
+            }
+    else:
+        stages["product_metadata"] = {
+            "status": "skipped",
+            "detail": "Existing tracking link has no direct merchant product URL to enrich",
+        }
+
+    # Stage 5: Authorized image retrieval (strict usage-rights gate — never assume og:image is licensed)
+    auth_img_url = str(enrich_res.get("authorized_image_url") or "").strip()
+    auth_img_rights = str(enrich_res.get("authorized_image_rights_source") or "").strip()
+    candidate_imgs = list(enrich_res.get("candidate_image_urls") or [])
+    if auth_img_url:
+        stages["authorized_image"] = {
+            "status": "ok",
+            "detail": f"Authorized image verified ({auth_img_rights or 'authorized feed'})",
+        }
+    elif candidate_imgs:
+        stages["authorized_image"] = {
+            "status": "unverified_rights",
+            "detail": f"{len(candidate_imgs)} public image candidate(s) found but NOT attached (license unverified)",
+        }
+    else:
+        stages["authorized_image"] = {
+            "status": "missing",
+            "detail": "No authorized product image available; upload licensed/owned photo manually",
+        }
+
+    cleaned_title = (title or enrich_res.get("title") or "").strip()
+    display_title = cleaned_title or f"Pending enrichment — {merchant_name} link"
+    enriched_specs = str(enrich_res.get("specifications") or "").strip()
+    enriched_price = enrich_res.get("price")
+    enriched_avail = str(enrich_res.get("availability") or "unknown")
+    enriched_sku = str(enrich_res.get("sku") or "").strip()
+
+    # Stage 6: Catalog update / in-place recovery in Neon (no duplicates)
+    canonical_source = normalize_url_for_dedup(safe_url)
+    canonical_monetized = normalize_url_for_dedup(monetized_url)
+    reprocessed_existing = False
+    with transaction.atomic():
+        existing = None
+        if product_id:
+            existing = Product.objects.filter(workspace=workspace, id=product_id).first()
+            if not existing:
+                stages["catalog_update"] = {"status": "error", "detail": "Specified product not found in workspace"}
+                return {
+                    "ok": False,
+                    "detail_status": "not_found",
+                    "failure_stage": "catalog_update",
+                    "stages": stages,
+                    "error": "Selected product was not found in this workspace.",
+                    "reply": f"Product not found in workspace.\n\nStages:\n{_format_merchant_stage_report(stages)}",
+                }
+        if existing is None:
+            existing = _find_duplicate_product(
+                workspace,
+                asin=None,
+                canonical_url=canonical_source,
+                original_url=canonical_monetized,
+                title=cleaned_title,
+            )
+
         if existing is None:
             product = Product.objects.create(
                 workspace=workspace,
                 network=cuelinks_net,
                 account=aff_account,
+                external_sku=enriched_sku[:120],
                 title=display_title[:240],
                 merchant=merchant_name,
-                category=Product.Category.OTHER,
-                description="",
-                current_price=Decimal("0.00"),
+                category=infer_v2_category_slug(display_title, description=enriched_specs)
+                if cleaned_title
+                and infer_v2_category_slug(display_title, description=enriched_specs) in dict(Product.Category.choices)
+                else Product.Category.OTHER,
+                description=enriched_specs,
+                current_price=enriched_price if enriched_price is not None else Decimal("0.00"),
+                currency=str(enrich_res.get("currency") or "INR")[:8],
                 source_url=safe_url[:600],
                 affiliate_url=monetized_url[:1000],
                 status=Product.Status.DRAFT,
                 verified_at=None,
-                availability=Product.Availability.UNKNOWN,
+                availability=(
+                    enriched_avail
+                    if enriched_avail in dict(Product.Availability.choices)
+                    else Product.Availability.UNKNOWN
+                ),
                 is_preview_fixture=False,
             )
             created_draft = True
         else:
             product = existing
-            product.affiliate_url = monetized_url[:1000]
+            reprocessed_existing = True
+            upd_fields = ["network", "affiliate_url", "source_url", "merchant", "updated_at"]
             product.network = cuelinks_net
+            product.affiliate_url = monetized_url[:1000]
+            # Keep original merchant URL separate from monetized tracking URL
+            if not is_existing_cuelinks:
+                product.source_url = safe_url[:600]
+            product.merchant = merchant_name
             if aff_account:
                 product.account = aff_account
-            product.save(update_fields=["affiliate_url", "network", "account", "updated_at"])
+                upd_fields.append("account")
+            if enriched_sku and not (product.external_sku or "").strip():
+                product.external_sku = enriched_sku[:120]
+                upd_fields.append("external_sku")
+            if cleaned_title and (
+                not product.title
+                or product.title.lower().startswith(("unverified product", "pending enrichment"))
+            ):
+                product.title = cleaned_title[:240]
+                upd_fields.append("title")
+            if enriched_specs and len(enriched_specs) > len(product.description or ""):
+                product.description = enriched_specs
+                upd_fields.append("description")
+            if enriched_price is not None and (not product.current_price or product.current_price <= 0):
+                product.current_price = enriched_price
+                upd_fields.append("current_price")
+            if enriched_avail in dict(Product.Availability.choices) and enriched_avail != Product.Availability.UNKNOWN:
+                product.availability = enriched_avail
+                upd_fields.append("availability")
+            # Recover PAUSED unverified non-rejected products back to DRAFT (never auto-approve!)
+            if product.status == Product.Status.PAUSED and not _is_product_human_rejected(workspace, str(product.id)):
+                product.status = Product.Status.DRAFT
+                upd_fields.append("status")
+            product.save(update_fields=list(dict.fromkeys(upd_fields)))
             created_draft = False
 
+        if enriched_price is not None:
+            ProductPriceHistory.objects.create(
+                product=product,
+                price=enriched_price,
+                currency=str(enrich_res.get("currency") or "INR")[:8],
+                availability=product.availability,
+                source=str(enrich_res.get("metadata_status") or "merchant_metadata")[:64],
+            )
+
+        if auth_img_url:
+            if not ProductMedia.objects.filter(product=product, image_url=auth_img_url[:1000]).exists():
+                ProductMedia.objects.filter(product=product, is_primary=True).update(is_primary=False)
+                ProductMedia.objects.create(
+                    product=product,
+                    image_url=auth_img_url[:1000],
+                    rights_status=ProductMedia.RightsStatus.AUTHORIZED,
+                    rights_source=(auth_img_rights or "Authorized merchant feed")[:240],
+                    allow_modification=False,
+                    is_primary=True,
+                )
+
         try:
-            ensure_trackable_affiliate_link(
+            link_obj, _ = ensure_trackable_affiliate_link(
                 workspace,
                 product,
                 source_url_override=monetized_url,
                 partner_tag_override=None,
             )
+            if link_obj and link_obj.destination_url != monetized_url:
+                link_obj.destination_url = monetized_url[:1000]
+                link_obj.network = cuelinks_net
+                link_obj.preserves_tracking_params = True
+                link_obj.last_checked_at = timezone.now()
+                link_obj.save(
+                    update_fields=["destination_url", "network", "preserves_tracking_params", "last_checked_at", "updated_at"]
+                )
         except Exception:
             pass
 
-        if aff_account:
+        if aff_account and not is_existing_cuelinks:
             upd = ["last_synced_at", "updated_at"]
             aff_account.last_synced_at = timezone.now()
-            if conv_res.get("rate_limit_remaining") is not None:
-                aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
+            if conv_rate_remaining is not None:
+                aff_account.rate_limit_remaining = conv_rate_remaining
                 upd.append("rate_limit_remaining")
             aff_account.save(update_fields=upd)
 
         AuditLog.objects.create(
             workspace=workspace,
             actor=actor,
+            action=_ACTION_VERIFY_META,
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=f"Recorded merchant enrichment metadata for '{product.title[:60]}'.",
+            metadata={
+                "brand": enrich_res.get("brand") or merchant_name,
+                "model": enrich_res.get("model") or "",
+                "sku": enriched_sku,
+                "specifications": enriched_specs,
+                "exact_match": bool(enrich_res.get("exact_match")),
+                "enrichment_source": enrich_res.get("metadata_status"),
+                "unverified_candidate_images": candidate_imgs,
+                "authorized_image_url": auth_img_url,
+                "authorized_image_rights_source": auth_img_rights,
+                "identity_verified": bool(enrich_res.get("exact_match") and cleaned_title),
+            },
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
             action="product.cuelinks_link_intake",
             resource_type="Product",
             resource_id=str(product.id),
-            summary=f"Converted '{domain}' link via Cuelinks ({merchant_name}); pending product metadata & authorized media.",
+            summary=(
+                f"Preserved existing Cuelinks tracking link ({domain}); pending product metadata & authorized media."
+                if is_existing_cuelinks
+                else f"Converted '{domain}' link via Cuelinks ({merchant_name}); network=cuelinks, account={aff_account.id if aff_account else None}."
+            ),
             metadata={
                 "source": source,
                 "domain": domain,
+                "merchant_label": merchant_label,
+                "reprocessed_existing": reprocessed_existing,
                 "campaign_id": campaign.get("id"),
                 "campaign_name": campaign.get("name"),
-                "access_status": camp_res.get("access_status"),
+                "channel_id": resolved_channel_id,
+                "access_status": access_status or ("existing_tracking_link" if is_existing_cuelinks else ""),
+                "deeplink_supported": deeplink_supported,
+                "original_url": safe_url,
                 "monetized_url": monetized_url,
+                "double_monetization_prevented": double_monetization_prevented,
                 "product_feed_available": False,
-                "product_images_available": False,
-                "pending_enrichment": True,
+                "product_images_available": bool(auth_img_url),
+                "pending_enrichment": not bool(enrich_res.get("ok")),
+                "stages": stages,
             },
         )
 
     short_id = str(product.id)[:8]
+    stages["catalog_update"] = {
+        "status": "ok",
+        "detail": (
+            f"{'Created draft' if created_draft else 'Updated existing product'} {short_id} "
+            f"(network=cuelinks, status={product.status})"
+        ),
+    }
+
+    # Stage 7: Autopilot V6 processing (never pauses/fails with Amazon-only credentials message)
+    has_authorized_media = ProductMedia.objects.filter(
+        product=product,
+        rights_status__in=AUTHORIZED_RIGHTS_STATUSES,
+    ).exists()
+    autopilot_result: dict[str, Any] | None = None
+    if run_autopilot and enrich_res.get("ok") and has_authorized_media:
+        try:
+            from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
+
+            if is_autopilot_v6_enabled(workspace):
+                autopilot_result = run_autopilot_v6_for_product(
+                    workspace,
+                    product,
+                    notify_telegram=notify_telegram,
+                    resolve_dns=resolve_dns,
+                    http_get=http_get,
+                )
+                if autopilot_result.get("skipped"):
+                    stages["autopilot_processing"] = {
+                        "status": "skipped",
+                        "detail": str(autopilot_result.get("reason") or "Skipped by Autopilot V6 policy"),
+                    }
+                else:
+                    stages["autopilot_processing"] = {
+                        "status": "ok",
+                        "detail": f"Queued {len(autopilot_result.get('job_ids') or [])} render job(s)",
+                    }
+            else:
+                stages["autopilot_processing"] = {"status": "skipped", "detail": "Autopilot V6 disabled (Manual mode)"}
+        except Exception as exc:
+            stages["autopilot_processing"] = {"status": "error", "detail": sanitize_error_message(str(exc), 140)}
+    elif not enrich_res.get("ok"):
+        stages["autopilot_processing"] = {
+            "status": "pending_enrichment",
+            "detail": "Waiting for verified product metadata before content generation",
+        }
+    elif not has_authorized_media:
+        stages["autopilot_processing"] = {
+            "status": "pending_authorized_media",
+            "detail": "Waiting for authorized product image before content generation",
+        }
+    else:
+        stages["autopilot_processing"] = {"status": "skipped", "detail": "Skipped by caller"}
+
+    pending_enrichment = not bool(enrich_res.get("ok"))
+    header = (
+        f"{'Created draft' if created_draft else 'Updated existing product'} ({short_id}) using existing Cuelinks tracking link."
+        if is_existing_cuelinks
+        else f"{'Created draft' if created_draft else 'Updated existing product'} ({short_id}) for {merchant_name} via Cuelinks."
+    )
+    note_line = (
+        "Tracking link preserved (no double monetization)."
+        if is_existing_cuelinks
+        else f"Monetized link saved: {monetized_url}"
+    )
+    enrichment_note = (
+        "Note: Cuelinks Publisher API v3 does not provide product feeds, item prices, or individual product images."
+        if (pending_enrichment or not has_authorized_media)
+        else "Verified product metadata and authorized image ready."
+    )
+    reply_text = (
+        f"{header}\n"
+        f"{note_line}\n"
+        f"{enrichment_note}\n\n"
+        f"Stages:\n{_format_merchant_stage_report(stages)}"
+    )
+
     return {
         "ok": True,
         "handled": True,
@@ -2450,48 +3076,115 @@ def intake_merchant_via_cuelinks_v4(
         "product_id": str(product.id),
         "short_id": short_id,
         "created_draft": created_draft,
+        "reprocessed_existing": reprocessed_existing,
         "domain": domain,
         "merchant": merchant_name,
+        "network_slug": cuelinks_net.slug,
+        "account_id": str(aff_account.id) if aff_account else None,
         "campaign_name": campaign.get("name"),
+        "channel_id": resolved_channel_id,
+        "deeplink_supported": deeplink_supported,
+        "source_url": product.source_url,
         "affiliate_url": monetized_url,
+        "status": product.status,
+        "double_monetization_prevented": double_monetization_prevented,
         "product_feed_available": False,
-        "product_images_available": False,
-        "pending_enrichment": True,
-        "reply": (
-            f"{'Created draft' if created_draft else 'Updated draft'} ({short_id}) for {merchant_name} via Cuelinks.\n"
-            f"Campaign: {campaign.get('name') or merchant_name} (eligible)\n"
-            f"Monetized link saved: {monetized_url}\n"
-            "Status: Pending enrichment — Cuelinks Publisher API v3 does not provide product feeds, "
-            "item prices, or individual product images. Add verified title, price, and authorized product image "
-            "before content generation & scheduling."
-        ),
+        "product_images_available": bool(has_authorized_media),
+        "pending_enrichment": pending_enrichment,
+        "enrichment": {
+            "ok": bool(enrich_res.get("ok")),
+            "metadata_status": enrich_res.get("metadata_status"),
+            "enriched_fields": enrich_res.get("enriched_fields") or [],
+            "sources_checked": enrich_res.get("sources_checked") or [],
+            "candidate_image_urls": candidate_imgs,
+            "image_status": enrich_res.get("image_status"),
+        },
+        "stages": stages,
+        "autopilot_v6": autopilot_result,
+        "reply": reply_text,
     }
+
+
+def reprocess_cuelinks_product_in_place(
+    workspace: Workspace,
+    product: Product,
+    *,
+    actor: User | None = None,
+    source: str = "reprocess_in_place",
+    resolve_dns: bool = True,
+    http_get=None,
+    feed_items: list[dict[str, Any]] | None = None,
+    allow_structured_metadata: bool = True,
+    run_autopilot: bool = True,
+) -> dict[str, Any]:
+    """Reprocess an existing non-Amazon product (such as 4029e6e0) in place without duplicates."""
+    target_url = (product.source_url or product.affiliate_url or "").strip()
+    if not target_url:
+        return {
+            "ok": False,
+            "detail_status": "missing_url",
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "error": "Existing product has no source or affiliate URL to reprocess.",
+            "reply": "Cannot reprocess product: no source URL is saved.",
+        }
+    route = _detect_url_merchant(target_url)
+    if route["route"] == "amazon":
+        return intake_affiliate_link_v4(
+            workspace,
+            target_url,
+            product_id=str(product.id),
+            actor=actor,
+            source=source,
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+            notify_telegram=False,
+        )
+    return intake_merchant_via_cuelinks_v4(
+        workspace,
+        target_url,
+        product_id=str(product.id),
+        title="" if (product.title or "").lower().startswith(("unverified product", "pending enrichment")) else product.title,
+        actor=actor,
+        source=source,
+        resolve_dns=resolve_dns,
+        http_get=http_get,
+        feed_items=feed_items,
+        allow_structured_metadata=allow_structured_metadata,
+        run_autopilot=run_autopilot,
+    )
 
 
 def handle_telegram_v4_command(
     chat_id: str,
     text: str,
     *,
+    entities: list[dict[str, Any]] | None = None,
+    caption_entities: list[dict[str, Any]] | None = None,
     reply_to_text: str = "",
     actor_user: User | None = None,
     resolve_dns: bool = True,
     http_get=None,
 ) -> dict[str, Any]:
-    """Authenticate Telegram chat & role and execute V4 onboarding commands safely.
+    """Authenticate Telegram chat & role and execute multi-merchant V4 onboarding commands safely.
 
     Supported commands:
-    - /addproduct <https-affiliate-url> [| <title>]  (editor+)
-    - /pending                                        (viewer+)
-    - /status [product-id-prefix]                     (viewer+)
-    - /approve <product-id-prefix> confirm            (owner/admin, explicit confirm required)
-    - /reject <product-id-prefix> [reason]            (owner/admin)
-    - /link <product-id-prefix> <https-affiliate-url> (editor+)
-    - Bare https:// merchant or Amazon URL            (editor+)
-    - Reply to a recommendation message with a bare https:// affiliate URL (editor+)
+    - /addproduct <https-product-or-affiliate-url> [| <title>]  (editor+; Amazon or Cuelinks)
+    - /pending                                                   (viewer+)
+    - /status [product-id-prefix]                                (viewer+)
+    - /approve <product-id-prefix> confirm                       (owner/admin, explicit confirm required)
+    - /reject <product-id-prefix> [reason]                       (owner/admin)
+    - /link <product-id-prefix> <https-affiliate-url>            (editor+)
+    - Bare HTTPS URL or Telegram url/text_link entity            (editor+; Amazon or Cuelinks)
+    - Reply to a recommendation message with a URL or entity     (editor+; Amazon or Cuelinks)
     """
     cleaned_chat = (chat_id or "").strip()
-    cleaned_text = (text or "").strip()
-    if not cleaned_chat or not cleaned_text:
+    cleaned_text = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00a0", " ").strip()
+    extracted_urls = extract_urls_from_telegram_message(
+        cleaned_text,
+        entities=entities,
+        caption_entities=caption_entities,
+    )
+    if not cleaned_chat or (not cleaned_text and not extracted_urls):
         return {"handled": False, "ok": False, "reply": ""}
 
     workspace = _resolve_authorized_telegram_workspace(cleaned_chat)
@@ -2507,12 +3200,23 @@ def handle_telegram_v4_command(
             "reply": "Unauthorized: active workspace membership required.",
         }
 
-    # 1. Reply-to-recommendation affiliate URL intake
+    # 1. Reply-to-recommendation URL or Telegram URL entity intake (multi-merchant)
     if reply_to_text and not cleaned_text.startswith("/"):
-        url_match = _URL_IN_TEXT_RE.search(cleaned_text)
-        if url_match:
+        if extracted_urls:
             if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
                 return {"handled": True, "ok": False, "reply": "Insufficient role: editor or higher required."}
+            submitted_url = extracted_urls[0]
+            route_info = _detect_url_merchant(submitted_url)
+            if route_info["route"] in ("cuelinks_merchant", "cuelinks_existing"):
+                cl_res = intake_merchant_via_cuelinks_v4(
+                    workspace,
+                    submitted_url,
+                    actor=actor_user,
+                    source="telegram_reply",
+                    resolve_dns=resolve_dns,
+                    http_get=http_get,
+                )
+                return {"handled": True, **cl_res}
             ref_match = re.search(r"(?:ID:\s*|/link\s+)([0-9a-f-]{6,36})", reply_to_text, re.IGNORECASE)
             product_id = ""
             if ref_match:
@@ -2520,7 +3224,7 @@ def handle_telegram_v4_command(
                 product_id = str(matched_p.id) if matched_p else ""
             res = intake_affiliate_link_v4(
                 workspace,
-                url_match.group(0),
+                submitted_url,
                 product_id=product_id,
                 actor=actor_user,
                 source="telegram_reply",
@@ -2586,21 +3290,22 @@ def handle_telegram_v4_command(
                 out["autopilot_v6_error"] = v6_error
             return out
 
-    # 2. Bare https:// URL (non-Amazon merchants route through Cuelinks; Amazon links use V4 intake)
+    # 2. Bare URL or Telegram URL/text_link entity (detect merchant BEFORE Amazon ASIN validation)
     if not cleaned_text.startswith("/"):
-        url_match = _URL_IN_TEXT_RE.search(cleaned_text)
-        if not url_match:
+        if not extracted_urls:
             return {"handled": False, "ok": False, "reply": ""}
         if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
             return {"handled": True, "ok": False, "reply": "Insufficient role: editor or higher required."}
-        bare_url = url_match.group(0)
-        if not _is_amazon_host_url(bare_url):
+        bare_url = extracted_urls[0]
+        route_info = _detect_url_merchant(bare_url)
+        if route_info["route"] != "amazon":
             cl_res = intake_merchant_via_cuelinks_v4(
                 workspace,
                 bare_url,
                 actor=actor_user,
                 source="telegram_bare_url",
                 resolve_dns=resolve_dns,
+                http_get=http_get,
             )
             return {"handled": True, **cl_res}
         res = intake_affiliate_link_v4(
@@ -2696,9 +3401,25 @@ def handle_telegram_v4_command(
             target = _find_product_by_prefix(workspace, tokens[1])
             if not target:
                 return {"handled": True, "ok": False, "command": cmd, "reply": f"No product found matching '{tokens[1]}'."}
+            raw_link_arg = normalize_submitted_url(tokens[2])
+            if (not raw_link_arg or "://" not in raw_link_arg) and extracted_urls:
+                raw_link_arg = extracted_urls[0]
+            link_route = _detect_url_merchant(raw_link_arg)
+            if link_route["route"] != "amazon":
+                cl_res = intake_merchant_via_cuelinks_v4(
+                    workspace,
+                    raw_link_arg,
+                    product_id=str(target.id),
+                    title=target.title,
+                    actor=actor_user,
+                    source="telegram_link",
+                    resolve_dns=resolve_dns,
+                    http_get=http_get,
+                )
+                return {"handled": True, "command": cmd, **cl_res}
             res = intake_affiliate_link_v4(
                 workspace,
-                tokens[2],
+                raw_link_arg,
                 product_id=str(target.id),
                 actor=actor_user,
                 source="telegram_link",
@@ -2708,11 +3429,26 @@ def handle_telegram_v4_command(
             )
         else:
             body = cleaned_text[len(tokens[0]):].strip()
-            if not body:
-                return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /addproduct <https-affiliate-url> [| <title>]"}
-            parts = [p.strip() for p in body.split("|", 1)]
-            url_part = parts[0]
+            if not body and not extracted_urls:
+                return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /addproduct <https-product-or-affiliate-url> [| <title>]"}
+            parts = [p.strip() for p in body.split("|", 1)] if body else [""]
+            url_part = normalize_submitted_url(parts[0])
+            # Fall back to entity-extracted URL if visible command text used a Telegram text_link
+            if (not url_part or "://" not in url_part) and extracted_urls:
+                url_part = extracted_urls[0]
             title_part = parts[1] if len(parts) > 1 else ""
+            route_info = _detect_url_merchant(url_part)
+            if route_info["route"] != "amazon":
+                cl_res = intake_merchant_via_cuelinks_v4(
+                    workspace,
+                    url_part,
+                    title=title_part,
+                    actor=actor_user,
+                    source="telegram_addproduct",
+                    resolve_dns=resolve_dns,
+                    http_get=http_get,
+                )
+                return {"handled": True, "command": cmd, **cl_res}
             res = intake_affiliate_link_v4(
                 workspace,
                 url_part,
@@ -2823,5 +3559,23 @@ def handle_telegram_v4_command(
             "product_id": str(target.id),
             "reply": f"Rejected '{target.title[:60]}'. Reason: {reason}",
         }
+
+    if cmd == "/reprocess":
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        if len(tokens) < 2:
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /reprocess <product-id-prefix>"}
+        target = _find_product_by_prefix(workspace, tokens[1])
+        if not target:
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"No product found matching '{tokens[1]}'."}
+        rep = reprocess_cuelinks_product_in_place(
+            workspace,
+            target,
+            actor=actor_user,
+            source="telegram_reprocess",
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+        )
+        return {"handled": True, "command": cmd, **rep}
 
     return {"handled": False, "ok": False, "reply": ""}

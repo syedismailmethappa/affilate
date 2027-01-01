@@ -445,11 +445,26 @@ def _auto_skip_product_v6(
     """Pause an unready/unverified product cleanly and send a stage-distinct Telegram explanation."""
     safe_reason = sanitize_error_message(reason, max_length=280)
     stage_label = _AUTOPILOT_FAILURE_STAGE_LABELS.get(failure_stage, "Verification")
-    default_actions = {
-        "link_resolution": "Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN.",
-        "product_metadata": "Connect Amazon Creators API or provide verified product title, brand, model, and specifications in Product Intake / Telegram.",
-        "authorized_media": "Upload an authorized, licensed, or user-owned product photo (minimum 400x400px, non-Amazon CDN) in Product Intake.",
-    }
+    is_amazon = bool(product.is_amazon_product)
+    merchant_label = (product.merchant or "merchant").strip() or "merchant"
+    if is_amazon:
+        default_actions = {
+            "link_resolution": "Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN.",
+            "product_metadata": "Connect Amazon Creators API or provide verified product title, brand, model, and specifications in Product Intake / Telegram.",
+            "authorized_media": "Upload an authorized, licensed, or user-owned product photo (minimum 400x400px, non-Amazon CDN) in Product Intake.",
+        }
+    else:
+        default_actions = {
+            "link_resolution": f"Submit a valid public HTTPS {merchant_label} product URL supported by an approved Cuelinks campaign.",
+            "product_metadata": (
+                f"Provide verified {merchant_label} product title, brand, model, and specifications, "
+                "or configure an authorized merchant feed in Brand Kit."
+            ),
+            "authorized_media": (
+                f"Upload an authorized, licensed, or user-owned {merchant_label} product photo "
+                "(minimum 400x400px) in Product Intake. Public webpage images are not assumed licensed."
+            ),
+        }
     action_text = (next_action or default_actions.get(failure_stage) or default_actions["authorized_media"]).strip()
 
     if product.status != Product.Status.PAUSED:
@@ -522,6 +537,8 @@ def acquire_authorized_product_info_v6(
     *,
     asin: str | None = None,
     catalog_client: Any = None,
+    resolve_dns: bool = True,
+    http_get: Any = None,
 ) -> dict[str, Any]:
     """Fetch verified product info ONLY from authorized APIs/feeds/workspace catalog (never scrapes Amazon)."""
     resolved_asin = (asin or product.external_sku or "").strip().upper()
@@ -743,6 +760,77 @@ def acquire_authorized_product_info_v6(
                     "identity_verified": bool(resolved_asin or (merged_meta.get("brand") and merged_meta.get("model"))),
                 },
             )
+
+    # 1b. Non-Amazon authorized merchant enrichment (feeds, catalog peer, permitted structured metadata)
+    if not product.is_amazon_product and product.source_url:
+        try:
+            from apps.commerce.merchant_enrichment import enrich_merchant_product
+
+            enrich_res = enrich_merchant_product(
+                workspace,
+                product.source_url,
+                merchant_label=product.merchant or "",
+                resolve_dns=resolve_dns,
+                http_get=http_get,
+            )
+            for src in enrich_res.get("sources_checked") or []:
+                if src not in sources_checked:
+                    sources_checked.append(src)
+            if enrich_res.get("ok"):
+                upd_fields: list[str] = []
+                if enrich_res.get("title") and (
+                    not product.title
+                    or product.title.lower().startswith(("unverified product", "pending enrichment"))
+                ):
+                    product.title = str(enrich_res["title"])[:240]
+                    upd_fields.append("title")
+                    enriched_fields.append("title")
+                if enrich_res.get("specifications") and len(str(enrich_res["specifications"])) > len(product.description or ""):
+                    product.description = str(enrich_res["specifications"])
+                    upd_fields.append("description")
+                    enriched_fields.append("description")
+                if enrich_res.get("sku") and not product.external_sku:
+                    product.external_sku = str(enrich_res["sku"])[:120]
+                    upd_fields.append("external_sku")
+                if enrich_res.get("price") is not None and (not product.current_price or product.current_price <= 0):
+                    product.current_price = enrich_res["price"]
+                    upd_fields.append("current_price")
+                    enriched_fields.append("price")
+                    ProductPriceHistory.objects.create(
+                        product=product,
+                        price=enrich_res["price"],
+                        currency=enrich_res.get("currency") or "INR",
+                        availability=enrich_res.get("availability") or "unknown",
+                        source=str(enrich_res.get("metadata_status") or "merchant_metadata")[:64],
+                    )
+                if enrich_res.get("availability") and enrich_res["availability"] != "unknown":
+                    product.availability = str(enrich_res["availability"])
+                    upd_fields.append("availability")
+                if upd_fields:
+                    product.save(update_fields=list(dict.fromkeys(upd_fields + ["updated_at"])))
+                meta_patch = {
+                    k: v
+                    for k, v in {
+                        "brand": enrich_res.get("brand"),
+                        "model": enrich_res.get("model"),
+                        "specifications": enrich_res.get("specifications"),
+                        "exact_match": bool(enrich_res.get("exact_match")),
+                        "enrichment_source": enrich_res.get("metadata_status"),
+                    }.items()
+                    if v not in (None, "")
+                }
+                if enrich_res.get("candidate_image_urls"):
+                    meta_patch["unverified_candidate_images"] = list(enrich_res["candidate_image_urls"])
+                if meta_patch:
+                    _record_v6_product_meta(workspace, product, meta_patch)
+                    merged_meta.update(meta_patch)
+            if enrich_res.get("authorized_image_url") and not official_image_url:
+                official_image_url = str(enrich_res["authorized_image_url"])
+                official_image_rights_source = str(
+                    enrich_res.get("authorized_image_rights_source") or "Authorized merchant feed"
+                )
+        except Exception:
+            pass
 
     return {
         "sources_checked": list(dict.fromkeys(sources_checked)),
@@ -3009,6 +3097,8 @@ def run_autopilot_v6_for_product(
             product,
             asin=resolved_asin,
             catalog_client=catalog_client,
+            resolve_dns=resolve_dns,
+            http_get=http_get,
         )
         summary["stages_completed"].append("product_info_checked")
 

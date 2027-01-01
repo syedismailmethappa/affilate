@@ -1356,7 +1356,17 @@ class DiscoveryV2TelegramWebhookView(APIView):
             if isinstance(reply_obj, dict)
             else ""
         )
-        result = handle_telegram_v4_command(chat_id, text, reply_to_text=reply_to_text)
+        entities = message.get("entities") if isinstance(message.get("entities"), list) else None
+        caption_entities = (
+            message.get("caption_entities") if isinstance(message.get("caption_entities"), list) else None
+        )
+        result = handle_telegram_v4_command(
+            chat_id,
+            text,
+            entities=entities,
+            caption_entities=caption_entities,
+            reply_to_text=reply_to_text,
+        )
         if result.get("handled") and result.get("reply"):
             from .intake_v4 import _resolve_authorized_telegram_workspace
             from apps.analytics.services import send_workspace_telegram_message

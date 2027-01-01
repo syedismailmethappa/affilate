@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -432,8 +433,60 @@ class CuelinksApiClient:
             "rate_limit_remaining": _extract_rate_limit_remaining(resp, data if isinstance(data, dict) else None),
         }
 
+    @staticmethod
+    def _campaign_search_terms(domain: str) -> list[str]:
+        terms: list[str] = [domain]
+        first_label = domain.split(".")[0]
+        if first_label and first_label not in terms:
+            terms.append(first_label)
+        for suffix in ("lifestyle", "india", "store", "shop", "official", "online", "mart", "kart"):
+            if first_label.endswith(suffix) and len(first_label) - len(suffix) >= 3:
+                stem = first_label[: -len(suffix)].strip("-_")
+                if stem and len(stem) >= 3 and stem not in terms:
+                    terms.append(stem)
+        return terms[:3]
+
+    @staticmethod
+    def _campaign_matches_domain(camp: dict[str, Any], domain: str, search_terms: list[str]) -> bool:
+        camp_url = str(camp.get("url") or camp.get("domain") or camp.get("merchant_url") or "").lower()
+        camp_host = (urlparse(camp_url).hostname or camp_url).removeprefix("www.").strip("/")
+        if camp_host and (camp_host == domain or domain.endswith(f".{camp_host}") or camp_host.endswith(f".{domain}")):
+            return True
+        camp_name = re.sub(r"[^a-z0-9]+", "", str(camp.get("name") or "").lower())
+        if not camp_name:
+            return False
+        first_label = re.sub(r"[^a-z0-9]+", "", domain.split(".")[0].lower())
+        for term in search_terms:
+            clean_term = re.sub(r"[^a-z0-9]+", "", term.lower())
+            if len(clean_term) >= 4 and (clean_term in camp_name or camp_name in clean_term):
+                return True
+        if len(camp_name) >= 4 and camp_name in first_label:
+            return True
+        return False
+
+    @staticmethod
+    def _campaign_deeplink_supported(camp: dict[str, Any]) -> bool | None:
+        for key in (
+            "deeplink",
+            "deep_link",
+            "supports_deeplink",
+            "allow_deeplink",
+            "is_deeplink_allowed",
+            "deeplink_allowed",
+        ):
+            if key in camp and camp[key] is not None:
+                val = camp[key]
+                if isinstance(val, bool):
+                    return val
+                norm = str(val).strip().lower()
+                if norm in ("false", "0", "no", "disabled", "not_supported"):
+                    return False
+                if norm in ("true", "1", "yes", "enabled", "supported"):
+                    return True
+        return None
+
     def find_matching_campaign(self, merchant_url_or_domain: str) -> dict[str, Any]:
-        """Detect merchant domain and verify campaign eligibility via GET /campaigns."""
+        """Detect merchant domain and verify campaign eligibility & deep-link support via GET /campaigns."""
         raw = (merchant_url_or_domain or "").strip()
         host = urlparse(raw).hostname if "://" in raw else raw
         domain = (host or "").lower().removeprefix("www.").strip("/")
@@ -444,36 +497,35 @@ class CuelinksApiClient:
                 "message": "Valid merchant URL or domain is required.",
                 "domain": "",
                 "campaign": None,
+                "deeplink_supported": None,
             }
 
-        res = self.get_campaigns(search=domain, per_page=20)
-        if not res.get("ok"):
-            return {**res, "domain": domain, "campaign": None}
-
-        campaigns = res.get("campaigns") or []
+        search_terms = self._campaign_search_terms(domain)
         matched = None
-        for camp in campaigns:
-            if not isinstance(camp, dict):
-                continue
-            camp_url = str(camp.get("url") or camp.get("domain") or camp.get("merchant_url") or "").lower()
-            camp_host = (urlparse(camp_url).hostname or camp_url).removeprefix("www.").strip("/")
-            camp_name = str(camp.get("name") or "").lower()
-            if camp_host and (camp_host == domain or domain.endswith(f".{camp_host}") or camp_host.endswith(f".{domain}")):
-                matched = camp
-                break
-            brand_token = domain.split(".")[0]
-            if brand_token and len(brand_token) >= 3 and brand_token in camp_name:
-                matched = camp
+        last_rate_remaining = None
+        for term in search_terms:
+            res = self.get_campaigns(search=term, per_page=20)
+            if not res.get("ok"):
+                # Never retry on auth, permission, rate-limit, or network failures
+                return {**res, "domain": domain, "campaign": None, "deeplink_supported": None}
+            last_rate_remaining = res.get("rate_limit_remaining")
+            campaigns = res.get("campaigns") or []
+            for camp in campaigns:
+                if isinstance(camp, dict) and self._campaign_matches_domain(camp, domain, search_terms):
+                    matched = camp
+                    break
+            if matched:
                 break
 
         if not matched:
             return {
                 "ok": False,
                 "detail_status": "no_eligible_campaign",
-                "message": f"No Cuelinks campaign found matching merchant '{domain}'.",
+                "message": f"No eligible Cuelinks campaign found matching merchant '{domain}'.",
                 "domain": domain,
                 "campaign": None,
-                "rate_limit_remaining": res.get("rate_limit_remaining"),
+                "deeplink_supported": None,
+                "rate_limit_remaining": last_rate_remaining,
             }
 
         access_status = str(matched.get("access_status") or matched.get("status") or "").strip().lower()
@@ -482,13 +534,30 @@ class CuelinksApiClient:
                 "ok": False,
                 "detail_status": "campaign_approval_required",
                 "message": (
-                    f"Campaign '{matched.get('name') or domain}' requires approval "
+                    f"Cuelinks campaign '{matched.get('name') or domain}' requires approval "
                     f"(access_status={access_status})."
                 ),
                 "domain": domain,
                 "campaign": matched,
                 "access_status": access_status,
-                "rate_limit_remaining": res.get("rate_limit_remaining"),
+                "deeplink_supported": self._campaign_deeplink_supported(matched),
+                "rate_limit_remaining": last_rate_remaining,
+            }
+
+        deeplink_supported = self._campaign_deeplink_supported(matched)
+        if deeplink_supported is False:
+            return {
+                "ok": False,
+                "detail_status": "deeplink_not_supported",
+                "message": (
+                    f"Cuelinks campaign '{matched.get('name') or domain}' does not support deep linking "
+                    "for individual product URLs."
+                ),
+                "domain": domain,
+                "campaign": matched,
+                "access_status": access_status or "open",
+                "deeplink_supported": False,
+                "rate_limit_remaining": last_rate_remaining,
             }
 
         return {
@@ -498,7 +567,65 @@ class CuelinksApiClient:
             "domain": domain,
             "campaign": matched,
             "access_status": access_status or "open",
-            "rate_limit_remaining": res.get("rate_limit_remaining"),
+            "deeplink_supported": True if deeplink_supported is True else None,
+            "rate_limit_remaining": last_rate_remaining,
+        }
+
+    @staticmethod
+    def _normalize_url_identity(raw_url: str) -> str:
+        parsed = urlparse((raw_url or "").strip())
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        path = (parsed.path or "/").rstrip("/") or "/"
+        query = parsed.query or ""
+        return f"{scheme}://{host}{path}?{query}".rstrip("?")
+
+    def resolve_verified_channel(self, preferred_channel_id: str | int | None = None) -> dict[str, Any]:
+        """Resolve a verified/active Cuelinks channel via free GET /channels without altering auth."""
+        ch_res = self.get_channels()
+        if not ch_res.get("ok"):
+            return {
+                "ok": False,
+                "detail_status": ch_res.get("detail_status") or "api_error",
+                "message": ch_res.get("message") or "Unable to fetch Cuelinks channels.",
+                "channel_id": None,
+                "channel": None,
+                "rate_limit_remaining": ch_res.get("rate_limit_remaining"),
+            }
+        channels = [c for c in (ch_res.get("channels") or []) if isinstance(c, dict) and c.get("id") not in (None, "")]
+        if not channels:
+            return {
+                "ok": False,
+                "detail_status": "channel_not_found",
+                "message": "No Cuelinks channel found on this publisher account.",
+                "channel_id": None,
+                "channel": None,
+                "rate_limit_remaining": ch_res.get("rate_limit_remaining"),
+            }
+        chosen = None
+        if preferred_channel_id not in (None, ""):
+            pref = str(preferred_channel_id).strip()
+            for ch in channels:
+                if str(ch.get("id")).strip() == pref:
+                    chosen = ch
+                    break
+        if chosen is None:
+            verified_statuses = {"verified", "active", "approved", "live", "enabled"}
+            for ch in channels:
+                status_val = str(ch.get("status") or ch.get("verification_status") or "").strip().lower()
+                is_verified = ch.get("verified") is True or ch.get("is_verified") is True or status_val in verified_statuses
+                if is_verified:
+                    chosen = ch
+                    break
+        if chosen is None:
+            chosen = channels[0]
+        return {
+            "ok": True,
+            "detail_status": "connected",
+            "message": f"Resolved Cuelinks channel '{chosen.get('name') or chosen.get('id')}'.",
+            "channel_id": chosen.get("id"),
+            "channel": chosen,
+            "rate_limit_remaining": ch_res.get("rate_limit_remaining"),
         }
 
     def convert_link(
@@ -506,9 +633,13 @@ class CuelinksApiClient:
         target_url: str,
         *,
         subid: str = "",
+        channel_id: str | int | None = None,
         shorten: bool = False,
     ) -> dict[str, Any]:
-        """Free POST /links/convert endpoint (requires write:links scope)."""
+        """Free POST /links/convert endpoint (requires write:links scope).
+
+        Never treats an unchanged merchant URL as monetized.
+        """
         if not self.config.is_configured:
             return {
                 "ok": False,
@@ -529,6 +660,8 @@ class CuelinksApiClient:
         effective_subid = (subid or self.config.tracking_tag or "").strip()
         if effective_subid:
             body["subid"] = effective_subid
+        if channel_id not in (None, ""):
+            body["channel_id"] = channel_id
         if shorten:
             body["shorten"] = True
         try:
@@ -544,11 +677,12 @@ class CuelinksApiClient:
             err = self._map_http_error(resp, operation="write:links")
             return {**err, "affiliate_url": None}
         payload = _extract_error_detail(resp)
+        # Do NOT fall back to payload["url"], which often echoes back the original merchant URL.
         aff_url = str(
             payload.get("affiliate_url")
             or payload.get("short_url")
             or payload.get("tracking_url")
-            or payload.get("url")
+            or payload.get("deep_link")
             or ""
         ).strip()
         if not aff_url:
@@ -557,6 +691,27 @@ class CuelinksApiClient:
                 "detail_status": "api_error",
                 "message": "Cuelinks did not return a converted affiliate link.",
                 "affiliate_url": None,
+                "rate_limit_remaining": _extract_rate_limit_remaining(resp, payload),
+            }
+        aff_parsed = urlparse(aff_url)
+        if (aff_parsed.scheme or "").lower() != "https" or not aff_parsed.hostname:
+            return {
+                "ok": False,
+                "detail_status": "invalid_converted_url",
+                "message": "Cuelinks returned a non-HTTPS or invalid affiliate URL.",
+                "affiliate_url": None,
+                "rate_limit_remaining": _extract_rate_limit_remaining(resp, payload),
+            }
+        if self._normalize_url_identity(aff_url) == self._normalize_url_identity(cleaned_url):
+            return {
+                "ok": False,
+                "detail_status": "conversion_unchanged_url",
+                "message": (
+                    "Cuelinks returned the unchanged merchant URL instead of a monetized tracking link. "
+                    "Verify campaign deep-link eligibility and publisher channel setup."
+                ),
+                "affiliate_url": None,
+                "rate_limit_remaining": _extract_rate_limit_remaining(resp, payload),
             }
         return {
             "ok": True,
@@ -564,13 +719,14 @@ class CuelinksApiClient:
             "affiliate_url": aff_url,
             "short_url": payload.get("short_url"),
             "campaign": payload.get("campaign"),
+            "channel_id": channel_id,
             "rate_limit_remaining": _extract_rate_limit_remaining(resp, payload),
         }
 
     def generate_affiliate_link(self, target_url: str, *, subid: str = "", shorten: bool = False) -> str:
-        """Backward-compatible wrapper returning converted affiliate URL or original URL on failure."""
+        """Backward-compatible wrapper returning converted affiliate URL or empty string on failure."""
         res = self.convert_link(target_url, subid=subid, shorten=shorten)
-        return str(res["affiliate_url"]) if res.get("ok") and res.get("affiliate_url") else target_url
+        return str(res["affiliate_url"]) if res.get("ok") and res.get("affiliate_url") else ""
 
     def get_offers(
         self,

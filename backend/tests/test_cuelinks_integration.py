@@ -418,3 +418,626 @@ def test_telegram_bare_merchant_link_intake_honest_pending_enrichment_and_no_dup
     assert second["ok"] is True
     assert second["created_draft"] is False
     assert Product.objects.filter(workspace=ws).count() == 1
+
+
+def _seed_telegram_cuelinks_workspace(slug: str, chat_id: str = "777666555"):
+    user, ws, client = _make_workspace_with_owner(slug)
+    NotificationChannel.objects.create(
+        workspace=ws,
+        channel_type=NotificationChannel.ChannelType.TELEGRAM,
+        destination_id=chat_id,
+        is_enabled=True,
+    )
+    cl_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={"name": "Cuelinks", "supports_api": True},
+    )
+    aff = AffiliateAccount.objects.create(
+        workspace=ws,
+        network=cl_net,
+        account_label="Cuelinks",
+        partner_tag="293452",
+        status=AffiliateAccount.Status.CONNECTED,
+    )
+    return user, ws, client, cl_net, aff
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_telegram_agaro_direct_url_bare_addproduct_and_wrapped_formatting(mock_post, mock_get):
+    from apps.commerce.models import AffiliateLink
+
+    user, ws, _, cl_net, _ = _seed_telegram_cuelinks_workspace("agaro-ok", chat_id="555001")
+    agaro_url = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
+
+    def _get_side_effect(url, params=None, **kwargs):
+        # Return campaign named "AGARO" only when stem search "agaro" is queried
+        q = (params or {}).get("search", "")
+        if q == "agaro":
+            return _MockResp(
+                200,
+                {
+                    "campaigns": [
+                        {
+                            "id": 901,
+                            "name": "AGARO",
+                            "url": "https://agaro.in",
+                            "access_status": "open",
+                            "deeplink": True,
+                        }
+                    ]
+                },
+            )
+        return _MockResp(200, {"campaigns": []})
+
+    mock_get.side_effect = _get_side_effect
+    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/agaro901"})
+
+    # 1. Bare HTTPS product URL with zero-width chars, NBSP, angle brackets, and trailing punctuation
+    wrapped = f"\u200b\u00a0<{agaro_url}>.\u200d "
+    res = handle_telegram_v4_command("555001", wrapped, actor_user=user, resolve_dns=False)
+    assert res["ok"] is True
+    assert res["merchant"] == "AGARO"
+    assert res["affiliate_url"] == "https://clnk.in/agaro901"
+    assert res["deeplink_supported"] is True
+    assert res["pending_enrichment"] is True
+    assert res["created_draft"] is True
+
+    prod = Product.objects.get(id=res["product_id"])
+    assert prod.network == cl_net
+    assert prod.status == Product.Status.DRAFT
+    assert prod.verified_at is None
+    assert prod.affiliate_url == "https://clnk.in/agaro901"
+    assert AffiliateLink.objects.filter(workspace=ws, product=prod).exists()
+    assert not ProductMedia.objects.filter(product=prod, image_url__icontains="unsplash").exists()
+
+    # 2. /addproduct with same AGARO URL + trailing slash + UTM params deduplicates
+    add_res = handle_telegram_v4_command(
+        "555001",
+        f"/addproduct {agaro_url}/?utm_source=telegram&utm_campaign=deal",
+        actor_user=user,
+        resolve_dns=False,
+    )
+    assert add_res["ok"] is True
+    assert add_res["created_draft"] is False
+    assert add_res["product_id"] == res["product_id"]
+    assert Product.objects.filter(workspace=ws).count() == 1
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_telegram_agaro_campaign_errors_are_merchant_specific(mock_post, mock_get):
+    user, _, _, _, _ = _seed_telegram_cuelinks_workspace("agaro-err", chat_id="555002")
+    agaro_url = "https://www.agarolifestyle.com/products/agaro-imperial-air-fryer"
+
+    # deeplink=False -> blocked with merchant-specific message, never converts
+    mock_get.return_value = _MockResp(
+        200,
+        {
+            "campaigns": [
+                {
+                    "id": 902,
+                    "name": "AGARO",
+                    "url": "https://www.agarolifestyle.com",
+                    "access_status": "open",
+                    "deeplink": False,
+                }
+            ]
+        },
+    )
+    dl_res = handle_telegram_v4_command("555002", agaro_url, actor_user=user, resolve_dns=False)
+    assert dl_res["ok"] is False
+    assert dl_res["detail_status"] == "deeplink_not_supported"
+    assert "AGARO" in dl_res["reply"]
+    assert "Amazon link" not in dl_res["reply"]
+    assert mock_post.call_count == 0
+
+    # access_status=pending -> campaign_approval_required
+    mock_get.return_value = _MockResp(
+        200,
+        {
+            "campaigns": [
+                {
+                    "id": 903,
+                    "name": "AGARO",
+                    "url": "https://www.agarolifestyle.com",
+                    "access_status": "pending",
+                }
+            ]
+        },
+    )
+    pend_res = handle_telegram_v4_command("555002", agaro_url, actor_user=user, resolve_dns=False)
+    assert pend_res["ok"] is False
+    assert pend_res["detail_status"] == "campaign_approval_required"
+    assert "AGARO" in pend_res["reply"]
+    assert "Amazon link" not in pend_res["reply"]
+
+    # No matching campaign -> no_eligible_campaign
+    mock_get.return_value = _MockResp(200, {"campaigns": []})
+    none_res = handle_telegram_v4_command("555002", agaro_url, actor_user=user, resolve_dns=False)
+    assert none_res["ok"] is False
+    assert none_res["detail_status"] == "no_eligible_campaign"
+    assert "agarolifestyle.com" in none_res["reply"]
+    assert "Amazon link" not in none_res["reply"]
+    assert mock_post.call_count == 0
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+    TELEGRAM_WEBHOOK_SECRET="tg-secret-token",
+)
+@patch("apps.commerce.intake_v4.validate_safe_external_url", side_effect=lambda u, resolve_dns=True: u)
+@patch("apps.analytics.services.send_workspace_telegram_message")
+@patch("requests.get")
+@patch("requests.post")
+def test_telegram_webhook_url_entities_utf16_text_link_and_caption_entities(
+    mock_post, mock_get, _mock_send, _mock_ssrf
+):
+    _, ws, _, _, _ = _seed_telegram_cuelinks_workspace("tg-entities", chat_id="555003")
+    mock_get.return_value = _MockResp(
+        200,
+        {
+            "campaigns": [
+                {
+                    "id": 904,
+                    "name": "AGARO",
+                    "url": "https://www.agarolifestyle.com",
+                    "access_status": "open",
+                    "deeplink": True,
+                }
+            ]
+        },
+    )
+    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/agaro904"})
+
+    api = APIClient()
+    headers = {"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "tg-secret-token"}
+
+    # 1. URL entity after emoji (UTF-16 offset = 3, not Python index 2)
+    url1 = "https://www.agarolifestyle.com/products/agaro-blender"
+    text1 = f"🔥 {url1}"
+    r1 = api.post(
+        "/api/v1/commerce/discovery/v2/telegram-webhook/",
+        {
+            "message": {
+                "chat": {"id": 555003},
+                "text": text1,
+                "entities": [{"type": "url", "offset": 3, "length": len(url1)}],
+            }
+        },
+        format="json",
+        **headers,
+    )
+    assert r1.status_code == 200
+    assert r1.data["ok"] is True
+    assert r1.data["merchant"] == "AGARO"
+    assert r1.data["affiliate_url"] == "https://clnk.in/agaro904"
+
+    # 2. text_link entity where URL is hidden in entity metadata
+    url2 = "https://www.agarolifestyle.com/products/agaro-vacuum"
+    r2 = api.post(
+        "/api/v1/commerce/discovery/v2/telegram-webhook/",
+        {
+            "message": {
+                "chat": {"id": 555003},
+                "text": "Check this AGARO deal",
+                "entities": [{"type": "text_link", "offset": 11, "length": 10, "url": url2}],
+            }
+        },
+        format="json",
+        **headers,
+    )
+    assert r2.status_code == 200
+    assert r2.data["ok"] is True
+    assert r2.data["merchant"] == "AGARO"
+
+    # 3. caption_entities on a media message
+    url3 = "https://www.agarolifestyle.com/products/agaro-kettle"
+    r3 = api.post(
+        "/api/v1/commerce/discovery/v2/telegram-webhook/",
+        {
+            "message": {
+                "chat": {"id": 555003},
+                "caption": "AGARO kettle",
+                "caption_entities": [{"type": "text_link", "offset": 0, "length": 12, "url": url3}],
+            }
+        },
+        format="json",
+        **headers,
+    )
+    assert r3.status_code == 200
+    assert r3.data["ok"] is True
+    assert Product.objects.filter(workspace=ws).count() == 3
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_telegram_existing_cuelinks_tracking_urls_prevent_double_monetization(mock_post, mock_get):
+    user, ws, _, cl_net, _ = _seed_telegram_cuelinks_workspace("cl-existing", chat_id="555004")
+
+    for raw_url in (
+        "https://clnk.in/existing123",
+        "https://links.cuelinks.com/click?s=293452&u=https%3A%2F%2Fwww.agarolifestyle.com",
+    ):
+        res = handle_telegram_v4_command("555004", raw_url, actor_user=user, resolve_dns=False)
+        assert res["ok"] is True
+        assert res["double_monetization_prevented"] is True
+        assert res["affiliate_url"] == raw_url
+        assert "no double monetization" in res["reply"].lower()
+        prod = Product.objects.get(id=res["product_id"])
+        assert prod.network == cl_net
+        assert prod.status == Product.Status.DRAFT
+        assert prod.verified_at is None
+
+    # Must NEVER call campaigns lookup or POST /links/convert for existing Cuelinks links
+    assert mock_get.call_count == 0
+    assert mock_post.call_count == 0
+    assert Product.objects.filter(workspace=ws).count() == 2
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("apps.commerce.intake_v4.intake_merchant_via_cuelinks_v4")
+@patch("apps.commerce.intake_v4.intake_affiliate_link_v4")
+def test_telegram_amazon_affiliate_url_routes_to_amazon_handler_not_cuelinks(mock_amz, mock_cl):
+    user, _, _, _, _ = _seed_telegram_cuelinks_workspace("amz-route", chat_id="555005")
+    amz_url = "https://www.amazon.in/dp/B0GCSKS7QG?tag=ismaaffiliate-21"
+    mock_amz.return_value = {
+        "ok": True,
+        "product_id": "00000000-0000-0000-0000-000000000001",
+        "short_id": "00000000",
+        "title": "Amazon Test Product",
+        "created_draft": True,
+        "verification": {"missing_fields": []},
+    }
+
+    r_bare = handle_telegram_v4_command("555005", amz_url, actor_user=user, resolve_dns=False)
+    assert r_bare["ok"] is True
+    assert mock_amz.call_count == 1
+    assert mock_cl.call_count == 0
+
+    r_cmd = handle_telegram_v4_command(
+        "555005",
+        f"/addproduct {amz_url}",
+        actor_user=user,
+        resolve_dns=False,
+    )
+    assert r_cmd["ok"] is True
+    assert mock_amz.call_count == 2
+    assert mock_cl.call_count == 0
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_telegram_invalid_and_unsafe_urls_blocked_without_api_calls(mock_post, mock_get):
+    user, ws, _, _, _ = _seed_telegram_cuelinks_workspace("unsafe-urls", chat_id="555006")
+
+    bad_urls = (
+        "http://agarolifestyle.com/products/x",
+        "javascript:alert(1)",
+        "https://127.0.0.1/admin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://user:pass@agarolifestyle.com/products/x",
+    )
+    for bad in bad_urls:
+        res = handle_telegram_v4_command("555006", bad, actor_user=user, resolve_dns=False)
+        assert res["ok"] is False, f"Expected failure for {bad}"
+        assert res["detail_status"] == "invalid_url", f"Unexpected status for {bad}: {res}"
+        assert "Amazon link" not in res["reply"]
+
+    assert mock_get.call_count == 0
+    assert mock_post.call_count == 0
+    assert Product.objects.filter(workspace=ws).count() == 0
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_agaro_collections_and_direct_products_paths_convert_dedupe_and_resolve_channel(mock_post, mock_get):
+    from apps.commerce.intake_v4 import intake_affiliate_link_v4
+    from apps.commerce.models import AffiliateLink
+
+    user, ws, _, cl_net, aff = _seed_telegram_cuelinks_workspace("agaro-paths", chat_id="555010")
+    coll_url = "https://agarolifestyle.com/collections/coffee-makers/products/agaro-grand-coffee-maker"
+    direct_url = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
+
+    def _get_side_effect(url, params=None, **kwargs):
+        if url.endswith("/channels"):
+            return _MockResp(
+                200,
+                {"channels": [{"id": 77, "name": "AffiliatePilot Telegram", "status": "verified"}]},
+            )
+        if url.endswith("/campaigns"):
+            q = (params or {}).get("search", "")
+            if q == "agaro":
+                return _MockResp(
+                    200,
+                    {
+                        "campaigns": [
+                            {
+                                "id": 901,
+                                "name": "AGARO",
+                                "url": "https://agarolifestyle.com",
+                                "access_status": "open",
+                                "deeplink": True,
+                            }
+                        ]
+                    },
+                )
+            return _MockResp(200, {"campaigns": []})
+        return _MockResp(404, {})
+
+    mock_get.side_effect = _get_side_effect
+    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/agaro77"})
+
+    # Submit via intake_affiliate_link_v4 (dashboard path) with /collections/.../products/ URL
+    r1 = intake_affiliate_link_v4(
+        ws,
+        coll_url,
+        actor=user,
+        source="dashboard",
+        resolve_dns=False,
+        notify_telegram=False,
+    )
+    assert r1["ok"] is True
+    assert r1["network_slug"] == "cuelinks"
+    assert r1["account_id"] == str(aff.id)
+    assert r1["channel_id"] == 77
+    assert r1["source_url"] == coll_url
+    assert r1["affiliate_url"] == "https://clnk.in/agaro77"
+    assert r1["affiliate_url"] != r1["source_url"]
+    assert mock_post.call_args[1]["json"]["channel_id"] == 77
+    assert mock_post.call_args[1]["json"]["subid"] == "293452"
+
+    # All 7 stage labels reported in Telegram reply
+    for stage_label in (
+        "Merchant detection",
+        "Campaign matching",
+        "Affiliate URL conversion",
+        "Product metadata retrieval",
+        "Authorized image retrieval",
+        "Catalog update",
+        "Autopilot processing",
+    ):
+        assert stage_label in r1["reply"]
+    assert "Amazon Creators API" not in r1["reply"]
+
+    prod = Product.objects.get(id=r1["product_id"])
+    assert prod.network == cl_net
+    assert prod.account == aff
+    assert prod.source_url == coll_url
+    assert prod.affiliate_url == "https://clnk.in/agaro77"
+    assert AffiliateLink.objects.filter(workspace=ws, product=prod, destination_url="https://clnk.in/agaro77").exists()
+
+    # Submit matching /products/<handle> URL -> deduplicates against /collections/.../products/<handle>
+    r2 = handle_telegram_v4_command("555010", direct_url, actor_user=user, resolve_dns=False)
+    assert r2["ok"] is True
+    assert r2["created_draft"] is False
+    assert r2["product_id"] == r1["product_id"]
+    assert Product.objects.filter(workspace=ws).count() == 1
+
+
+@patch("requests.post")
+def test_cuelinks_convert_link_rejects_unchanged_merchant_url(mock_post):
+    cfg = CuelinksConfig(api_token="valid-key", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+    raw = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
+
+    # Echoing back original URL via "url" or "affiliate_url" MUST NOT be treated as monetized
+    mock_post.return_value = _MockResp(200, {"url": raw})
+    r1 = client.convert_link(raw)
+    assert r1["ok"] is False
+    assert r1["affiliate_url"] is None
+
+    mock_post.return_value = _MockResp(200, {"affiliate_url": raw + "/"})
+    r2 = client.convert_link(raw)
+    assert r2["ok"] is False
+    assert r2["detail_status"] == "conversion_unchanged_url"
+    assert r2["affiliate_url"] is None
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_merchant_enrichment_json_ld_robots_exact_match_and_image_rights(mock_post, mock_get):
+    from apps.commerce.merchant_enrichment import enrich_merchant_product, parse_structured_product_metadata
+
+    user, ws, _, _, _ = _seed_telegram_cuelinks_workspace("agaro-enrich", chat_id="555011")
+    url = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
+
+    html = """
+    <html><head>
+      <link rel="canonical" href="https://www.agarolifestyle.com/products/agaro-grand-coffee-maker" />
+      <meta property="og:title" content="AGARO Grand Coffee Maker" />
+      <meta property="og:image" content="https://cdn.agarolifestyle.com/coffee-maker.jpg" />
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "AGARO Grand Espresso Coffee Maker",
+        "brand": {"@type": "Brand", "name": "AGARO"},
+        "model": "33560",
+        "sku": "AGARO-33560",
+        "description": "15 bar pressure pump espresso maker with milk frother.",
+        "image": ["https://cdn.agarolifestyle.com/coffee-maker.jpg"],
+        "url": "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker",
+        "offers": {"@type": "Offer", "price": "8999", "priceCurrency": "INR", "availability": "https://schema.org/InStock"}
+      }
+      </script>
+    </head><body></body></html>
+    """
+    parsed = parse_structured_product_metadata(html, url)
+    assert parsed["ok"] is True
+    assert parsed["exact_match"] is True
+    assert parsed["title"] == "AGARO Grand Espresso Coffee Maker"
+    assert parsed["brand"] == "AGARO"
+    assert parsed["model"] == "33560"
+    assert str(parsed["price"]) == "8999"
+    # Publicly visible og:image / JSON-LD image MUST NOT be marked authorized!
+    assert parsed["authorized_image_url"] == ""
+    assert parsed["candidate_image_urls"] == ["https://cdn.agarolifestyle.com/coffee-maker.jpg"]
+
+    # Robots.txt disallow blocks automated fetch cleanly
+    def _robots_block_get(target_url, **kwargs):
+        if target_url.endswith("/robots.txt"):
+            return type("R", (), {"status_code": 200, "headers": {}, "text": "User-agent: *\nDisallow: /products/"})()
+        raise AssertionError(f"Should not fetch disallowed URL: {target_url}")
+
+    blocked = enrich_merchant_product(
+        ws,
+        url,
+        merchant_label="AGARO",
+        resolve_dns=False,
+        http_get=_robots_block_get,
+    )
+    assert blocked["ok"] is False
+    assert blocked["metadata_status"] == "blocked_by_robots_txt"
+    assert blocked["authorized_image_url"] == ""
+
+    # Authorized merchant feed supplies verified metadata + explicitly authorized image
+    feed_hit = enrich_merchant_product(
+        ws,
+        url,
+        merchant_label="AGARO",
+        feed_items=[
+            {
+                "url": "https://agarolifestyle.com/collections/coffee/products/agaro-grand-coffee-maker",
+                "title": "AGARO Grand Espresso Coffee Maker",
+                "brand": "AGARO",
+                "model": "33560",
+                "price": "8999",
+                "currency": "INR",
+                "availability": "in_stock",
+                "image_url": "https://cdn.agarolifestyle.com/authorized-33560.jpg",
+                "image_authorized": True,
+                "rights_source": "AGARO Authorized Feed",
+            }
+        ],
+        resolve_dns=False,
+    )
+    assert feed_hit["ok"] is True
+    assert feed_hit["exact_match"] is True
+    assert feed_hit["authorized_image_url"] == "https://cdn.agarolifestyle.com/authorized-33560.jpg"
+    assert feed_hit["image_status"] == "authorized_from_feed"
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_reprocess_existing_agaro_product_4029e6e0_in_place_without_duplicates(mock_post, mock_get):
+    import uuid
+    from apps.automation.autopilot_v6 import _auto_skip_product_v6
+
+    user, ws, _, cl_net, aff = _seed_telegram_cuelinks_workspace("agaro-recover", chat_id="555012")
+    custom_net, _ = AffiliateNetwork.objects.get_or_create(slug="custom", defaults={"name": "Manual Entry"})
+    agaro_url = "https://agarolifestyle.com/collections/kitchen/products/agaro-imperial-air-fryer"
+
+    # Reproduce exact live Neon state for product 4029e6e0
+    legacy_id = uuid.UUID("4029e6e0-1111-2222-3333-444455556666")
+    legacy = Product.objects.create(
+        id=legacy_id,
+        workspace=ws,
+        network=custom_net,
+        account=None,
+        title="Unverified product — title required",
+        merchant="Agarolifestyle",
+        source_url=agaro_url,
+        affiliate_url=agaro_url,
+        status=Product.Status.PAUSED,
+        verified_at=None,
+    )
+
+    # Autopilot V6 skip message for non-Amazon product MUST NOT mention Amazon Creators API
+    skip = _auto_skip_product_v6(ws, legacy, "Missing title/specs", failure_stage="product_metadata", notify_telegram=False)
+    assert "Amazon Creators API" not in skip["next_action"]
+    assert "AGARO" in skip["next_action"] or "Agarolifestyle" in skip["next_action"]
+
+    def _get_side_effect(url, params=None, **kwargs):
+        if url.endswith("/channels"):
+            return _MockResp(200, {"channels": [{"id": 77, "name": "Main", "status": "active"}]})
+        if url.endswith("/campaigns"):
+            if (params or {}).get("search") == "agaro":
+                return _MockResp(
+                    200,
+                    {"campaigns": [{"id": 901, "name": "AGARO", "url": "https://agarolifestyle.com", "access_status": "open", "deeplink": True}]},
+                )
+            return _MockResp(200, {"campaigns": []})
+        return _MockResp(404, {})
+
+    mock_get.side_effect = _get_side_effect
+    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/agaro4029"})
+
+    # Reprocess via Telegram /reprocess 4029e6e0
+    def _robots_404(url, **kwargs):
+        return type("R", (), {"status_code": 404, "headers": {}, "text": ""})()
+
+    rep = handle_telegram_v4_command(
+        "555012",
+        "/reprocess 4029e6e0",
+        actor_user=user,
+        resolve_dns=False,
+        http_get=_robots_404,
+    )
+    assert rep["ok"] is True
+    assert rep["product_id"] == str(legacy_id)
+    assert rep["reprocessed_existing"] is True
+    assert rep["created_draft"] is False
+    assert "Amazon Creators API" not in rep["reply"]
+    assert Product.objects.filter(workspace=ws).count() == 1
+
+    legacy.refresh_from_db()
+    assert legacy.network == cl_net
+    assert legacy.account == aff
+    assert legacy.source_url == agaro_url
+    assert legacy.affiliate_url == "https://clnk.in/agaro4029"
+    assert legacy.affiliate_url != legacy.source_url
+    assert legacy.status == Product.Status.DRAFT
+    assert ProductMedia.objects.filter(product=legacy).count() == 0
+
+
