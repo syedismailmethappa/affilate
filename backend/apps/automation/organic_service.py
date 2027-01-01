@@ -161,7 +161,7 @@ def configure_organic_mode(
                     "error": f"Explicit confirmation phrase required: '{OrganicContentConfig.LIVE_CONFIRMATION_PHRASE}'.",
                 }
             cfg.live_publishing_enabled = True
-            cfg.live_authorized_by = str(getattr(actor_user, "email", None) or getattr(actor_user, "username", None) or "owner")[:160]
+            cfg.live_authorized_by = str(getattr(actor_user, "email", None) or "owner")[:160]
             cfg.live_authorized_at = timezone.now()
             update_fields.extend(["live_publishing_enabled", "live_authorized_by", "live_authorized_at"])
         else:

@@ -2218,7 +2218,7 @@ def validate_meta_token_live(connection: SocialAccountConnection, *, timeout: in
         "ok": not quota_exhausted,
         "category": "rate_limit" if quota_exhausted else "ok",
         "account_id": str(acct_data.get("id") or ig_id),
-        "username": str(acct_data.get("username") or connection.external_username or ""),
+        "username": str(acct_data.get("username") or connection.username or ""),
         "quota_usage": quota_usage,
         "quota_total": quota_total,
         "error": (
@@ -2370,7 +2370,7 @@ def publish_organic_post_to_instagram(
             workspace=post.workspace,
             provider=SocialAccountConnection.Provider.INSTAGRAM,
         )
-        .order_by("-is_default", "-updated_at")
+        .order_by("-is_selected", "-updated_at")
         .first()
     )
     if not conn:
@@ -2428,7 +2428,7 @@ def publish_organic_post_to_instagram(
     preflight = validate_meta_token_live(conn)
     if not preflight.get("ok"):
         err = preflight.get("error") or "Instagram token/quota preflight failed."
-        post.last_error = sanitize_error_message(err, max_len=400)
+        post.last_error = sanitize_error_message(err, max_length=400)
         post.diagnostics = {"preflight": preflight, "recorded_at": timezone.now().isoformat()}
         post.status = OrganicContentPost.Status.FAILED
         post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
@@ -2439,7 +2439,7 @@ def publish_organic_post_to_instagram(
         acc = check_media_url_accessibility(u, expected_kind=expected_kind)
         if not acc.get("ok"):
             err = acc.get("error") or "Media URL inaccessible to Meta."
-            post.last_error = sanitize_error_message(err, max_len=400)
+            post.last_error = sanitize_error_message(err, max_length=400)
             post.diagnostics = {"media_check": acc, "recorded_at": timezone.now().isoformat()}
             post.status = OrganicContentPost.Status.FAILED
             post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
@@ -2527,7 +2527,7 @@ def publish_organic_post_to_instagram(
 
         if sc in ("ERROR", "EXPIRED"):
             post.status = OrganicContentPost.Status.FAILED
-            post.last_error = sanitize_error_message(f"Container {creation_id} returned {sc}: {detail}", max_len=400)
+            post.last_error = sanitize_error_message(f"Container {creation_id} returned {sc}: {detail}", max_length=400)
             post.save(update_fields=["status", "last_error", "updated_at"])
             return {"ok": False, "dry_run": False, "error": post.last_error}
 
@@ -2623,7 +2623,7 @@ def publish_organic_post_to_instagram(
             "published_url": permalink,
         }
     except Exception as exc:
-        safe = sanitize_error_message(str(exc), max_len=400)
+        safe = sanitize_error_message(str(exc), max_length=400)
         post.status = OrganicContentPost.Status.FAILED
         post.retry_count = int(post.retry_count or 0) + 1
         post.last_error = safe
@@ -2642,7 +2642,7 @@ def fetch_organic_post_insights(post: OrganicContentPost, *, timeout: int = 20) 
             workspace=post.workspace,
             provider=SocialAccountConnection.Provider.INSTAGRAM,
         )
-        .order_by("-is_default", "-updated_at")
+        .order_by("-is_selected", "-updated_at")
         .first()
     )
     if not conn:

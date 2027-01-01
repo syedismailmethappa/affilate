@@ -38,14 +38,19 @@ User = get_user_model()
 
 
 def _make_workspace_with_owner(slug: str = "org-test", chat_id: str = "999888777"):
-    owner = User.objects.create_user(username=f"owner_{slug}", email=f"{slug}@example.com", password="pw")
-    ws = Workspace.objects.create(name=f"WS {slug}", slug=f"ws-{slug}", owner=owner)
+    owner = User.objects.create_user(email=f"{slug}@example.com", password="pw")
+    ws = Workspace.objects.create(
+        name=f"WS {slug}",
+        slug=f"ws-{slug}",
+        owner=owner,
+        global_pause=False,
+    )
     WorkspaceMember.objects.create(workspace=ws, user=owner, role=WorkspaceMember.Role.OWNER, is_active=True)
     NotificationChannel.objects.create(
         workspace=ws,
         channel_type=NotificationChannel.ChannelType.TELEGRAM,
         is_enabled=True,
-        telegram_chat_id=chat_id,
+        destination_id=chat_id,
     )
     return ws, owner
 
@@ -55,10 +60,10 @@ def _make_ig_connection(ws: Workspace):
         workspace=ws,
         provider=SocialAccountConnection.Provider.INSTAGRAM,
         external_account_id="17841400000000001",
-        external_username="ismaa_products24l7",
+        username="ismaa_products24l7",
         status=SocialAccountConnection.Status.CONNECTED,
         can_publish=True,
-        is_default=True,
+        is_selected=True,
     )
     conn.set_access_token("EAA_TEST_TOKEN_VALUE")
     conn.save()
