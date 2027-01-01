@@ -85,18 +85,16 @@ class CuelinksConnector(BaseAffiliateConnector):
     rate_limit_per_minute = 40
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
-        if not credentials_json.get("api_token"):
-            return ConnectorVerificationResult(
-                connected=False,
-                status="not_configured",
-                message="Cuelinks API token missing. CSV import remains available.",
-                capabilities=["csv_import"],
-            )
+        from .cuelinks import CuelinksConfig, CuelinksApiClient
+
+        cfg = CuelinksConfig.from_credentials(credentials_json)
+        client = CuelinksApiClient(cfg)
+        res = client.verify_credentials_live()
         return ConnectorVerificationResult(
-            connected=False,
-            status="pending_verification",
-            message="API token saved encrypted. Verification requires an authorized live request to Cuelinks Publisher API.",
-            capabilities=["campaigns_api", "transactions_api", "csv_import"],
+            connected=res["connected"],
+            status=res["status"],
+            message=res["message"],
+            capabilities=res["capabilities"],
         )
 
 
