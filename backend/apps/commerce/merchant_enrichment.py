@@ -53,6 +53,7 @@ _RESTRICTIVE_META_DIRECTIVES = frozenset({"nosnippet", "noai", "noimageai", "noa
 
 _rate_lock = threading.Lock()
 _last_domain_fetch: dict[str, float] = {}
+_seen_enrichment_domains: set[str] = set()
 
 
 def is_amazon_url(raw_url: str) -> bool:
@@ -101,13 +102,15 @@ def urls_match_exact_product(url_a: str, url_b: str) -> bool:
 
 def _acquire_domain_rate_slot(domain: str, min_interval_sec: float = DEFAULT_DOMAIN_INTERVAL_SEC) -> bool:
     """Non-blocking per-domain rate limit check using Django cache with local fallback."""
-    key = f"merchant_enrich_rl:{domain.lower()}"
+    norm_domain = domain.lower()
+    key = f"merchant_enrich_rl:{norm_domain}"
     now = time.monotonic()
     with _rate_lock:
-        prev = _last_domain_fetch.get(domain.lower(), 0.0)
+        _seen_enrichment_domains.add(norm_domain)
+        prev = _last_domain_fetch.get(norm_domain, 0.0)
         if prev and (now - prev) < min_interval_sec:
             return False
-        _last_domain_fetch[domain.lower()] = now
+        _last_domain_fetch[norm_domain] = now
     try:
         added = cache.add(key, "1", timeout=max(1, int(round(min_interval_sec))))
         if not added:
@@ -116,6 +119,25 @@ def _acquire_domain_rate_slot(domain: str, min_interval_sec: float = DEFAULT_DOM
         # Local lock already enforced inside this worker process.
         pass
     return True
+
+
+def reset_merchant_enrichment_state(domain: str | None = None) -> None:
+    """Clear in-process rate-limit timestamps and cached robots/rate keys for test isolation."""
+    with _rate_lock:
+        if domain:
+            targets = {domain.lower()}
+            _last_domain_fetch.pop(domain.lower(), None)
+            _seen_enrichment_domains.discard(domain.lower())
+        else:
+            targets = set(_seen_enrichment_domains) | set(_last_domain_fetch.keys())
+            _last_domain_fetch.clear()
+            _seen_enrichment_domains.clear()
+    for d in targets:
+        try:
+            cache.delete(f"merchant_enrich_rl:{d}")
+            cache.delete(f"merchant_robots:{d}")
+        except Exception:
+            pass
 
 
 def _safe_https_get(
@@ -222,8 +244,11 @@ def check_robots_txt_allowed(
     parsed = urlparse((page_url or "").strip())
     if (parsed.scheme or "").lower() != "https" or not parsed.hostname:
         return {"allowed": False, "reason": "Invalid HTTPS URL for robots.txt check."}
+    host_lower = parsed.hostname.lower()
     robots_url = f"https://{parsed.hostname}/robots.txt"
-    cache_key = f"merchant_robots:{parsed.hostname.lower()}"
+    cache_key = f"merchant_robots:{host_lower}"
+    with _rate_lock:
+        _seen_enrichment_domains.add(host_lower)
     cached_text = None
     try:
         cached_text = cache.get(cache_key)

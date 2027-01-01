@@ -2825,7 +2825,9 @@ def intake_merchant_via_cuelinks_v4(
                 workspace,
                 asin=None,
                 canonical_url=canonical_source,
-                original_url=canonical_monetized,
+                # Only dedupe by monetized URL when the submitted URL itself is already a Cuelinks link;
+                # distinct merchant product pages must never collapse just because a tracking URL is shared.
+                original_url=canonical_monetized if is_existing_cuelinks else "",
                 title=cleaned_title,
             )
 

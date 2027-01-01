@@ -28,6 +28,16 @@ from apps.analytics.models import NotificationChannel
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture(autouse=True)
+def _isolate_merchant_enrichment_state():
+    """Keep production rate limits & robots.txt caching active while isolating state per test."""
+    from apps.commerce.merchant_enrichment import reset_merchant_enrichment_state
+
+    reset_merchant_enrichment_state()
+    yield
+    reset_merchant_enrichment_state()
+
+
 class _MockResp:
     def __init__(self, status_code=200, json_data=None, headers=None, raise_json=False):
         self.status_code = status_code
@@ -603,7 +613,15 @@ def test_telegram_webhook_url_entities_utf16_text_link_and_caption_entities(
             ]
         },
     )
-    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/agaro904"})
+    def _convert_distinct(url, json=None, **kwargs):
+        submitted = (json or {}).get("url", "")
+        if "agaro-vacuum" in submitted:
+            return _MockResp(200, {"affiliate_url": "https://clnk.in/agaro905"})
+        if "agaro-kettle" in submitted:
+            return _MockResp(200, {"affiliate_url": "https://clnk.in/agaro906"})
+        return _MockResp(200, {"affiliate_url": "https://clnk.in/agaro904"})
+
+    mock_post.side_effect = _convert_distinct
 
     api = APIClient()
     headers = {"HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN": "tg-secret-token"}
@@ -663,6 +681,58 @@ def test_telegram_webhook_url_entities_utf16_text_link_and_caption_entities(
     assert r3.status_code == 200
     assert r3.data["ok"] is True
     assert Product.objects.filter(workspace=ws).count() == 3
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_distinct_products_sharing_cuelinks_url_are_not_merged(mock_post, mock_get):
+    user, ws, _, _, _ = _seed_telegram_cuelinks_workspace("shared-cl-url", chat_id="555013")
+    mock_get.return_value = _MockResp(
+        200,
+        {
+            "campaigns": [
+                {
+                    "id": 904,
+                    "name": "AGARO",
+                    "url": "https://www.agarolifestyle.com",
+                    "access_status": "open",
+                    "deeplink": True,
+                }
+            ]
+        },
+    )
+    mock_post.return_value = _MockResp(200, {"affiliate_url": "https://clnk.in/shared904"})
+
+    p1 = handle_telegram_v4_command(
+        "555013",
+        "https://www.agarolifestyle.com/products/agaro-blender",
+        actor_user=user,
+        resolve_dns=False,
+    )
+    p2 = handle_telegram_v4_command(
+        "555013",
+        "https://www.agarolifestyle.com/products/agaro-kettle",
+        actor_user=user,
+        resolve_dns=False,
+    )
+    p1_dup = handle_telegram_v4_command(
+        "555013",
+        "https://www.agarolifestyle.com/products/agaro-blender/?utm_source=telegram",
+        actor_user=user,
+        resolve_dns=False,
+    )
+    assert p1["ok"] is True and p1["created_draft"] is True
+    assert p2["ok"] is True and p2["created_draft"] is True
+    assert p2["product_id"] != p1["product_id"]
+    assert p1_dup["ok"] is True and p1_dup["created_draft"] is False
+    assert p1_dup["product_id"] == p1["product_id"]
+    assert Product.objects.filter(workspace=ws).count() == 2
 
 
 @override_settings(
