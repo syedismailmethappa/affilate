@@ -1,7 +1,8 @@
-"""Comprehensive tests for official Cuelinks Publisher API v2 integration."""
+"""Comprehensive regression tests for official Cuelinks Publisher API integration."""
 from __future__ import annotations
 
 from unittest.mock import patch
+import requests
 import pytest
 from apps.commerce.connectors.cuelinks import CuelinksApiClient, CuelinksConfig
 
@@ -15,7 +16,7 @@ def test_cuelinks_config_missing_token():
     res = client.verify_credentials_live()
     assert res["connected"] is False
     assert res["status"] == "not_configured"
-    assert "missing" in res["message"].lower()
+    assert "missing" in res["message"].lower() or "empty" in res["message"].lower()
 
 
 @patch("requests.get")
@@ -26,7 +27,7 @@ def test_cuelinks_live_verification_success(mock_get):
             return [{"id": 1, "name": "Amazon India"}]
 
     mock_get.return_value = MockResp()
-    cfg = CuelinksConfig(api_token="test-cuelinks-token-293452", tracking_tag="293452")
+    cfg = CuelinksConfig(api_token="test-token-293452", tracking_tag="293452")
     client = CuelinksApiClient(cfg)
     res = client.verify_credentials_live()
     assert res["connected"] is True
@@ -48,6 +49,49 @@ def test_cuelinks_live_verification_unauthorized(mock_get):
     assert res["connected"] is False
     assert res["status"] == "error"
     assert "authentication failed" in res["message"].lower()
+
+
+@patch("requests.get")
+def test_cuelinks_live_verification_forbidden(mock_get):
+    class MockResp:
+        status_code = 403
+        def json(self):
+            return {"error": "forbidden"}
+
+    mock_get.return_value = MockResp()
+    cfg = CuelinksConfig(api_token="restricted-token", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+    res = client.verify_credentials_live()
+    assert res["connected"] is False
+    assert res["status"] == "error"
+    assert "authorization failed" in res["message"].lower()
+
+
+@patch("requests.get")
+def test_cuelinks_live_verification_missing_status_code(mock_get):
+    class MockResp:
+        status_code = None
+        def json(self):
+            return {}
+
+    mock_get.return_value = MockResp()
+    cfg = CuelinksConfig(api_token="token", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+    res = client.verify_credentials_live()
+    assert res["connected"] is False
+    assert res["status"] == "error"
+    assert "missing or invalid response" in res["message"].lower()
+
+
+@patch("requests.get")
+def test_cuelinks_live_verification_network_failure(mock_get):
+    mock_get.side_effect = requests.exceptions.Timeout("Connection timeout")
+    cfg = CuelinksConfig(api_token="token", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+    res = client.verify_credentials_live()
+    assert res["connected"] is False
+    assert res["status"] == "error"
+    assert "network failure" in res["message"].lower() or "connection failed" in res["message"].lower()
 
 
 @patch("requests.post")

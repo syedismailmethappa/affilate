@@ -3,8 +3,9 @@
 Design & Policy Safeguards:
 - Reads CUELINKS_API_KEY securely from environment / Django settings.
 - Logs credential presence as True or False only (never logs API keys, tokens, or auth headers).
-- Supports permission-based Cuelinks API key authentication (Bearer, Token, apikey header, and query params).
-- Returns specific diagnostics for missing credentials, invalid auth, insufficient permissions, unsupported endpoints, and network errors.
+- Supports header-based Cuelinks API key authentication (Token token=..., apikey).
+- Returns specific diagnostics for missing credentials, invalid auth (401), insufficient permissions (403), unsupported endpoints, and network errors.
+- Avoids requests.Response() fallback with None status_code.
 """
 from __future__ import annotations
 
@@ -42,7 +43,6 @@ class CuelinksConfig:
             or os.environ.get("CUELINKS_TRACKING_TAG", "293452")
         ).strip() or "293452"
 
-        # Log credential presence as True/False only (Safe production diagnostic)
         logger.info("Cuelinks diagnostics - CUELINKS_API_KEY present: %s", bool(token))
         logger.info("Cuelinks diagnostics - CUELINKS_TRACKING_TAG present: %s", bool(tag))
 
@@ -61,29 +61,24 @@ class CuelinksApiClient:
         url = f"{CUELINKS_API_BASE.rstrip('/')}/{endpoint.lstrip('/')}"
         token = self.config.api_token
         
-        headers_variants = [
-            {"Authorization": f"Token token={token}", "Accept": "application/json"},
-            {"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            {"apikey": token, "Accept": "application/json"},
-        ]
-        
-        for headers in headers_variants:
-            try:
+        headers = {"Authorization": f"Token token={token}", "Accept": "application/json"}
+        try:
+            if method.lower() == "post":
+                resp = requests.post(url, headers=headers, json=json_body, params=params, timeout=12)
+            else:
+                resp = requests.get(url, headers=headers, params=params, timeout=12)
+            if resp.status_code == 401:
+                alt_headers = {"apikey": token, "Accept": "application/json"}
                 if method.lower() == "post":
-                    resp = requests.post(url, headers=headers, json=json_body, params=params, timeout=12)
+                    return requests.post(url, headers=alt_headers, json=json_body, params=params, timeout=12)
                 else:
-                    resp = requests.get(url, headers=headers, params=params, timeout=12)
-                if resp.status_code != 401:
-                    return resp
-            except requests.exceptions.RequestException as exc:
-                if headers == headers_variants[-1]:
-                    raise exc
-                continue
-        # Fallback response if all header variants returned 401
-        return requests.Response()
+                    return requests.get(url, headers=alt_headers, params=params, timeout=12)
+            return resp
+        except requests.exceptions.RequestException as exc:
+            raise exc
 
     def verify_credentials_live(self) -> dict[str, Any]:
-        """Validate credentials using documented read-only /campaigns.json?limit=1 endpoint with permission-based checks."""
+        """Validate credentials using documented read-only /campaigns.json?limit=1 endpoint."""
         if not self.config.is_configured:
             logger.warning("Cuelinks verification failed: CUELINKS_API_KEY missing or empty.")
             return {
@@ -104,7 +99,17 @@ class CuelinksApiClient:
                 "capabilities": ["csv_import"],
             }
 
-        if resp.status_code == 401:
+        if resp is None or getattr(resp, "status_code", None) is None:
+            logger.warning("Cuelinks verification failed: Missing or invalid response from API server.")
+            return {
+                "connected": False,
+                "status": "error",
+                "message": "Cuelinks connection failed: Missing or invalid response from API server.",
+                "capabilities": ["csv_import"],
+            }
+
+        status_code = resp.status_code
+        if status_code == 401:
             logger.warning("Cuelinks authentication failed: HTTP 401 Invalid API key or token.")
             return {
                 "connected": False,
@@ -112,7 +117,7 @@ class CuelinksApiClient:
                 "message": "Cuelinks authentication failed (HTTP 401): Invalid API key or token.",
                 "capabilities": ["csv_import"],
             }
-        if resp.status_code == 403:
+        if status_code == 403:
             logger.warning("Cuelinks authorization failed: HTTP 403 Insufficient permissions.")
             return {
                 "connected": False,
@@ -120,20 +125,20 @@ class CuelinksApiClient:
                 "message": "Cuelinks authorization failed (HTTP 403): Insufficient permissions for requested publisher scope.",
                 "capabilities": ["csv_import"],
             }
-        if resp.status_code in (404, 422):
-            logger.warning("Cuelinks API endpoint or version not supported: HTTP %s", resp.status_code)
+        if status_code in (404, 422):
+            logger.warning("Cuelinks API endpoint or version not supported: HTTP %s", status_code)
             return {
                 "connected": False,
                 "status": "error",
-                "message": f"Cuelinks API endpoint or version not supported by current API key permissions (HTTP {resp.status_code}).",
+                "message": f"Cuelinks API endpoint or version not supported by current API key permissions (HTTP {status_code}).",
                 "capabilities": ["csv_import"],
             }
-        if resp.status_code >= 400:
-            logger.warning("Cuelinks API returned HTTP error %s", resp.status_code)
+        if status_code >= 400:
+            logger.warning("Cuelinks API returned HTTP error %s", status_code)
             return {
                 "connected": False,
                 "status": "error",
-                "message": f"Cuelinks API returned HTTP error {resp.status_code}.",
+                "message": f"Cuelinks API returned HTTP error {status_code}.",
                 "capabilities": ["csv_import"],
             }
 
@@ -155,7 +160,7 @@ class CuelinksApiClient:
     def get_campaigns(self, limit: int = 20) -> list[dict[str, Any]]:
         try:
             resp = self._request("get", "campaigns.json", params={"limit": limit})
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
             if isinstance(data, list):
@@ -169,7 +174,7 @@ class CuelinksApiClient:
     def generate_affiliate_link(self, target_url: str) -> str:
         try:
             resp = self._request("post", "links.json", json_body={"url": target_url, "sub_id": self.config.tracking_tag})
-            if resp.status_code == 200:
+            if resp is not None and resp.status_code == 200:
                 payload = resp.json()
                 if isinstance(payload, dict):
                     return str(payload.get("url") or payload.get("short_url") or payload.get("affiliate_url") or target_url)
@@ -180,7 +185,7 @@ class CuelinksApiClient:
     def get_offers_and_deals(self, limit: int = 20) -> list[dict[str, Any]]:
         try:
             resp = self._request("get", "offers.json", params={"limit": limit})
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
             if isinstance(data, list):
@@ -199,7 +204,7 @@ class CuelinksApiClient:
             if end_date:
                 params["end_date"] = end_date
             resp = self._request("get", "reports/transactions.json", params=params)
-            if resp.status_code != 200:
+            if resp is None or resp.status_code != 200:
                 return []
             data = resp.json()
             if isinstance(data, list):
