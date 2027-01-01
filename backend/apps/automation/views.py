@@ -1,4 +1,5 @@
 from datetime import timedelta
+from django.conf import settings
 from django.utils import timezone
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
@@ -11,6 +12,7 @@ from .publisher import execute_due_publishing_jobs, run_manual_dry_run_for_sched
 from .queue import (
     claim_job_by_id,
     claim_next_job,
+    collect_render_dispatch_plan,
     complete_job,
     dispatch_github_workflow,
     get_render_dispatch_candidates,
@@ -467,17 +469,53 @@ class WorkerTickView(APIView):
 
         claimed = claim_next_job(worker_id=worker_id) if request.data.get("claim_inline", False) else None
 
-        candidates = get_render_dispatch_candidates(max_dispatches=3) if auto_dispatch else []
+        max_dispatches = max(1, min(int(request.data.get("max_render_dispatches", 5) or 5), 10))
+        dispatch_plan = (
+            collect_render_dispatch_plan(max_dispatches=max_dispatches)
+            if auto_dispatch
+            else {"queued_render_jobs": 0, "queued_organic_render_jobs": 0, "candidates": [], "skipped": []}
+        )
+        candidates = dispatch_plan["candidates"]
         dispatched: list[dict] = []
         deferred_candidates: list[dict] = []
+        failed_dispatches: list[dict] = []
 
         for cand in candidates:
             ok, reason = dispatch_github_workflow(cand["workflow"], cand["inputs"])
             if ok:
                 mark_job_dispatched(cand["job_id"], dispatcher=worker_id)
                 dispatched.append({**cand, "dispatch_status": "dispatched"})
+                if cand.get("mode") == "organic" and cand.get("organic_post_id"):
+                    try:
+                        from .organic_service import notify_organic_render_started
+
+                        notify_organic_render_started(
+                            cand["workspace_id"],
+                            cand["organic_post_id"],
+                            cand["job_id"],
+                            cand["workflow"],
+                        )
+                    except Exception:
+                        pass
             else:
-                deferred_candidates.append({**cand, "reason": reason})
+                mark_job_dispatched(cand["job_id"], dispatcher=worker_id, error=reason)
+                entry = {**cand, "reason": reason, "dispatch_status": "failed"}
+                deferred_candidates.append(entry)
+                failed_dispatches.append(entry)
+
+        scheduler_diagnostics = {
+            "queued_render_jobs": dispatch_plan["queued_render_jobs"],
+            "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
+            "dispatch_attempts": len(candidates),
+            "successful_dispatches": len(dispatched),
+            "skipped_count": len(dispatch_plan["skipped"]),
+            "skipped_jobs": dispatch_plan["skipped"],
+            "failed_dispatches": len(failed_dispatches),
+            "github_dispatch_configured": bool(
+                (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
+                and (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()
+            ),
+        }
 
         from .autopilot_v6 import record_scheduler_heartbeat
 
@@ -488,6 +526,7 @@ class WorkerTickView(APIView):
             "prepared_campaigns": len(daily_automation.get("prepared_campaigns") or []),
             "executed_publishing_jobs": len(executed_publishing),
             "dispatched_render_jobs": len(dispatched),
+            "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
         }
         heartbeat_info = record_scheduler_heartbeat(worker_id=worker_id, summary=heartbeat_summary)
 
@@ -499,6 +538,7 @@ class WorkerTickView(APIView):
                 "claimed_job": AutomationJobSerializer(claimed).data if claimed else None,
                 "dispatched_render_jobs": dispatched,
                 "dispatch_candidates": deferred_candidates,
+                "scheduler_diagnostics": scheduler_diagnostics,
                 "scheduler_heartbeat": heartbeat_info,
             }
         )

@@ -156,6 +156,11 @@ def claim_next_job(
         qs = qs.filter(
             Q(workspace__global_pause=False)
             | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
+            | Q(
+                job_type__in=RENDER_JOB_TYPES,
+                payload__mode="organic",
+                workspace__organic_content_config__enabled=True,
+            )
             | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
         ).order_by("scheduled_for", "created_at")
 
@@ -215,7 +220,14 @@ def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> Au
         is_manual_dry_run = bool(
             job.job_type in PUBLISHING_JOB_TYPES and (job.payload or {}).get("manual_dry_run") is True
         )
-        if job.workspace.global_pause and not is_manual_render and not is_manual_dry_run:
+        is_organic_render = False
+        if job.job_type in RENDER_JOB_TYPES and (job.payload or {}).get("mode") == "organic":
+            from .models import OrganicContentConfig
+
+            is_organic_render = OrganicContentConfig.objects.filter(
+                workspace_id=job.workspace_id, enabled=True
+            ).exists()
+        if job.workspace.global_pause and not is_manual_render and not is_manual_dry_run and not is_organic_render:
             return None
 
         payload = dict(job.payload or {})
@@ -468,53 +480,111 @@ def _parse_iso_dt(raw: Any):
     return parse_datetime(raw)
 
 
-def _check_daily_render_quota(workspace, job_type: str) -> bool:
-    """Enforce workspace daily render limits in IST for automatic (non-manual) jobs."""
+def _check_daily_render_quota(workspace, job_type: str, *, is_organic: bool = False) -> bool:
+    """Enforce workspace daily render limits in IST separately for organic vs affiliate jobs."""
     ref = timezone.now().astimezone(IST)
     start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     end_ist = start_ist + timedelta(days=1)
-    active_today = AutomationJob.objects.filter(
+    qs = AutomationJob.objects.filter(
         workspace=workspace,
         job_type=job_type,
         created_at__gte=start_ist,
         created_at__lt=end_ist,
         status__in=[AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED],
-    ).count()
-    limit = (
-        workspace.max_reels_per_day
-        if job_type == AutomationJob.JobType.RENDER_VIDEO
-        else workspace.max_images_per_day
     )
-    return active_today < limit
+    if is_organic:
+        from .models import OrganicContentConfig
+
+        qs = qs.filter(payload__mode="organic")
+        cfg = OrganicContentConfig.objects.filter(workspace=workspace).first()
+        if job_type == AutomationJob.JobType.RENDER_VIDEO:
+            limit = int(cfg.max_reels_per_day) if cfg else 2
+        else:
+            limit = int(cfg.max_posts_per_day) if cfg else 3
+    else:
+        qs = qs.exclude(payload__mode="organic")
+        limit = (
+            workspace.max_reels_per_day
+            if job_type == AutomationJob.JobType.RENDER_VIDEO
+            else workspace.max_images_per_day
+        )
+    return qs.count() < max(0, limit)
 
 
-def get_render_dispatch_candidates(
-    max_dispatches: int = 3,
+def collect_render_dispatch_plan(
+    max_dispatches: int = 5,
     cooldown_seconds: int = DISPATCH_COOLDOWN_SECONDS,
-) -> list[dict[str, Any]]:
-    """List eligible queued render jobs past retry backoff, pause gates, free quotas, daily limits, and cooldown."""
+) -> dict[str, Any]:
+    """Discover eligible queued affiliate + organic render jobs and return full skip diagnostics."""
     from .free_tier import check_free_tier_quota_for_generation
 
     now = timezone.now()
     cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
-    jobs = (
+    queued_all = list(
         AutomationJob.objects.filter(
             status=AutomationJob.Status.QUEUED,
             job_type__in=RENDER_JOB_TYPES,
-            scheduled_for__lte=now,
-        )
-        .filter(
-            Q(workspace__global_pause=False, workspace__automation_enabled=True)
-            | Q(payload__manual_render=True)
         )
         .select_related("workspace")
-        .order_by("scheduled_for", "created_at")[: max(1, max_dispatches * 3)]
+        .order_by("scheduled_for", "created_at")[: max(10, max_dispatches * 8)]
     )
+
+    from .models import OrganicContentConfig
+
+    enabled_organic_ws_ids = {
+        str(ws_id)
+        for ws_id in OrganicContentConfig.objects.filter(enabled=True).values_list("workspace_id", flat=True)
+    }
 
     quota_cache: dict[str, dict[str, Any]] = {}
     candidates: list[dict[str, Any]] = []
-    for job in jobs:
+    skipped: list[dict[str, Any]] = []
+    organic_queued_count = 0
+
+    for job in queued_all:
         ws_id = str(job.workspace_id)
+        payload = job.payload if isinstance(job.payload, dict) else {}
+        is_organic = payload.get("mode") == "organic"
+        is_manual = bool(payload.get("manual_render", False))
+        mode = "organic" if is_organic else ("manual" if is_manual else "affiliate")
+        if is_organic:
+            organic_queued_count += 1
+
+        def _skip(reason: str) -> None:
+            skipped.append(
+                {
+                    "job_id": str(job.id),
+                    "workspace_id": ws_id,
+                    "job_type": job.job_type,
+                    "mode": mode,
+                    "reason": reason,
+                }
+            )
+
+        # Eligibility gate (independent for Organic Content Mode)
+        if is_organic:
+            if not is_manual and ws_id not in enabled_organic_ws_ids:
+                _skip("organic_mode_disabled")
+                continue
+        elif not is_manual:
+            if job.workspace.global_pause:
+                _skip("workspace_global_pause")
+                continue
+            if not job.workspace.automation_enabled:
+                _skip("workspace_automation_disabled")
+                continue
+
+        # Backoff / scheduled_for gate
+        if job.scheduled_for and job.scheduled_for > now:
+            _skip("retry_backoff_or_future_schedule")
+            continue
+
+        # Bounded retry gate
+        if job.attempt_count >= job.max_retries:
+            _skip("max_retries_exceeded")
+            continue
+
+        # Free-tier quota gate (STRICT_FREE_MODE / ₹0 budget protection)
         if ws_id not in quota_cache:
             quota_cache[ws_id] = check_free_tier_quota_for_generation(
                 job.workspace,
@@ -522,37 +592,67 @@ def get_render_dispatch_candidates(
                 record_alert=True,
             )
         if not quota_cache[ws_id]["allowed"]:
+            _skip("free_tier_quota_reached")
             continue
 
-        payload = job.payload or {}
-        if job.attempt_count >= job.max_retries:
+        # Separate daily render quota (never starves organic Reels behind affiliate Reels)
+        if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type, is_organic=is_organic):
+            _skip("daily_render_quota_reached")
             continue
-        is_manual = bool(payload.get("manual_render", False))
-        if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type):
-            continue
+
+        # Dispatch deduplication cooldown
         last_dispatched = _parse_iso_dt(payload.get("dispatched_at"))
         if last_dispatched and last_dispatched > cooldown_cutoff:
+            _skip("dispatch_cooldown_active")
             continue
         last_err_at = _parse_iso_dt(payload.get("last_dispatch_error_at"))
         if last_err_at and last_err_at > cooldown_cutoff:
+            _skip("dispatch_error_cooldown_active")
             continue
-        workflow = "image-render.yml" if job.job_type == AutomationJob.JobType.RENDER_IMAGE else "video-render.yml"
+
+        if len(candidates) >= max_dispatches:
+            _skip("max_dispatches_per_tick_reached")
+            continue
+
+        workflow = (
+            "image-render.yml"
+            if job.job_type == AutomationJob.JobType.RENDER_IMAGE
+            else "video-render.yml"
+        )
         inputs: dict[str, str] = {"job_id": str(job.id)}
         if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("project_id"):
             inputs["project_id"] = str(payload["project_id"])
+
         candidates.append(
             {
                 "job_id": str(job.id),
                 "workspace_id": ws_id,
                 "job_type": job.job_type,
+                "mode": mode,
+                "organic_post_id": str(payload.get("organic_post_id") or "") if is_organic else "",
                 "workflow": workflow,
                 "inputs": inputs,
                 "manual_render": is_manual,
+                "attempt_count": int(job.attempt_count or 0),
+                "max_retries": int(job.max_retries or 3),
             }
         )
-        if len(candidates) >= max_dispatches:
-            break
-    return candidates
+
+    return {
+        "queued_render_jobs": len(queued_all),
+        "queued_organic_render_jobs": organic_queued_count,
+        "candidates": candidates,
+        "skipped": skipped,
+    }
+
+
+def get_render_dispatch_candidates(
+    max_dispatches: int = 5,
+    cooldown_seconds: int = DISPATCH_COOLDOWN_SECONDS,
+) -> list[dict[str, Any]]:
+    """List eligible queued render jobs (affiliate + independent organic + manual)."""
+    plan = collect_render_dispatch_plan(max_dispatches=max_dispatches, cooldown_seconds=cooldown_seconds)
+    return plan["candidates"]
 
 
 def mark_job_dispatched(job_id: str, dispatcher: str = "scheduler", error: str = "") -> bool:
@@ -577,10 +677,11 @@ def mark_job_dispatched(job_id: str, dispatcher: str = "scheduler", error: str =
         return True
 
 
-def dispatch_github_workflow(workflow_file: str, inputs: dict[str, str], ref: str = "main") -> tuple[bool, str]:
+def dispatch_github_workflow(workflow_file: str, inputs: dict[str, str], ref: str | None = None) -> tuple[bool, str]:
     """Trigger GitHub Actions workflow_dispatch safely when server credentials are configured."""
     token = (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
     repo = (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()
+    target_ref = (ref or getattr(settings, "GITHUB_ACTIONS_REF", "") or "main").strip() or "main"
     if not token or not repo:
         return False, "GitHub Actions dispatch credentials not configured on server."
     url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow_file}/dispatches"
@@ -592,7 +693,7 @@ def dispatch_github_workflow(workflow_file: str, inputs: dict[str, str], ref: st
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
-            json={"ref": ref, "inputs": inputs},
+            json={"ref": target_ref, "inputs": inputs},
             timeout=15,
         )
         if resp.status_code in (200, 201, 204):

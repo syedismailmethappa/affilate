@@ -33,6 +33,8 @@ from .queue import enqueue_job
 
 IST = ZoneInfo("Asia/Kolkata")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+ADVANCE_PREP_HOUR_IST = 18
+MAX_PUBLISH_DELAY_MINUTES = 120
 
 
 def _get_ist_now() -> datetime:
@@ -185,16 +187,71 @@ def configure_organic_mode(
     return {"ok": True, "config": serialize_organic_config(cfg)}
 
 
-def _queue_organic_render_job(post: OrganicContentPost) -> AutomationJob | None:
+def _mark_organic_notification_sent(post: OrganicContentPost, key: str) -> None:
+    diag = dict(post.diagnostics) if isinstance(post.diagnostics, dict) else {}
+    notified = dict(diag.get("notifications") or {})
+    notified[key] = timezone.now().isoformat()
+    diag["notifications"] = notified
+    post.diagnostics = diag
+    post.save(update_fields=["diagnostics", "updated_at"])
+
+
+def _was_organic_notification_sent(post: OrganicContentPost, key: str) -> bool:
+    diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    notified = diag.get("notifications") if isinstance(diag.get("notifications"), dict) else {}
+    return bool(notified.get(key))
+
+
+def notify_organic_render_started(
+    workspace_id: str,
+    organic_post_id: str,
+    job_id: str,
+    workflow: str,
+) -> bool:
+    """Send deduplicated Telegram notification when an organic render workflow is dispatched."""
+    post = OrganicContentPost.objects.select_related("workspace").filter(
+        id=organic_post_id, workspace_id=workspace_id
+    ).first()
+    if not post:
+        return False
+    notif_key = f"render_started:{job_id}"
+    if _was_organic_notification_sent(post, notif_key):
+        return False
+    delivered = _notify_organic_event(
+        post.workspace,
+        f"Organic {post.content_format.title()} Rendering Started",
+        (
+            f"{post.topic_title} ({post.language.upper()})\n"
+            f"Workflow: {workflow}\n"
+            f"Job ID: {job_id}"
+        ),
+    )
+    _mark_organic_notification_sent(post, notif_key)
+    return delivered
+
+
+def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: bool = False) -> AutomationJob | None:
     job_type = (
         AutomationJob.JobType.RENDER_VIDEO
         if post.content_format == OrganicContentPost.Format.REEL
         else AutomationJob.JobType.RENDER_IMAGE
     )
+    existing_active = AutomationJob.objects.filter(
+        workspace=post.workspace,
+        job_type=job_type,
+        status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+        payload__organic_post_id=str(post.id),
+    ).order_by("-created_at").first()
+    if existing_active:
+        return existing_active
+
+    idem_key = f"organic_render:{post.id}"
+    if allow_retry_suffix and post.retry_count > 0:
+        idem_key = f"organic_render:{post.id}:r{post.retry_count}"
     job, _ = enqueue_job(
         workspace=post.workspace,
         job_type=job_type,
-        idempotency_key=f"organic_render:{post.id}",
+        idempotency_key=idem_key,
         payload={
             "mode": "organic",
             "organic_post_id": str(post.id),
@@ -202,7 +259,19 @@ def _queue_organic_render_job(post: OrganicContentPost) -> AutomationJob | None:
             "language": post.language,
             "category": post.category,
         },
+        max_retries=3,
     )
+    # If an old failed/cancelled job matched the exact same idempotency_key, re-queue only if within retry bounds.
+    if (
+        job.status == AutomationJob.Status.FAILED
+        and int(job.attempt_count or 0) < int(job.max_retries or 3)
+        and allow_retry_suffix
+    ):
+        job.status = AutomationJob.Status.QUEUED
+        job.scheduled_for = timezone.now() + timedelta(minutes=2 ** max(1, int(job.attempt_count or 1)))
+        job.worker_id = ""
+        job.lease_expires_at = None
+        job.save(update_fields=["status", "scheduled_for", "worker_id", "lease_expires_at", "updated_at"])
     return job
 
 
@@ -371,6 +440,17 @@ def ensure_daily_organic_plan(
                 }
             )
 
+    if planned:
+        summary_lines = [
+            f"- {item['time_ist']} IST | {item['content_format']} ({item['language']}) | {item['topic_title'][:50]}"
+            for item in planned
+        ]
+        _notify_organic_event(
+            workspace,
+            f"Organic Content Planned ({day.isoformat()} IST)",
+            "\n".join(summary_lines),
+        )
+
     cfg.last_planned_date_ist = day
     cfg.last_run_at = timezone.now()
     cfg.save(update_fields=["last_planned_date_ist", "last_run_at", "updated_at"])
@@ -380,6 +460,86 @@ def ensure_daily_organic_plan(
         "planned": planned,
         "skipped": skipped_slots,
     }
+
+
+def recover_missing_organic_render_jobs(workspace: Workspace) -> dict[str, Any]:
+    """Ensure eligible organic posts without media have an active queued/running render job."""
+    pending_posts = list(
+        OrganicContentPost.objects.filter(
+            workspace=workspace,
+            quality_passed=True,
+            status__in=[
+                OrganicContentPost.Status.PREVIEW,
+                OrganicContentPost.Status.DRAFT,
+                OrganicContentPost.Status.RENDERING,
+            ],
+        ).order_by("scheduled_for", "created_at")[:10]
+    )
+    requeued: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for post in pending_posts:
+        if post.media_urls:
+            continue
+        if int(post.retry_count or 0) >= int(post.max_retries or 3):
+            skipped.append({"post_id": str(post.id), "reason": "max_retries_exceeded"})
+            continue
+        job_type = (
+            AutomationJob.JobType.RENDER_VIDEO
+            if post.content_format == OrganicContentPost.Format.REEL
+            else AutomationJob.JobType.RENDER_IMAGE
+        )
+        has_active = AutomationJob.objects.filter(
+            workspace=workspace,
+            job_type=job_type,
+            status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+            payload__organic_post_id=str(post.id),
+        ).exists()
+        if has_active:
+            continue
+        # Reset stuck RENDERING status if no active worker job exists anymore.
+        if post.status == OrganicContentPost.Status.RENDERING:
+            post.status = OrganicContentPost.Status.PREVIEW
+            post.save(update_fields=["status", "updated_at"])
+        job = _queue_organic_render_job(post, allow_retry_suffix=True)
+        if job and job.status == AutomationJob.Status.QUEUED:
+            requeued.append(str(job.id))
+    return {"requeued_count": len(requeued), "requeued_job_ids": requeued, "skipped": skipped}
+
+
+def _emit_pending_organic_render_notifications(workspace: Workspace) -> int:
+    """Deliver deduplicated Telegram notifications for completed/failed organic renders."""
+    sent = 0
+    recent_posts = list(
+        OrganicContentPost.objects.filter(
+            workspace=workspace,
+            status__in=[OrganicContentPost.Status.READY, OrganicContentPost.Status.FAILED],
+            updated_at__gte=timezone.now() - timedelta(days=2),
+        ).order_by("-updated_at")[:15]
+    )
+    for post in recent_posts:
+        if post.status == OrganicContentPost.Status.READY and post.media_urls:
+            if not _was_organic_notification_sent(post, "render_completed"):
+                preview_url = str(post.media_urls[0])
+                _notify_organic_event(
+                    workspace,
+                    f"Organic {post.content_format.title()} Render Completed",
+                    f"{post.topic_title} ({post.language.upper()})\nPreview: {preview_url}",
+                    severity="success",
+                )
+                _mark_organic_notification_sent(post, "render_completed")
+                sent += 1
+        elif post.status == OrganicContentPost.Status.FAILED and post.last_error:
+            err_key = f"render_failed:{post.retry_count}"
+            if not _was_organic_notification_sent(post, err_key):
+                _notify_organic_event(
+                    workspace,
+                    f"Organic {post.content_format.title()} Render Failed",
+                    f"{post.topic_title}\nReason: {post.last_error}",
+                    severity="warning",
+                )
+                _mark_organic_notification_sent(post, err_key)
+                sent += 1
+    return sent
 
 
 def _notify_organic_event(workspace: Workspace, title: str, message: str, severity: str = "info") -> bool:
@@ -400,27 +560,50 @@ def _notify_organic_event(workspace: Workspace, title: str, message: str, severi
 
 
 def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: str | None = None) -> dict[str, Any]:
-    """Run independent Organic Content Mode cycle for enabled workspaces (called by 30-min cron)."""
+    """Run independent Organic Content Mode cycle for enabled workspaces (called by 30-min cron).
+
+    DRY_RUN planning, rendering, Cloudinary uploads, and preview notifications run independently
+    even if Affiliate Mode's global_pause=True. Live Instagram publishing remains strictly blocked
+    unless ALL owner and server live gates are open AND global_pause is False.
+    """
     qs = OrganicContentConfig.objects.filter(enabled=True).select_related("workspace")
     if workspace_id:
         qs = qs.filter(workspace_id=workspace_id)
 
     now = timezone.now()
-    today_ist = now.astimezone(IST).date()
+    now_ist = now.astimezone(IST)
+    today_ist = now_ist.date()
+    tomorrow_ist = today_ist + timedelta(days=1)
     results: list[dict[str, Any]] = []
 
     for cfg in qs:
         ws = cfg.workspace
-        if ws.global_pause:
-            results.append({"workspace_id": str(ws.id), "skipped": "global_pause"})
-            continue
-
-        ws_res: dict[str, Any] = {"workspace_id": str(ws.id), "planned": {}, "published": [], "dry_run": []}
+        ws_res: dict[str, Any] = {
+            "workspace_id": str(ws.id),
+            "planned": {},
+            "planned_tomorrow": {},
+            "recovered_render_jobs": {},
+            "render_notifications_sent": 0,
+            "published": [],
+            "dry_run": [],
+            "expired_skipped": [],
+        }
         try:
+            # 1. Plan today's IST slots (and tomorrow's slots after 18:00 IST so media renders ahead of time).
             plan_res = ensure_daily_organic_plan(ws, target_date_ist=today_ist, enqueue_render=True)
             ws_res["planned"] = plan_res
+            if now_ist.hour >= ADVANCE_PREP_HOUR_IST:
+                ws_res["planned_tomorrow"] = ensure_daily_organic_plan(
+                    ws, target_date_ist=tomorrow_ist, enqueue_render=True
+                )
 
-            # Process due ready posts (never live-publishes unless ALL owner + server gates open).
+            # 2. Recover any pending/orphaned organic render jobs safely.
+            ws_res["recovered_render_jobs"] = recover_missing_organic_render_jobs(ws)
+
+            # 3. Emit deduplicated Telegram notifications for completed/failed renders.
+            ws_res["render_notifications_sent"] = _emit_pending_organic_render_notifications(ws)
+
+            # 4. Process due ready posts with delayed-window safety protection.
             due_posts = list(
                 OrganicContentPost.objects.filter(
                     workspace=ws,
@@ -428,29 +611,65 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
                     scheduled_for__lte=now,
                 ).order_by("scheduled_for")[:3]
             )
+            expiry_cutoff = now - timedelta(minutes=MAX_PUBLISH_DELAY_MINUTES)
             for post in due_posts:
-                pub_res = publish_organic_post_to_instagram(post)
-                if pub_res.get("dry_run"):
-                    ws_res["dry_run"].append({"id": str(post.id), "ok": pub_res.get("ok"), "reason": pub_res.get("live_gate_reason")})
+                is_expired = bool(post.scheduled_for and post.scheduled_for < expiry_cutoff)
+                if is_expired and not post.is_dry_run and cfg.live_publishing_enabled:
+                    post.status = OrganicContentPost.Status.SKIPPED
+                    post.last_error = f"Skipped expired slot (> {MAX_PUBLISH_DELAY_MINUTES}m past scheduled time)."
+                    post.save(update_fields=["status", "last_error", "updated_at"])
+                    ws_res["expired_skipped"].append({"id": str(post.id), "reason": post.last_error})
+                    _notify_organic_event(
+                        ws,
+                        f"Organic {post.content_format.title()} Slot Expired",
+                        f"{post.topic_title}\n{post.last_error}",
+                        severity="warning",
+                    )
+                    continue
+
+                if ws.global_pause:
+                    # Never live-publish while workspace global_pause=True; validate DRY_RUN only.
+                    pub_res = publish_organic_post_to_instagram(post, dry_run_override=True)
                 else:
-                    ws_res["published"].append({"id": str(post.id), "ok": pub_res.get("ok"), "platform_post_id": pub_res.get("platform_post_id")})
+                    pub_res = publish_organic_post_to_instagram(post)
+
+                if pub_res.get("dry_run"):
+                    ws_res["dry_run"].append(
+                        {"id": str(post.id), "ok": pub_res.get("ok"), "reason": pub_res.get("live_gate_reason")}
+                    )
+                    if not _was_organic_notification_sent(post, "dry_run_ready"):
+                        _notify_organic_event(
+                            ws,
+                            f"Organic {post.content_format.title()} Ready (DRY_RUN)",
+                            (
+                                f"{post.topic_title}\n"
+                                f"Preview verified (not published to Instagram).\n"
+                                f"{(post.media_urls or [''])[0]}"
+                            ),
+                        )
+                        _mark_organic_notification_sent(post, "dry_run_ready")
+                else:
+                    ws_res["published"].append(
+                        {"id": str(post.id), "ok": pub_res.get("ok"), "platform_post_id": pub_res.get("platform_post_id")}
+                    )
                     if pub_res.get("ok") and not post.telegram_notified:
                         _notify_organic_event(
                             ws,
                             f"Organic {post.content_format.title()} Published",
                             f"{post.topic_title}\nIG ID: {post.platform_post_id}\n{post.published_url}",
+                            severity="success",
                         )
                         post.telegram_notified = True
                         post.save(update_fields=["telegram_notified", "updated_at"])
                     elif not pub_res.get("ok") and not pub_res.get("deferred"):
                         _notify_organic_event(
                             ws,
-                            f"Organic {post.content_format.title()} Failed",
+                            f"Organic {post.content_format.title()} Publish Failed",
                             f"{post.topic_title}\nError: {pub_res.get('error', '')}",
                             severity="warning",
                         )
 
-            # Refresh real insights for live posts published in last 7 days
+            # 5. Refresh real insights for live posts published in last 7 days.
             insight_candidates = list(
                 OrganicContentPost.objects.filter(
                     workspace=ws,

@@ -1163,65 +1163,79 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     post.save(update_fields=["status", "updated_at"])
 
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="organic_render_") as tmp_dir:
-        tmp = Path(tmp_dir)
-        urls: list[str] = []
-        media_format = "jpeg"
-        width, height = 1080, 1350
-        duration_seconds = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="organic_render_") as tmp_dir:
+            tmp = Path(tmp_dir)
+            urls: list[str] = []
+            media_format = "jpeg"
+            width, height = 1080, 1350
+            duration_seconds = None
 
-        if post.content_format == OrganicContentPost.Format.REEL:
-            out_file = tmp / "organic_reel.mp4"
-            rendered = render_organic_reel_mp4(
-                slides=list(post.script_slides or []),
-                output_path=out_file,
-                category=post.category,
-                brand_name=brand_name,
-                instagram_handle=ig_handle,
-            )
-            uploaded = upload_media_asset(
-                rendered["path"],
-                resource_type="video",
-                folder="affiliatepilot/organic",
-            )
-            urls = [uploaded["secure_url"]]
-            media_format = "mp4"
-            width, height = 1080, 1920
-            duration_seconds = rendered["duration_seconds"]
-        elif post.content_format == OrganicContentPost.Format.CAROUSEL:
-            rendered_list = render_organic_carousel_jpegs(
-                slides=list(post.script_slides or []),
-                output_dir=tmp / "slides",
-                category=post.category,
-                brand_name=brand_name,
-                instagram_handle=ig_handle,
-            )
-            for item in rendered_list:
+            if post.content_format == OrganicContentPost.Format.REEL:
+                out_file = tmp / "organic_reel.mp4"
+                rendered = render_organic_reel_mp4(
+                    slides=list(post.script_slides or []),
+                    output_path=out_file,
+                    category=post.category,
+                    brand_name=brand_name,
+                    instagram_handle=ig_handle,
+                )
                 uploaded = upload_media_asset(
-                    item["path"],
+                    rendered["path"],
+                    resource_type="video",
+                    folder="affiliatepilot/organic",
+                )
+                urls = [uploaded["secure_url"]]
+                media_format = "mp4"
+                width, height = 1080, 1920
+                duration_seconds = rendered["duration_seconds"]
+            elif post.content_format == OrganicContentPost.Format.CAROUSEL:
+                rendered_list = render_organic_carousel_jpegs(
+                    slides=list(post.script_slides or []),
+                    output_dir=tmp / "slides",
+                    category=post.category,
+                    brand_name=brand_name,
+                    instagram_handle=ig_handle,
+                )
+                for item in rendered_list:
+                    uploaded = upload_media_asset(
+                        item["path"],
+                        resource_type="image",
+                        folder="affiliatepilot/organic",
+                    )
+                    urls.append(uploaded["secure_url"])
+            else:
+                slide0 = (post.script_slides or [{"heading": post.topic_title, "body": post.hook}])[0]
+                out_file = tmp / "organic_image.jpg"
+                rendered = render_organic_slide_jpeg(
+                    slide=slide0,
+                    output_path=out_file,
+                    size=(1080, 1350),
+                    category=post.category,
+                    brand_name=brand_name,
+                    instagram_handle=ig_handle,
+                    slide_index=1,
+                    total_slides=1,
+                )
+                uploaded = upload_media_asset(
+                    rendered["path"],
                     resource_type="image",
                     folder="affiliatepilot/organic",
                 )
-                urls.append(uploaded["secure_url"])
-        else:
-            slide0 = (post.script_slides or [{"heading": post.topic_title, "body": post.hook}])[0]
-            out_file = tmp / "organic_image.jpg"
-            rendered = render_organic_slide_jpeg(
-                slide=slide0,
-                output_path=out_file,
-                size=(1080, 1350),
-                category=post.category,
-                brand_name=brand_name,
-                instagram_handle=ig_handle,
-                slide_index=1,
-                total_slides=1,
-            )
-            uploaded = upload_media_asset(
-                rendered["path"],
-                resource_type="image",
-                folder="affiliatepilot/organic",
-            )
-            urls = [uploaded["secure_url"]]
+                urls = [uploaded["secure_url"]]
+    except Exception as exc:
+        from apps.core.security import sanitize_error_message
+
+        safe_err = sanitize_error_message(str(exc), max_length=400)
+        post.retry_count = int(post.retry_count or 0) + 1
+        post.last_error = safe_err
+        post.status = (
+            OrganicContentPost.Status.FAILED
+            if post.retry_count >= int(post.max_retries or 3)
+            else OrganicContentPost.Status.PREVIEW
+        )
+        post.save(update_fields=["retry_count", "last_error", "status", "updated_at"])
+        raise
 
     post.media_urls = urls
     post.media_format = media_format

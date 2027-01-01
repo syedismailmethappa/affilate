@@ -248,3 +248,214 @@ def test_telegram_organic_commands_and_rbac():
     r_off = handle_telegram_v4_command("555444333", "/autopilot_off", actor_user=owner)
     assert r_off["ok"] is True
     assert OrganicContentConfig.objects.get(workspace=ws).enabled is False
+
+
+@pytest.mark.django_db
+def test_organic_video_dispatch_without_project_id_and_while_affiliate_paused():
+    import uuid
+    from apps.automation.models import AutomationJob
+    from apps.automation.queue import (
+        claim_job_by_id,
+        collect_render_dispatch_plan,
+        mark_job_dispatched,
+    )
+
+    # Workspace simulates default production state: Affiliate automation OFF, global_pause ON
+    ws, owner = _make_workspace_with_owner("org-dispatch", chat_id="777666555")
+    ws.global_pause = True
+    ws.automation_enabled = False
+    ws.save(update_fields=["global_pause", "automation_enabled"])
+
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+    plan = ensure_daily_organic_plan(ws, target_date_ist=date(2027, 1, 16), enqueue_render=True)
+    assert plan["planned_count"] == 3
+
+    video_jobs = list(
+        AutomationJob.objects.filter(
+            workspace=ws,
+            job_type=AutomationJob.JobType.RENDER_VIDEO,
+            payload__mode="organic",
+        )
+    )
+    assert len(video_jobs) == 2
+    for vj in video_jobs:
+        assert not vj.payload.get("project_id")
+
+    # Scheduler discovers all 3 organic jobs (1 carousel image + 2 Reels) without product_id or project_id
+    dispatch_plan = collect_render_dispatch_plan(max_dispatches=5)
+    assert dispatch_plan["queued_organic_render_jobs"] == 3
+    assert len(dispatch_plan["candidates"]) == 3
+
+    vid_cand = next(c for c in dispatch_plan["candidates"] if c["job_type"] == AutomationJob.JobType.RENDER_VIDEO)
+    assert vid_cand["workflow"] == "video-render.yml"
+    assert "project_id" not in vid_cand["inputs"]
+    uuid.UUID(vid_cand["inputs"]["job_id"])  # valid UUID required by video-render.yml
+
+    img_cand = next(c for c in dispatch_plan["candidates"] if c["job_type"] == AutomationJob.JobType.RENDER_IMAGE)
+    assert img_cand["workflow"] == "image-render.yml"
+    uuid.UUID(img_cand["inputs"]["job_id"])
+
+    # Marking dispatched deduplicates subsequent scheduler ticks within cooldown
+    mark_job_dispatched(vid_cand["job_id"], dispatcher="github-actions-schedule")
+    second_plan = collect_render_dispatch_plan(max_dispatches=5)
+    assert all(c["job_id"] != vid_cand["job_id"] for c in second_plan["candidates"])
+    assert any(
+        s["job_id"] == vid_cand["job_id"] and s["reason"] == "dispatch_cooldown_active"
+        for s in second_plan["skipped"]
+    )
+
+    # Active organic job can be claimed by GitHub Actions worker even while Affiliate global_pause=True
+    claimed = claim_job_by_id(vid_cand["job_id"], worker_id="gha-vid-test")
+    assert claimed is not None
+    assert claimed.attempt_count == 1
+    assert claimed.status == AutomationJob.Status.RUNNING
+
+    # When Organic Mode is disabled, remaining queued organic jobs are NOT dispatched or claimed
+    configure_organic_mode(ws, {"enabled": False}, actor_user=owner, actor_role="owner")
+    paused_plan = collect_render_dispatch_plan(max_dispatches=5)
+    assert all(c["workspace_id"] != str(ws.id) for c in paused_plan["candidates"])
+    assert any(s["reason"] == "organic_mode_disabled" for s in paused_plan["skipped"])
+
+
+@pytest.mark.django_db
+def test_organic_retry_backoff_stale_recovery_and_separate_quotas():
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.automation.models import AutomationJob
+    from apps.automation.queue import (
+        collect_render_dispatch_plan,
+        record_job_failure,
+        recover_stale_jobs,
+    )
+
+    ws, owner = _make_workspace_with_owner("org-retry", chat_id="666555444")
+    ws.max_reels_per_day = 1
+    ws.save(update_fields=["max_reels_per_day"])
+    configure_organic_mode(ws, {"enabled": True, "max_reels_per_day": 2}, actor_user=owner, actor_role="owner")
+
+    # Fill Affiliate daily Reel quota (1/1) — must NOT starve Organic Reel quota (0/2)
+    AutomationJob.objects.create(
+        workspace=ws,
+        job_type=AutomationJob.JobType.RENDER_VIDEO,
+        idempotency_key=f"aff-reel-{ws.id}",
+        status=AutomationJob.Status.COMPLETED,
+        payload={"project_id": "aff-proj-1"},
+    )
+
+    gen = generate_organic_post(ws, content_format="reel", language="ta", enqueue_render=True)
+    org_job = AutomationJob.objects.get(id=gen["render_job_id"])
+    plan = collect_render_dispatch_plan(max_dispatches=5)
+    assert any(c["job_id"] == str(org_job.id) for c in plan["candidates"])
+
+    # Simulate stale worker lease expiring -> automatic recovery re-queues with backoff
+    org_job.status = AutomationJob.Status.RUNNING
+    org_job.attempt_count = 1
+    org_job.lease_expires_at = timezone.now() - timedelta(minutes=5)
+    org_job.save(update_fields=["status", "attempt_count", "lease_expires_at"])
+
+    assert recover_stale_jobs() == 1
+    org_job.refresh_from_db()
+    assert org_job.status == AutomationJob.Status.QUEUED
+    assert org_job.scheduled_for > timezone.now()
+
+    # Bounded backoff skips job until retry delay expires
+    backoff_plan = collect_render_dispatch_plan(max_dispatches=5)
+    assert any(
+        s["job_id"] == str(org_job.id) and s["reason"] == "retry_backoff_or_future_schedule"
+        for s in backoff_plan["skipped"]
+    )
+
+    # Exceeding max_retries transitions cleanly to FAILED
+    org_job.attempt_count = org_job.max_retries
+    record_job_failure(org_job, "FFmpegError", "Simulated failure")
+    org_job.refresh_from_db()
+    assert org_job.status == AutomationJob.Status.FAILED
+
+
+@pytest.mark.django_db
+@override_settings(
+    WORKER_SERVICE_TOKEN="test-worker-service-token",
+    GITHUB_ACTIONS_TOKEN="test-only-dispatch-token",
+    GITHUB_REPOSITORY="owner/affiliatepilot",
+    DRY_RUN=True,
+    ALLOW_LIVE_PUBLISHING=False,
+    ENABLE_SCHEDULED_LIVE_PUBLISHING=False,
+    AUTOMATION_ENABLED=False,
+)
+@patch("apps.automation.queue.requests.post")
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_worker_tick_dispatches_organic_reel_and_exposes_diagnostics(mock_tg, mock_gh_post):
+    from rest_framework.test import APIClient
+    from apps.automation.models import AutomationJob
+
+    mock_gh_post.return_value = MagicMock(status_code=204)
+    ws, owner = _make_workspace_with_owner("org-tick", chat_id="333222111")
+    ws.global_pause = True
+    ws.automation_enabled = False
+    ws.save(update_fields=["global_pause", "automation_enabled"])
+
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+    gen = generate_organic_post(ws, content_format="reel", language="ta", enqueue_render=True)
+    job = AutomationJob.objects.get(id=gen["render_job_id"])
+
+    client = APIClient()
+    resp = client.post(
+        "/api/v1/automation/worker/tick/",
+        {"worker_id": "github-actions-schedule", "execute_publishing_jobs": False},
+        format="json",
+        HTTP_X_WORKER_TOKEN="test-worker-service-token",
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    diag = body["scheduler_diagnostics"]
+    assert diag["queued_organic_render_jobs"] >= 1
+    assert diag["dispatch_attempts"] >= 1
+    assert diag["successful_dispatches"] >= 1
+    assert diag["github_dispatch_configured"] is True
+    assert any(
+        d["job_id"] == str(job.id) and d["workflow"] == "video-render.yml"
+        for d in body["dispatched_render_jobs"]
+    )
+    # Telegram notified for rendering started & planned; no live Instagram publish occurred
+    assert mock_tg.called
+    assert OrganicContentPost.objects.filter(workspace=ws, status=OrganicContentPost.Status.PUBLISHED).count() == 0
+
+
+@pytest.mark.django_db
+@override_settings(
+    DRY_RUN=False,
+    ALLOW_LIVE_PUBLISHING=True,
+    ENABLE_SCHEDULED_LIVE_PUBLISHING=True,
+    AUTOMATION_ENABLED=True,
+)
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_delayed_scheduler_skips_expired_live_organic_post(mock_tg):
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.automation.organic_service import run_organic_autopilot_tick
+
+    ws, owner = _make_workspace_with_owner("org-expired", chat_id="111222333")
+    configure_organic_mode(
+        ws,
+        {"enabled": True, "live_publishing_enabled": True, "confirmation_phrase": OrganicContentConfig.LIVE_CONFIRMATION_PHRASE},
+        actor_user=owner,
+        actor_role="owner",
+    )
+    post = generate_organic_post(
+        ws,
+        content_format="reel",
+        language="en",
+        scheduled_for=timezone.now() - timedelta(hours=4),
+        enqueue_render=False,
+    )["post"]
+    post.is_dry_run = False
+    post.status = OrganicContentPost.Status.READY
+    post.media_urls = ["https://res.cloudinary.com/demo/video/upload/v1/reel.mp4"]
+    post.save(update_fields=["is_dry_run", "status", "media_urls"])
+
+    res = run_organic_autopilot_tick(workspace_id=str(ws.id))
+    post.refresh_from_db()
+    assert post.status == OrganicContentPost.Status.SKIPPED
+    assert "expired" in post.last_error.lower()
+    assert len(res["results"][0]["expired_skipped"]) == 1
+

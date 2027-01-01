@@ -198,6 +198,7 @@ CUELINKS_API_BASE_URL = (
 WORKER_SERVICE_TOKEN = os.environ.get("WORKER_SERVICE_TOKEN", "")
 GITHUB_ACTIONS_TOKEN = os.environ.get("GITHUB_ACTIONS_TOKEN", "")
 GITHUB_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", "")
+GITHUB_ACTIONS_REF = os.environ.get("GITHUB_ACTIONS_REF", "main").strip() or "main"
 
 # Strict Free Mode & Zero-Cost Infrastructure Guardrails (Default: ₹0/month paid budget)
 STRICT_FREE_MODE = env_bool("STRICT_FREE_MODE", True)
