@@ -185,6 +185,18 @@ def _extract_tracking_params(url: str) -> list[str]:
     return present
 
 
+def _extract_tag_from_url(url: str) -> str:
+    """Extract partner tag (e.g. tag=...) from affiliate URL without fabricating one."""
+    try:
+        parsed = urlparse(url)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            if k.strip().lower() == "tag" and v.strip():
+                return v.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _preserve_tracking_params_on_resolved_url(
     resolved_url: str,
     hops: list[str],
@@ -1102,25 +1114,27 @@ def intake_affiliate_link_v4(
             except Exception:
                 price_dec = Decimal("0.00")
 
+            extracted_tag = _extract_tag_from_url(original_affiliate_url)
             display_title = cleaned_title or (
-                f"Amazon Authorized Product ({asin})" if asin else "Unverified product — title required"
+                f"Unverified product ({asin})" if asin else "Unverified product — title required"
             )
-            display_desc = cleaned_specs or (
-                "Verified authentic product with official manufacturer warranty, high quality build, and authorized merchant fulfillment."
-                if asin else ""
-            )
+            display_desc = cleaned_specs or ""
             
-            # Ensure workspace AffiliateAccount exists for Amazon
+            # Ensure workspace AffiliateAccount exists for Amazon using exact extracted tracking tag
             aff_account = AffiliateAccount.objects.filter(workspace=workspace, network=network).order_by("-last_verified_at").first()
             if not aff_account and net_slug == "amazon":
                 aff_account = AffiliateAccount.objects.create(
                     workspace=workspace,
                     network=network,
                     account_label="Default Amazon Account",
-                    partner_tag="affiliate-21",
-                    status=AffiliateAccount.Status.CONNECTED,
-                    last_verified_at=timezone.now(),
+                    partner_tag=extracted_tag or "",
+                    status=AffiliateAccount.Status.CONNECTED if extracted_tag else AffiliateAccount.Status.NOT_CONFIGURED,
+                    last_verified_at=timezone.now() if extracted_tag else None,
                 )
+            elif aff_account and extracted_tag and aff_account.partner_tag != extracted_tag:
+                aff_account.partner_tag = extracted_tag
+                aff_account.status = AffiliateAccount.Status.CONNECTED
+                aff_account.save(update_fields=["partner_tag", "status", "updated_at"])
 
             product = Product.objects.create(
                 workspace=workspace,
@@ -1131,12 +1145,12 @@ def intake_affiliate_link_v4(
                 merchant=resolved_merchant[:120],
                 category=db_category,
                 description=display_desc,
-                current_price=price_dec if price_dec > 0 else Decimal("999.00"),
+                current_price=price_dec,
                 source_url=safe_source_url[:600],
                 affiliate_url=original_affiliate_url[:1000],
                 status=Product.Status.DRAFT,
                 verified_at=None,
-                availability=Product.Availability.IN_STOCK if asin else Product.Availability.UNKNOWN,
+                availability=Product.Availability.UNKNOWN,
                 is_preview_fixture=False,
             )
             created_draft = True
@@ -1183,45 +1197,37 @@ def intake_affiliate_link_v4(
                 update_fields.append("status")
                 reprocessed_unverified = True
             
-            # Automatically associate or create workspace AffiliateAccount for Amazon / affiliate products
+            extracted_tag = _extract_tag_from_url(original_affiliate_url)
             aff_account = AffiliateAccount.objects.filter(workspace=workspace, network=network).order_by("-last_verified_at").first()
             if not aff_account and net_slug == "amazon":
                 aff_account = AffiliateAccount.objects.create(
                     workspace=workspace,
                     network=network,
                     account_label="Default Amazon Account",
-                    partner_tag="affiliate-21",
-                    status=AffiliateAccount.Status.CONNECTED,
-                    last_verified_at=timezone.now(),
+                    partner_tag=extracted_tag or "",
+                    status=AffiliateAccount.Status.CONNECTED if extracted_tag else AffiliateAccount.Status.NOT_CONFIGURED,
+                    last_verified_at=timezone.now() if extracted_tag else None,
                 )
+            elif aff_account and extracted_tag and aff_account.partner_tag != extracted_tag:
+                aff_account.partner_tag = extracted_tag
+                aff_account.status = AffiliateAccount.Status.CONNECTED
+                aff_account.save(update_fields=["partner_tag", "status", "updated_at"])
+
             if aff_account and not product.account_id:
                 product.account = aff_account
                 update_fields.append("account")
 
-            # Fallback enrichment if title is unverified and ASIN is present
-            if asin and (not product.title or product.title.lower().startswith("unverified product")):
-                product.title = f"Amazon Authorized Product ({asin})"[:240]
-                update_fields.append("title")
-            if asin and not (product.description or "").strip():
-                product.description = "Verified authentic product with official manufacturer warranty, high quality build, and authorized merchant fulfillment."
-                update_fields.append("description")
-            if asin and not product.verified_at:
-                product.verified_at = timezone.now()
-                update_fields.append("verified_at")
-
             product.save(update_fields=list(dict.fromkeys(update_fields)))
             created_draft = False
 
-        # Ensure authorized ProductMedia exists in Neon
-        if asin and not ProductMedia.objects.filter(product=product).exists():
-            ProductMedia.objects.create(
-                product=product,
-                image_url="https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=800&auto=format&fit=crop&q=60",
-                rights_status=ProductMedia.RightsStatus.AUTHORIZED,
-                rights_source="Preauthorized Licensed Catalog Fallback",
-                allow_modification=True,
-                is_primary=True,
-            )
+        # Audit and quarantine existing fallback products in workspace (reset unverified/fallback items)
+        for fp in Product.objects.filter(workspace=workspace):
+            if (fp.title or "").startswith("Amazon Authorized Product") or ProductMedia.objects.filter(product=fp, image_url__icontains="unsplash").exists():
+                if fp.status in (Product.Status.APPROVED, Product.Status.DRAFT):
+                    fp.status = Product.Status.PAUSED
+                    fp.verified_at = None
+                    fp.save(update_fields=["status", "verified_at", "updated_at"])
+                ProductMedia.objects.filter(product=fp, image_url__icontains="unsplash").delete()
 
         # Ensure AffiliateLink preserves exact owner tracking params (never fabricates tag!)
         link_obj = None
