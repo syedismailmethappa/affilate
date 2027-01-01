@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 from decimal import Decimal
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 from django.test import override_settings
@@ -518,16 +519,33 @@ def test_link_amazon_shortlink_intake_expansion_and_diagnostics(intake_ctx):
     def fake_link_amazon_get(url, allow_redirects=True, stream=False, timeout=8, headers=None):
         assert allow_redirects is False
         calls.append(url)
-        if url == "https://link.amazon/xyz123":
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme.lower() == "https"
+            and parsed.hostname
+            and parsed.hostname.lower().removeprefix("www.") == "link.amazon"
+            and parsed.path == "/xyz123"
+        ):
             return _FakeResp(301, "https://www.amazon.in/dp/B09G9BL5CP?tag=ownerreal-21&linkCode=ll1")
+        # Legitimate HTTP 200 non-redirect failure test case for unrecognized shortlink path
         return _FakeResp(200)
 
-    res_link = resolve_shortlink_safely("https://link.amazon/xyz123", resolve_dns=False, http_get=fake_link_amazon_get)
+    # Test untagged shortlink resolution
+    res_link_untagged = resolve_shortlink_safely("https://link.amazon/xyz123", resolve_dns=False, http_get=fake_link_amazon_get)
+    assert res_link_untagged["ok"] is True
+    assert res_link_untagged["is_shortlink"] is True
+
+    # Test tagged shortlink resolution preserving tracking parameters
+    res_link = resolve_shortlink_safely("https://link.amazon/xyz123?tag=ownerreal-21", resolve_dns=False, http_get=fake_link_amazon_get)
     assert res_link["ok"] is True
     assert res_link["is_shortlink"] is True
     assert res_link["asin"] == "B09G9BL5CP"
     assert "tag" in res_link["tracking_params_present"]
     assert res_link["resolved_url"].startswith("https://www.amazon.in/dp/B09G9BL5CP")
+
+    # Test legitimate HTTP 200 non-redirect failure case
+    res_fail = resolve_shortlink_safely("https://link.amazon/invalidpath", resolve_dns=False, http_get=fake_link_amazon_get)
+    assert res_fail["ok"] is False
 
     stale_prod = Product.objects.create(
         workspace=ws,
