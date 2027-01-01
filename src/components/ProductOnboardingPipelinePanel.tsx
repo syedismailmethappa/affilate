@@ -248,7 +248,7 @@ export function ProductOnboardingPipelinePanel({
             type="url"
             value={intakeForm.affiliate_url}
             onChange={(e) => setIntakeForm((p) => ({ ...p, affiliate_url: e.target.value }))}
-            placeholder="https://amzn.to/... or https://www.amazon.in/dp/..."
+            placeholder="https://link.amazon/..., https://amzn.to/..., or https://www.amazon.in/dp/..."
             className="md:col-span-2 px-3 py-2 rounded-lg bg-white dark:bg-[#0C1527] border border-slate-300 dark:border-slate-700 font-mono"
           />
           <input

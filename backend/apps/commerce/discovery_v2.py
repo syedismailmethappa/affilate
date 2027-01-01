@@ -149,7 +149,12 @@ DEFAULT_DISCOVERY_V2_CONFIG: dict[str, Any] = {
     "daily_reel_quota": 2,
 }
 
-_SHORTLINK_HOSTS = frozenset({"amzn.to", "amzn.in", "fkrt.it", "fkrt.co", "bit.ly", "cutt.ly", "t.co", "clnk.in"})
+_AMAZON_SHORTLINK_HOSTS = frozenset(
+    {"amzn.to", "amzn.in", "amzn.asia", "link.amazon", "link.amazon.in", "link.amazon.com"}
+)
+_SHORTLINK_HOSTS = _AMAZON_SHORTLINK_HOSTS | frozenset(
+    {"fkrt.it", "fkrt.co", "bit.ly", "cutt.ly", "t.co", "clnk.in"}
+)
 _AMAZON_DOMAIN_RE = re.compile(
     r"^(?:[a-z0-9-]+\.)*amazon\.(?:com|in|co\.uk|de|fr|it|es|ca|co\.jp|com\.au|ae|sg|com\.br|com\.mx|nl|se|pl|sa|eg|tr)$",
     re.IGNORECASE,
@@ -484,6 +489,11 @@ def _is_amazon_domain(host: str) -> bool:
     return bool(_AMAZON_DOMAIN_RE.match((host or "").lower().strip(".")))
 
 
+def _is_amazon_shortlink_host(host: str | None) -> bool:
+    clean = (host or "").lower().strip(".").removeprefix("www.")
+    return bool(clean and (clean in _AMAZON_SHORTLINK_HOSTS or clean.endswith(".link.amazon")))
+
+
 def _extract_amazon_asin_from_url(url: str) -> str | None:
     """Extract and normalize an ASIN token from supported Amazon URL path or query formats."""
     raw = (url or "").strip()
@@ -497,7 +507,7 @@ def _extract_amazon_asin_from_url(url: str) -> str | None:
     if match:
         return match.group(1).strip().upper()
     query_pairs = dict((k.lower(), v) for k, v in parse_qsl(parsed.query, keep_blank_values=False))
-    for key in ("asin", "creativeasin"):
+    for key in ("asin", "creativeasin", "pd_rd_i"):
         val = (query_pairs.get(key) or "").strip().upper()
         if val and re.fullmatch(r"[A-Z0-9]+", val):
             return val
@@ -579,7 +589,7 @@ def validate_affiliate_link_matches_product(
         k for k in query_pairs
         if k in ("tag", "affid", "subid", "aff_tag", "ref", "ascsubtag", "utm_source", "utm_campaign", "linkid")
     ]
-    is_shortlink = sub_host in _SHORTLINK_HOSTS
+    is_shortlink = sub_host in _SHORTLINK_HOSTS or _is_amazon_shortlink_host(sub_host)
 
     # 1. Normalized ASIN match check BEFORE generic domain/title/path matching
     product_asin, submitted_asin, asin_error = _validate_asin_and_extract(
@@ -595,7 +605,7 @@ def validate_affiliate_link_matches_product(
     src_dom = _registrable_domain(src_host) if src_host else ""
 
     if is_shortlink:
-        if sub_host in ("amzn.to", "amzn.in") and not any(x in f"{merchant} {src_host} {net}" for x in ("amazon", "amzn")):
+        if _is_amazon_shortlink_host(sub_host) and not any(x in f"{merchant} {src_host} {net}" for x in ("amazon", "amzn")):
             return {
                 "valid": False,
                 "error": f"Short link '{sub_host}' is for Amazon, which does not match merchant '{product.merchant}'.",

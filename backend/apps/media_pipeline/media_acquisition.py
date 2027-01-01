@@ -25,7 +25,7 @@ import requests
 
 logger = logging.getLogger("apps.media_pipeline.acquisition")
 
-_AMAZON_MARKERS = ("amazon.", "amzn.to", "media-amazon.com", "ssl-images-amazon.com")
+_AMAZON_MARKERS = ("amazon.", "link.amazon", "amzn.to", "amzn.in", "media-amazon.com", "ssl-images-amazon.com")
 _ASIN_URL_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)", re.IGNORECASE)
 _ASIN_RAW_RE = re.compile(r"^[A-Z0-9]{10}$")
 

@@ -423,9 +423,35 @@ def _record_v6_product_meta(workspace: Workspace, product: Product, meta: dict[s
     )
 
 
-def _auto_skip_product_v6(workspace: Workspace, product: Product, reason: str, *, notify_telegram: bool = True) -> dict[str, Any]:
-    """Pause an unready/unverified product cleanly and send an honest Telegram explanation."""
+_AUTOPILOT_FAILURE_STAGE_LABELS = {
+    "link_resolution": "Link Resolution",
+    "product_metadata": "Product Metadata",
+    "authorized_media": "Authorized Media",
+}
+
+
+def _auto_skip_product_v6(
+    workspace: Workspace,
+    product: Product,
+    reason: str,
+    *,
+    notify_telegram: bool = True,
+    failure_stage: str = "authorized_media",
+    next_action: str = "",
+    resolved_url: str = "",
+    sources_checked: list[str] | None = None,
+    missing_fields: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pause an unready/unverified product cleanly and send a stage-distinct Telegram explanation."""
     safe_reason = sanitize_error_message(reason, max_length=280)
+    stage_label = _AUTOPILOT_FAILURE_STAGE_LABELS.get(failure_stage, "Verification")
+    default_actions = {
+        "link_resolution": "Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN.",
+        "product_metadata": "Connect Amazon Creators API or provide verified product title, brand, model, and specifications in Product Intake / Telegram.",
+        "authorized_media": "Upload an authorized, licensed, or user-owned product photo (minimum 400x400px, non-Amazon CDN) in Product Intake.",
+    }
+    action_text = (next_action or default_actions.get(failure_stage) or default_actions["authorized_media"]).strip()
+
     if product.status != Product.Status.PAUSED:
         product.status = Product.Status.PAUSED
         product.save(update_fields=["status", "updated_at"])
@@ -436,21 +462,34 @@ def _auto_skip_product_v6(workspace: Workspace, product: Product, reason: str, *
         action=ACTION_V6_PRODUCT_AUTO_SKIPPED,
         resource_type="Product",
         resource_id=str(product.id),
-        summary=f"Autopilot V6 skipped '{product.title[:60]}': {safe_reason}",
+        summary=f"Autopilot V6 skipped '{product.title[:60]}' [{stage_label}]: {safe_reason}",
         metadata={
             "automated_decision": True,
             "decision_basis": "autopilot_v6_policy",
+            "failure_stage": failure_stage,
+            "stage_label": stage_label,
             "product_title": product.title[:160],
             "asin": product.external_sku or "",
+            "resolved_url": resolved_url[:400],
+            "sources_checked": sources_checked or [],
+            "missing_fields": missing_fields or [],
             "reason": safe_reason,
+            "next_action": action_text,
         },
     )
-    msg = (
-        f"Autopilot V6 Skipped Product\n"
-        f"Product: {product.title[:90]} ({str(product.id)[:8]})\n"
-        f"Reason: {safe_reason}\n"
-        f"Action: Upload an authorized photo or complete specs in Product Intake / Telegram."
-    )
+    diag_lines = [f"Autopilot V6 Skipped Product [Stage: {stage_label}]"]
+    asin_str = f" | ASIN: {product.external_sku}" if product.external_sku else ""
+    diag_lines.append(f"Product: {product.title[:90]} ({str(product.id)[:8]}){asin_str}")
+    if resolved_url:
+        diag_lines.append(f"Resolved URL: {resolved_url[:140]}")
+    if sources_checked:
+        diag_lines.append(f"Sources Checked: {', '.join(sources_checked)}")
+    if missing_fields:
+        diag_lines.append(f"Missing: {', '.join(missing_fields[:6])}")
+    diag_lines.append(f"Reason: {safe_reason}")
+    diag_lines.append(f"Action: {action_text}")
+    msg = "\n".join(diag_lines)
+
     delivered = False
     if notify_telegram:
         try:
@@ -461,11 +500,20 @@ def _auto_skip_product_v6(workspace: Workspace, product: Product, reason: str, *
         workspace=workspace,
         event_type="autopilot_v6.product_skipped",
         severity=Notification.Severity.WARNING,
-        title=f"Autopilot skipped: {product.title[:70]}",
+        title=f"Autopilot skipped ({stage_label}): {product.title[:60]}",
         message=msg,
         delivered_telegram=delivered,
     )
-    return {"skipped": True, "reason": safe_reason, "telegram_notified": delivered}
+    return {
+        "skipped": True,
+        "failure_stage": failure_stage,
+        "stage_label": stage_label,
+        "reason": safe_reason,
+        "next_action": action_text,
+        "sources_checked": sources_checked or [],
+        "missing_fields": missing_fields or [],
+        "telegram_notified": delivered,
+    }
 
 
 def acquire_authorized_product_info_v6(
@@ -589,7 +637,63 @@ def acquire_authorized_product_info_v6(
                     official_image_url = str(item["image_url"]).strip()
                     official_image_rights_source = str(item.get("media_rights_source") or "Amazon Creators API")
 
-    # 2. Check existing verified research opportunity / metadata in workspace AuditLog
+    # 2. Check existing verified same-ASIN product in workspace catalog (local authorized source)
+    if resolved_asin and (
+        not product.title
+        or product.title.lower().startswith("unverified product")
+        or not (product.description or "").strip()
+    ):
+        peer = (
+            Product.objects.filter(
+                workspace=workspace,
+                external_sku__iexact=resolved_asin,
+            )
+            .exclude(id=product.id)
+            .order_by("-verified_at", "-updated_at")
+            .first()
+        )
+        if peer and peer.title and not peer.title.lower().startswith("unverified product"):
+            sources_checked.append("workspace_catalog")
+            peer_updates: list[str] = []
+            if not product.title or product.title.lower().startswith("unverified product"):
+                product.title = peer.title[:240]
+                peer_updates.append("title")
+                enriched_fields.append("title")
+            if peer.description and len(peer.description) > len(product.description or ""):
+                product.description = peer.description
+                peer_updates.append("description")
+                enriched_fields.append("description")
+            if peer.category and product.category in ("other", "unknown", ""):
+                product.category = peer.category
+                peer_updates.append("category")
+            if peer_updates:
+                product.save(update_fields=list(dict.fromkeys(peer_updates + ["updated_at"])))
+            peer_meta_log = (
+                AuditLog.objects.filter(
+                    workspace=workspace,
+                    action="product.intake_v4.metadata",
+                    resource_id=str(peer.id),
+                )
+                .order_by("-created_at")
+                .first()
+            )
+            if peer_meta_log and isinstance(peer_meta_log.metadata, dict):
+                pm = peer_meta_log.metadata
+                _record_v6_product_meta(
+                    workspace,
+                    product,
+                    {
+                        "brand": pm.get("brand", ""),
+                        "model": pm.get("model", "") or resolved_asin,
+                        "specifications": product.description,
+                        "asin": resolved_asin,
+                        "identity_verified": True,
+                        "source": "workspace_catalog",
+                    },
+                )
+
+    # 3. Check existing verified research opportunity / metadata in workspace AuditLog
+    sources_checked.append("workspace_audit_metadata")
     meta_logs = list(
         AuditLog.objects.filter(
             workspace=workspace,
@@ -603,6 +707,21 @@ def acquire_authorized_product_info_v6(
             for k, v in ml.metadata.items():
                 if v not in (None, ""):
                     merged_meta[k] = v
+
+    if official_image_url and not merged_meta.get("official_image_url"):
+        _record_v6_product_meta(
+            workspace,
+            product,
+            {
+                "official_image_url": official_image_url,
+                "official_image_rights_source": official_image_rights_source,
+            },
+        )
+        merged_meta["official_image_url"] = official_image_url
+        merged_meta["official_image_rights_source"] = official_image_rights_source
+    elif not official_image_url and merged_meta.get("official_image_url"):
+        official_image_url = str(merged_meta.get("official_image_url") or "")
+        official_image_rights_source = str(merged_meta.get("official_image_rights_source") or "Amazon Creators API")
 
     # Derive brand/model conservatively ONLY from verified product title if already meaningful & non-placeholder
     if (
@@ -626,7 +745,7 @@ def acquire_authorized_product_info_v6(
             )
 
     return {
-        "sources_checked": sources_checked,
+        "sources_checked": list(dict.fromkeys(sources_checked)),
         "enriched_fields": enriched_fields,
         "metadata": merged_meta,
         "official_image_url": official_image_url,
@@ -2804,17 +2923,27 @@ def run_autopilot_v6_for_product(
     *,
     asin: str | None = None,
     catalog_client: Any = None,
+    http_get: Any = None,
+    resolve_dns: bool = True,
     notify_telegram: bool = True,
 ) -> dict[str, Any]:
     """Execute end-to-end Autopilot V6 pipeline after owner submits an affiliate link.
 
-    1. Acquire authorized product info (never scrapes Amazon).
-    2. Acquire & verify authorized product image (or auto-skip cleanly + notify Telegram).
-    3. Auto-validate product under owner-authorized policy (no fabricated human log).
-    4. Generate bilingual EN/TA captions (Gemini free tier + deterministic fallback).
-    5. Queue Pillow graphic + FFmpeg music-only Reel renders using all 15 unified presets.
-    6. Schedule incrementally into open Today/Tomorrow IST slots (capped at 6 img / 2 reel).
+    1. Resolve any unexpanded shortlink (e.g. legacy link.amazon) -> classify link resolution errors cleanly.
+    2. Acquire authorized product info (never scrapes Amazon) -> classify metadata gaps cleanly.
+    3. Acquire & verify authorized product image -> classify authorized media errors cleanly.
+    4. Auto-validate product under owner-authorized policy (no fabricated human log).
+    5. Generate bilingual EN/TA captions (Gemini free tier + deterministic fallback).
+    6. Queue Pillow graphic + FFmpeg music-only Reel renders using all 15 unified presets.
+    7. Schedule incrementally into open Today/Tomorrow IST slots (capped at 6 img / 2 reel).
     """
+    from apps.commerce.intake_v4 import (
+        _is_shortlink_host,
+        extract_normalized_amazon_asin,
+        resolve_shortlink_safely,
+        verify_product_completeness_v4,
+    )
+
     cfg = get_autopilot_v6_config(workspace)
     if not cfg.get("enabled"):
         return {"ran": False, "reason": "Autopilot V6 is disabled (Manual mode active)."}
@@ -2832,16 +2961,84 @@ def run_autopilot_v6_for_product(
         "scheduled_posts": [],
     }
 
+    # Step 0: Resolve unexpanded shortlink candidates cleanly (e.g., legacy link.amazon records)
+    resolved_asin = (asin or product.external_sku or "").strip().upper() or None
+    candidate_link = (product.affiliate_url or product.source_url or "").strip()
+    if not resolved_asin and candidate_link and _is_shortlink_host(candidate_link):
+        link_res = resolve_shortlink_safely(
+            candidate_link,
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+        )
+        if not link_res.get("ok"):
+            skip_res = _auto_skip_product_v6(
+                workspace,
+                product,
+                str(link_res.get("error") or "Shortlink could not be expanded to an authorized merchant product."),
+                notify_telegram=notify_telegram,
+                failure_stage="link_resolution",
+                resolved_url=str(link_res.get("resolved_url") or ""),
+            )
+            return {
+                **summary,
+                **skip_res,
+                "stage": "link_resolution",
+                "resolution_status": link_res.get("resolution_status"),
+            }
+        resolved_asin = link_res.get("asin") or extract_normalized_amazon_asin(link_res.get("resolved_url", ""))
+        resolved_dest = str(link_res.get("resolved_url") or "")
+        upd: list[str] = []
+        if resolved_asin and not product.external_sku:
+            product.external_sku = resolved_asin[:120]
+            upd.append("external_sku")
+        if resolved_dest and (not product.source_url or _is_shortlink_host(product.source_url)):
+            product.source_url = resolved_dest[:600]
+            upd.append("source_url")
+        if resolved_asin and (product.title or "").lower().startswith("unverified product —"):
+            product.title = f"Unverified product ({resolved_asin})"[:240]
+            upd.append("title")
+        if upd:
+            product.save(update_fields=list(dict.fromkeys(upd + ["updated_at"])))
+        summary["stages_completed"].append("link_resolved")
+
     # Step 1: Authorized Product Info
     info_res: dict[str, Any] = {"sources_checked": [], "enriched_fields": [], "metadata": {}, "official_image_url": "", "official_image_rights_source": ""}
     if cfg.get("auto_fetch_catalog_info", True):
         info_res = acquire_authorized_product_info_v6(
             workspace,
             product,
-            asin=asin,
+            asin=resolved_asin,
             catalog_client=catalog_client,
         )
         summary["stages_completed"].append("product_info_checked")
+
+    # Check product metadata completeness separately from media availability so Telegram & logs distinguish them
+    meta_check = verify_product_completeness_v4(
+        product,
+        metadata=info_res.get("metadata"),
+        exact_media_confirmed=False,
+    )
+    if not meta_check.get("metadata_verified"):
+        meta_missing = [
+            f for f in (meta_check.get("missing_fields") or [])
+            if "photo" not in f.lower() and "media" not in f.lower() and "rights_source" not in f.lower()
+        ]
+        skip_res = _auto_skip_product_v6(
+            workspace,
+            product,
+            "Product metadata unavailable from authorized sources: " + (", ".join(meta_missing) or "missing title/specs"),
+            notify_telegram=notify_telegram,
+            failure_stage="product_metadata",
+            resolved_url=str((info_res.get("metadata") or {}).get("resolved_url") or product.source_url or ""),
+            sources_checked=list(info_res.get("sources_checked") or []),
+            missing_fields=meta_missing,
+        )
+        return {
+            **summary,
+            **skip_res,
+            "stage": "verification_required",
+            "asin": resolved_asin,
+        }
 
     # Step 2: Authorized Product Media
     if cfg.get("auto_fetch_authorized_media", True):
@@ -2857,8 +3054,17 @@ def run_autopilot_v6_for_product(
                 product,
                 f"Authorized product media unavailable: {media_res.get('reason', 'unverified media')}",
                 notify_telegram=notify_telegram,
+                failure_stage="authorized_media",
+                resolved_url=str((info_res.get("metadata") or {}).get("resolved_url") or product.source_url or ""),
+                sources_checked=list(info_res.get("sources_checked") or []),
+                missing_fields=["Authorized product photograph with usage-rights evidence"],
             )
-            return {**summary, **skip_res, "stage": "media_required"}
+            return {
+                **summary,
+                **skip_res,
+                "stage": "media_required",
+                "asin": resolved_asin,
+            }
         summary["stages_completed"].append("authorized_media_verified")
 
     # Step 3: Automatic Product Validation (Policy-based)
@@ -2870,8 +3076,12 @@ def run_autopilot_v6_for_product(
                 product,
                 str(val_res.get("reason") or "Product validation incomplete."),
                 notify_telegram=notify_telegram,
+                failure_stage="product_metadata",
+                resolved_url=str((info_res.get("metadata") or {}).get("resolved_url") or product.source_url or ""),
+                sources_checked=list(info_res.get("sources_checked") or []),
+                missing_fields=list(val_res.get("missing_fields") or []),
             )
-            return {**summary, **skip_res, "stage": "verification_required"}
+            return {**summary, **skip_res, "stage": "verification_required", "asin": resolved_asin}
         summary["stages_completed"].append("product_auto_validated")
     elif product.status != Product.Status.APPROVED:
         return {**summary, "skipped": True, "reason": "Product awaits manual approval."}

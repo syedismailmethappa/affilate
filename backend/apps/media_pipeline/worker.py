@@ -44,7 +44,7 @@ ALLOWED_AUDIO_TYPES = {
     "audio/x-m4a",
     "audio/ogg",
 }
-_AMAZON_MARKERS = ("amazon.", "amzn.to", "media-amazon.com", "ssl-images-amazon.com")
+_AMAZON_MARKERS = ("amazon.", "link.amazon", "amzn.to", "amzn.in", "media-amazon.com", "ssl-images-amazon.com")
 _BLOCKED_MUSIC_HOSTS = (
     "youtube.com",
     "youtu.be",

@@ -507,3 +507,68 @@ def test_telegram_commands_auth_rbac_and_webhook_secret(intake_ctx):
             )
         assert good_secret.status_code == 200
         assert good_secret.json()["ok"] is True
+
+
+def test_link_amazon_shortlink_intake_expansion_and_diagnostics(intake_ctx):
+    ws = intake_ctx["ws"]
+    owner = intake_ctx["owner"]
+
+    calls = []
+
+    def fake_link_amazon_get(url, allow_redirects=True, stream=False, timeout=8, headers=None):
+        assert allow_redirects is False
+        calls.append(url)
+        if url == "https://link.amazon/xyz123":
+            return _FakeResp(301, "https://www.amazon.in/dp/B09G9BL5CP?tag=ownerreal-21&linkCode=ll1")
+        return _FakeResp(200)
+
+    res_link = resolve_shortlink_safely("https://link.amazon/xyz123", resolve_dns=False, http_get=fake_link_amazon_get)
+    assert res_link["ok"] is True
+    assert res_link["is_shortlink"] is True
+    assert res_link["asin"] == "B09G9BL5CP"
+    assert "tag" in res_link["tracking_params_present"]
+    assert res_link["resolved_url"].startswith("https://www.amazon.in/dp/B09G9BL5CP")
+
+    stale_prod = Product.objects.create(
+        workspace=ws,
+        network=intake_ctx["net"],
+        title="Unverified product — title required",
+        merchant="Link",
+        category=Product.Category.ELECTRONICS,
+        source_url="https://link.amazon/xyz123",
+        affiliate_url="https://link.amazon/xyz123",
+        external_sku="",
+        status=Product.Status.PAUSED,
+    )
+
+    intake_res = intake_affiliate_link_v4(
+        ws,
+        "https://link.amazon/xyz123?tag=ownerreal-21",
+        title="Realme Narzo 70 Pro 5G",
+        brand="Realme",
+        model="Narzo 70 Pro",
+        specifications="MediaTek Dimensity 7050, 120Hz AMOLED display, 50MP Sony IMX890 camera.",
+        actor=owner,
+        resolve_dns=False,
+        http_get=fake_link_amazon_get,
+        notify_telegram=False,
+    )
+    assert intake_res["ok"] is True
+    assert intake_res["duplicate_detected"] is True or intake_res["reprocessed_unverified"] is True
+    assert intake_res["asin"] == "B09G9BL5CP"
+
+    product = Product.objects.get(id=intake_res["product_id"])
+    assert product.external_sku == "B09G9BL5CP"
+    assert product.status == Product.Status.DRAFT
+
+    with patch("apps.commerce.intake_v4.resolve_shortlink_safely", return_value=res_link):
+        tg_res = handle_telegram_v4_command(
+            "123456789",
+            "/addproduct https://link.amazon/xyz123 | Realme Narzo 70 Pro",
+            actor_user=owner,
+            resolve_dns=False,
+            http_get=fake_link_amazon_get,
+        )
+    assert tg_res["handled"] is True
+    assert tg_res["ok"] is True
+    assert "Realme Narzo 70 Pro" in tg_res["reply"]

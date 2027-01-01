@@ -102,7 +102,7 @@ def normalize_url_for_dedup(raw_url: str | None) -> str:
 def _detect_tracking_param_name(url: str, network_slug: str = "") -> str:
     host = (urlparse(url).hostname or "").lower()
     slug = (network_slug or "").lower()
-    if "amazon." in host or "amzn." in host or "amazon" in slug:
+    if "amazon." in host or host == "link.amazon" or host.endswith(".link.amazon") or "amzn." in host or "amazon" in slug:
         return "tag"
     if "flipkart." in host or "flipkart" in slug:
         return "affid"
@@ -129,8 +129,20 @@ def validate_and_apply_tracking(
     applied_tag = False
     preserved_params = list(existing_keys.keys())
 
-    # Never overwrite an existing tracking tag or shorten-link redirect URL (e.g. amzn.to)
-    is_short_redirector = (parsed.hostname or "").lower() in {"amzn.to", "fkrt.it", "bit.ly", "tinyurl.com"}
+    # Never overwrite an existing tracking tag or shorten-link redirect URL (e.g. amzn.to, link.amazon)
+    host_norm = (parsed.hostname or "").lower().strip(".").removeprefix("www.")
+    is_short_redirector = host_norm in {
+        "amzn.to",
+        "amzn.in",
+        "amzn.asia",
+        "link.amazon",
+        "link.amazon.in",
+        "link.amazon.com",
+        "fkrt.it",
+        "fkrt.co",
+        "bit.ly",
+        "tinyurl.com",
+    } or host_norm.endswith(".link.amazon")
     if cleaned_tag and not is_short_redirector and tracking_param.lower() not in existing_keys:
         query_pairs.append((tracking_param, cleaned_tag))
         applied_tag = True

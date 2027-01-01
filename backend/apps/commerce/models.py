@@ -133,7 +133,7 @@ class Product(TimeStampedUUIDModel):
         affiliate = (self.affiliate_url or "").lower()
         return any(
             marker in field
-            for marker in ("amazon", "amzn.to")
+            for marker in ("amazon", "amzn.to", "amzn.in")
             for field in (net_slug, merchant, source, affiliate)
         )
 

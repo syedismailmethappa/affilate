@@ -470,7 +470,7 @@ export function ResearchV3Panel({
                     type="url"
                     value={draftUrl}
                     onChange={(e) => setLinkDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))}
-                    placeholder="https://amzn.to/... or matching merchant affiliate URL"
+                    placeholder="https://link.amazon/..., https://amzn.to/..., or merchant affiliate URL"
                     className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 font-mono"
                   />
                   <button

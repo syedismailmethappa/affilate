@@ -27,6 +27,11 @@ AMAZON_INDIA_HOSTS = frozenset(
         "amzn.in",
         "www.amzn.in",
         "amzn.to",
+        "www.amzn.to",
+        "link.amazon",
+        "www.link.amazon",
+        "link.amazon.in",
+        "www.link.amazon.in",
     }
 )
 
@@ -34,10 +39,27 @@ AMAZON_ALLOWED_AFFILIATE_HOSTS = AMAZON_INDIA_HOSTS | frozenset(
     {
         "amazon.com",
         "www.amazon.com",
+        "link.amazon.com",
+        "www.link.amazon.com",
     }
 )
 
-AMAZON_SHORT_HOSTS = frozenset({"amzn.to", "amzn.in", "www.amzn.in"})
+AMAZON_SHORT_HOSTS = frozenset(
+    {
+        "amzn.to",
+        "www.amzn.to",
+        "amzn.in",
+        "www.amzn.in",
+        "amzn.asia",
+        "www.amzn.asia",
+        "link.amazon",
+        "www.link.amazon",
+        "link.amazon.in",
+        "www.link.amazon.in",
+        "link.amazon.com",
+        "www.link.amazon.com",
+    }
+)
 
 DEFAULT_CREATORS_TOKEN_URL = "https://api.amazon.in/auth/o2/token"
 DEFAULT_CREATORS_API_BASE = "https://creatorsapi.amazon.in/catalog/v1"
@@ -47,14 +69,27 @@ _ASIN_PATH_REGEX = re.compile(
     r"/(?:dp|gp/product|gp/aw/d|exec/obidos/ASIN|product|o/ASIN)/([A-Z0-9]{10})(?:[/?#]|$)",
     re.IGNORECASE,
 )
+_AMAZON_RETAIL_HOST_REGEX = re.compile(
+    r"^(?:[a-z0-9-]+\.)*amazon\.(?:com|in|co\.uk|de|fr|it|es|ca|co\.jp|com\.au|ae|sg|com\.br|com\.mx|nl|se|pl|sa|eg|tr)$",
+    re.IGNORECASE,
+)
+
+
+def is_amazon_shortlink_host(hostname: str | None) -> bool:
+    host = (hostname or "").strip().lower().strip(".").removeprefix("www.")
+    if not host:
+        return False
+    return host in AMAZON_SHORT_HOSTS or host.endswith(".link.amazon")
 
 
 def is_valid_amazon_host(hostname: str | None, *, include_global: bool = True) -> bool:
-    host = (hostname or "").strip().lower()
+    host = (hostname or "").strip().lower().strip(".")
     if not host:
         return False
     allowed = AMAZON_ALLOWED_AFFILIATE_HOSTS if include_global else AMAZON_INDIA_HOSTS
-    if host in allowed:
+    if host in allowed or host.endswith(".link.amazon"):
+        return True
+    if include_global and _AMAZON_RETAIL_HOST_REGEX.match(host):
         return True
     return any(host.endswith("." + h) for h in ("amazon.in", "amazon.com"))
 

@@ -174,7 +174,7 @@ export function isAmazonProduct(product: PriceCheckProduct): boolean {
   const fields = [product.networkSlug, product.merchant, product.sourceUrl, product.affiliateUrl]
     .filter(Boolean)
     .map((v) => String(v).toLowerCase());
-  return fields.some((f) => f.includes('amazon') || f.includes('amzn.to'));
+  return fields.some((f) => f.includes('amazon') || f.includes('amzn.to') || f.includes('amzn.in'));
 }
 
 export function isProductPriceRestricted(product: PriceCheckProduct): boolean {

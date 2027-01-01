@@ -871,7 +871,7 @@ export function DiscoveryDashboardPanel({
                         onChange={(e) =>
                           setLinkInputs((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
-                        placeholder={item.affiliate_url || 'https://amzn.to/... or merchant affiliate link'}
+                        placeholder={item.affiliate_url || 'https://link.amazon/..., https://amzn.to/..., or merchant link'}
                         className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700 font-mono"
                       />
                       <button

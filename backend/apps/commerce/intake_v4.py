@@ -19,7 +19,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from django.conf import settings
@@ -35,12 +35,17 @@ from apps.automation.queue import (
     enqueue_job,
     find_duplicate_active_render_job,
 )
+from apps.commerce.connectors.amazon_creators import (
+    is_amazon_shortlink_host,
+    is_valid_amazon_host,
+)
 from apps.commerce.discovery import ensure_trackable_affiliate_link
 from apps.commerce.discovery_v2 import (
     DISCOVERY_V2_CATEGORY_MAP,
     _SHORTLINK_HOSTS,
     _extract_amazon_asin_from_url,
     _is_amazon_domain,
+    _is_amazon_shortlink_host,
     extract_asin_from_product,
     infer_v2_category_slug,
     is_blocked_amazon_media_url,
@@ -138,7 +143,17 @@ _ACTION_REJECTED = "product.intake_v4.rejected"
 _ACTION_MEDIA_UPLOADED = "product.intake_v4.media_uploaded"
 _ACTION_CONTENT_PREPARED = "product.intake_v4.content_prepared"
 _ACTION_LINK_INTAKE = "product.intake_v4.link_processed"
+_ACTION_LINK_RESOLUTION_FAILED = "product.intake_v4.link_resolution_failed"
 _ACTION_MISSING_INFO = "product.intake_v4.missing_info_requested"
+
+FAILURE_STAGE_LINK_RESOLUTION = "link_resolution"
+FAILURE_STAGE_PRODUCT_METADATA = "product_metadata"
+FAILURE_STAGE_AUTHORIZED_MEDIA = "authorized_media"
+FAILURE_STAGE_LABELS = {
+    FAILURE_STAGE_LINK_RESOLUTION: "Link Resolution",
+    FAILURE_STAGE_PRODUCT_METADATA: "Product Metadata",
+    FAILURE_STAGE_AUTHORIZED_MEDIA: "Authorized Media",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +172,7 @@ def _enforce_https_safe_url(raw_url: str, *, resolve_dns: bool = True) -> str:
 
 def _is_shortlink_host(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower().strip(".").removeprefix("www.")
-    return host in _SHORTLINK_HOSTS
+    return bool(host and (host in _SHORTLINK_HOSTS or _is_amazon_shortlink_host(host) or is_amazon_shortlink_host(host)))
 
 
 def _extract_tracking_params(url: str) -> list[str]:
@@ -168,6 +183,46 @@ def _extract_tracking_params(url: str) -> list[str]:
         if v and kl in KNOWN_TRACKING_PARAM_KEYS and kl not in present:
             present.append(kl)
     return present
+
+
+def _preserve_tracking_params_on_resolved_url(
+    resolved_url: str,
+    hops: list[str],
+) -> tuple[str, list[str]]:
+    """Preserve affiliate tracking parameters seen across shortlink hops without inventing tags."""
+    observed_keys: list[str] = []
+    missing_pairs: list[tuple[str, str]] = []
+    parsed_res = urlparse(resolved_url)
+    res_pairs = parse_qsl(parsed_res.query, keep_blank_values=True)
+    res_key_set = {k.lower() for k, _ in res_pairs if k}
+    added_keys: set[str] = set()
+
+    for hop_url in hops:
+        for k, v in parse_qsl(urlparse(hop_url).query, keep_blank_values=False):
+            kl = (k or "").strip().lower()
+            if not kl or not v or kl not in KNOWN_TRACKING_PARAM_KEYS:
+                continue
+            if kl not in observed_keys:
+                observed_keys.append(kl)
+            if kl not in res_key_set and kl not in added_keys:
+                missing_pairs.append((k, v))
+                added_keys.add(kl)
+
+    if not missing_pairs:
+        return resolved_url, observed_keys
+
+    merged_query = urlencode(res_pairs + missing_pairs, doseq=True)
+    updated_url = urlunparse(
+        (
+            parsed_res.scheme,
+            parsed_res.netloc,
+            parsed_res.path,
+            parsed_res.params,
+            merged_query,
+            parsed_res.fragment,
+        )
+    )
+    return updated_url, observed_keys
 
 
 def extract_normalized_amazon_asin(url: str) -> str | None:
@@ -191,9 +246,11 @@ def resolve_shortlink_safely(
 ) -> dict[str, Any]:
     """Securely resolve supported shortened affiliate URLs with per-hop SSRF checks.
 
+    - Recognizes link.amazon, amzn.to, amzn.in, and other supported shortlink hosts.
     - Enforces HTTPS on the initial URL and every redirect Location target.
     - Uses allow_redirects=False and validates every redirect hop against SSRF rules.
     - Blocks loopback, private, link-local/metadata IPs, and redirect loops.
+    - Verifies Amazon shortlinks resolve to an authorized Amazon storefront & valid ASIN.
     - Preserves original affiliate tracking parameters and never fabricates tags.
     """
     try:
@@ -202,6 +259,8 @@ def resolve_shortlink_safely(
         return {
             "ok": False,
             "ssrf_blocked": True,
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
             "error": str(exc),
             "original_url": (url or "").strip(),
             "resolved_url": "",
@@ -211,18 +270,22 @@ def resolve_shortlink_safely(
         }
 
     is_short = _is_shortlink_host(current)
+    initial_host = (urlparse(current).hostname or "").lower().strip(".").removeprefix("www.")
+    is_amazon_short = _is_amazon_shortlink_host(initial_host) or is_amazon_shortlink_host(initial_host)
     tracking_original = _extract_tracking_params(current)
 
     if not is_short:
         return {
             "ok": True,
             "ssrf_blocked": False,
+            "failure_stage": None,
             "original_url": current,
             "resolved_url": current,
             "is_shortlink": False,
             "hops": [current],
             "resolution_status": "direct_url",
             "asin": extract_normalized_amazon_asin(current),
+            "authorized_merchant": True,
             "tracking_params_present": tracking_original,
             "fabricated_tag": False,
         }
@@ -232,6 +295,7 @@ def resolve_shortlink_safely(
     visited = {current}
     resolution_status = "resolved"
     warning = ""
+    last_status_code = 0
 
     for _ in range(max(1, min(max_hops, 8))):
         try:
@@ -249,6 +313,7 @@ def resolve_shortlink_safely(
 
         try:
             status_code = int(getattr(resp, "status_code", 0) or 0)
+            last_status_code = status_code
             headers = getattr(resp, "headers", {}) or {}
             location = headers.get("Location") or headers.get("location") or ""
         finally:
@@ -260,6 +325,12 @@ def resolve_shortlink_safely(
                     pass
 
         if status_code not in (301, 302, 303, 307, 308) or not location:
+            if status_code >= 400:
+                resolution_status = "unresolved_http_error"
+                warning = f"Shortlink returned HTTP {status_code} without redirecting."
+            elif _is_shortlink_host(current):
+                resolution_status = "unresolved_no_redirect"
+                warning = "Shortlink did not redirect to a merchant product destination."
             break
 
         next_url = urljoin(current, str(location).strip())
@@ -269,6 +340,8 @@ def resolve_shortlink_safely(
             return {
                 "ok": False,
                 "ssrf_blocked": True,
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
                 "error": f"Redirect blocked by safety policy: {exc}",
                 "original_url": hops[0],
                 "resolved_url": "",
@@ -281,6 +354,8 @@ def resolve_shortlink_safely(
             return {
                 "ok": False,
                 "ssrf_blocked": False,
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
                 "error": "Redirect loop detected while resolving shortened affiliate link.",
                 "original_url": hops[0],
                 "resolved_url": "",
@@ -300,18 +375,81 @@ def resolve_shortlink_safely(
         resolution_status = "max_hops_reached"
         warning = "Shortlink exceeded maximum redirect hops."
 
-    combined_tracking = list(
-        dict.fromkeys(_extract_tracking_params(hops[0]) + _extract_tracking_params(current))
-    )
+    final_resolved, combined_tracking = _preserve_tracking_params_on_resolved_url(current, hops)
+    resolved_host = (urlparse(final_resolved).hostname or "").lower().strip(".").removeprefix("www.")
+
+    if resolution_status in ("unresolved_network", "unresolved_http_error", "unresolved_no_redirect", "max_hops_reached") or _is_shortlink_host(final_resolved):
+        return {
+            "ok": False,
+            "ssrf_blocked": False,
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+            "error": warning or "Shortlink could not be expanded to an authorized merchant product URL.",
+            "original_url": hops[0],
+            "resolved_url": final_resolved if not _is_shortlink_host(final_resolved) else "",
+            "is_shortlink": True,
+            "hops": hops,
+            "resolution_status": resolution_status if resolution_status != "resolved" else "unresolved_shortlink",
+            "http_status": last_status_code or None,
+            "asin": None,
+            "authorized_merchant": False,
+            "tracking_params_present": combined_tracking,
+            "fabricated_tag": False,
+            "warning": warning,
+        }
+
+    if is_amazon_short and not _is_amazon_domain(resolved_host):
+        return {
+            "ok": False,
+            "ssrf_blocked": False,
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+            "error": (
+                f"Amazon shortlink resolved to '{resolved_host}', which is not an authorized Amazon storefront domain."
+            ),
+            "original_url": hops[0],
+            "resolved_url": final_resolved,
+            "is_shortlink": True,
+            "hops": hops,
+            "resolution_status": "unauthorized_merchant",
+            "asin": None,
+            "authorized_merchant": False,
+            "tracking_params_present": combined_tracking,
+            "fabricated_tag": False,
+            "warning": warning,
+        }
+
+    asin = extract_normalized_amazon_asin(final_resolved)
+    if (is_amazon_short or _is_amazon_domain(resolved_host)) and not asin:
+        return {
+            "ok": False,
+            "ssrf_blocked": False,
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+            "error": "Expanded Amazon link does not contain a valid 10-character product ASIN.",
+            "original_url": hops[0],
+            "resolved_url": final_resolved,
+            "is_shortlink": True,
+            "hops": hops,
+            "resolution_status": "asin_missing_or_invalid",
+            "asin": None,
+            "authorized_merchant": True,
+            "tracking_params_present": combined_tracking,
+            "fabricated_tag": False,
+            "warning": warning,
+        }
+
     return {
         "ok": True,
         "ssrf_blocked": False,
+        "failure_stage": None,
         "original_url": hops[0],
-        "resolved_url": current,
+        "resolved_url": final_resolved,
         "is_shortlink": True,
         "hops": hops,
         "resolution_status": resolution_status,
-        "asin": extract_normalized_amazon_asin(current),
+        "asin": asin,
+        "authorized_merchant": True,
         "tracking_params_present": combined_tracking,
         "fabricated_tag": False,
         "warning": warning,
@@ -468,8 +606,8 @@ def _load_intake_v4_state(workspace) -> dict[str, Any]:
 
 
 def _infer_network_and_merchant(url: str, explicit_merchant: str = "") -> tuple[str, str]:
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
-    if _is_amazon_domain(host) or host in ("amzn.to", "amzn.in"):
+    host = (urlparse(url).hostname or "").lower().strip(".").removeprefix("www.")
+    if _is_amazon_domain(host) or _is_amazon_shortlink_host(host) or is_amazon_shortlink_host(host) or is_valid_amazon_host(host):
         return "amazon", (explicit_merchant or "Amazon India")[:120]
     if "flipkart." in host or host in ("fkrt.it", "fkrt.co"):
         return "flipkart", (explicit_merchant or "Flipkart")[:120]
@@ -482,22 +620,35 @@ def _find_duplicate_product(
     *,
     asin: str | None = None,
     canonical_url: str = "",
+    original_url: str = "",
     title: str = "",
 ) -> Product | None:
-    """Detect existing workspace product matching ASIN, canonical URL, or exact title."""
+    """Detect existing workspace product matching ASIN, canonical URL, original shortlink, or title."""
     norm_title = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
-    for p in Product.objects.filter(workspace=workspace).select_related("network"):
-        if asin:
+    if norm_title.startswith("unverified product"):
+        norm_title = ""
+    products = list(Product.objects.filter(workspace=workspace).select_related("network"))
+    if asin:
+        for p in products:
             existing_asin = (p.external_sku or "").strip().upper() or extract_asin_from_product(p)
             if existing_asin and existing_asin.upper() == asin.upper():
                 return p
-        if canonical_url:
+    if canonical_url:
+        for p in products:
             if (
                 normalize_url_for_dedup(p.source_url) == canonical_url
                 or normalize_url_for_dedup(p.affiliate_url) == canonical_url
             ):
                 return p
-        if norm_title and len(norm_title) >= 8:
+    if original_url:
+        for p in products:
+            if (
+                normalize_url_for_dedup(p.source_url) == original_url
+                or normalize_url_for_dedup(p.affiliate_url) == original_url
+            ):
+                return p
+    if norm_title and len(norm_title) >= 8:
+        for p in products:
             existing_norm = re.sub(r"[^a-z0-9]+", " ", (p.title or "").lower()).strip()
             if existing_norm == norm_title:
                 return p
@@ -613,19 +764,25 @@ def verify_product_completeness_v4(
     )
     all_ok = verification_fields_ok and checks["authorized_media"]
 
-    if not checks["affiliate_url"]:
-        next_action = "Submit product-specific HTTPS affiliate URL."
+    if not checks["affiliate_url"] or not checks["product_url"]:
+        failure_stage = FAILURE_STAGE_LINK_RESOLUTION
+        next_action = "Submit a valid HTTPS affiliate URL that resolves to an authorized merchant product."
     elif not verification_fields_ok:
-        next_action = "Provide missing product verification details (brand, model, specifications)."
+        failure_stage = FAILURE_STAGE_PRODUCT_METADATA
+        next_action = "Provide missing product metadata (title, brand, model, specifications)."
     elif not checks["authorized_media"]:
+        failure_stage = FAILURE_STAGE_AUTHORIZED_MEDIA
         next_action = "Upload authorized product photograph with usage-rights evidence."
     else:
+        failure_stage = None
         next_action = "Approve product for content preparation."
 
     return {
         "verified": all_ok,
         "metadata_verified": verification_fields_ok,
         "media_verified": checks["authorized_media"],
+        "failure_stage": failure_stage,
+        "stage_label": FAILURE_STAGE_LABELS.get(failure_stage, "") if failure_stage else "",
         "checks": checks,
         "asin": asin or None,
         "brand": brand,
@@ -635,14 +792,33 @@ def verify_product_completeness_v4(
     }
 
 
-def _request_missing_info_telegram(workspace, product, missing_fields: list[str], actor=None) -> bool:
+def _request_missing_info_telegram(
+    workspace,
+    product,
+    missing_fields: list[str],
+    actor=None,
+    *,
+    failure_stage: str | None = None,
+    resolved_url: str = "",
+    asin: str = "",
+    sources_checked: list[str] | None = None,
+) -> bool:
     if not missing_fields:
         return False
     short_id = str(product.id)[:8]
+    stage_label = FAILURE_STAGE_LABELS.get(failure_stage or "", "Product Verification")
+    extra_lines: list[str] = []
+    if asin:
+        extra_lines.append(f"ASIN: {asin}")
+    if resolved_url:
+        extra_lines.append(f"Resolved URL: {resolved_url[:140]}")
+    if sources_checked:
+        extra_lines.append(f"Authorized Sources Checked: {', '.join(sources_checked)}")
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     msg = (
-        f"Verification Details Required\n"
+        f"Verification Details Required [Stage: {stage_label}]\n"
         f"Product: {product.title[:100]}\n"
-        f"ID: {short_id}\n"
+        f"ID: {short_id}{extra_block}\n"
         f"Missing:\n- " + "\n- ".join(missing_fields) + "\n\n"
         f"Update details in Product Onboarding V4 dashboard or reply with authorized photo/info."
     )
@@ -656,7 +832,7 @@ def _request_missing_info_telegram(workspace, product, missing_fields: list[str]
         workspace=workspace,
         event_type="product.verification_required",
         severity=Notification.Severity.WARNING,
-        title=f"Verification Required: {product.title[:70]}",
+        title=f"{stage_label} Required: {product.title[:65]}",
         message=msg,
         delivered_telegram=delivered,
     )
@@ -666,8 +842,16 @@ def _request_missing_info_telegram(workspace, product, missing_fields: list[str]
         action=_ACTION_MISSING_INFO,
         resource_type="Product",
         resource_id=str(product.id),
-        summary=f"Requested {len(missing_fields)} missing verification item(s) for '{product.title[:60]}'.",
-        metadata={"missing_fields": missing_fields, "delivered_telegram": delivered},
+        summary=f"Requested {len(missing_fields)} missing {stage_label.lower()} item(s) for '{product.title[:60]}'.",
+        metadata={
+            "failure_stage": failure_stage,
+            "stage_label": stage_label,
+            "asin": asin,
+            "resolved_url": resolved_url,
+            "sources_checked": sources_checked or [],
+            "missing_fields": missing_fields,
+            "delivered_telegram": delivered,
+        },
     )
     return delivered
 
@@ -675,6 +859,84 @@ def _request_missing_info_telegram(workspace, product, missing_fields: list[str]
 # ---------------------------------------------------------------------------
 # Affiliate Link Intake V4 (Create or Update Draft Product)
 # ---------------------------------------------------------------------------
+def _record_link_resolution_failure(
+    workspace,
+    *,
+    original_url: str,
+    resolution: dict[str, Any],
+    error: str,
+    source: str,
+    actor=None,
+    notify_telegram: bool = True,
+) -> bool:
+    """Persist structured AuditLog + Notification and optional Telegram alert for link resolution failures."""
+    if workspace is None:
+        return False
+    res_status = str(resolution.get("resolution_status") or "failed")
+    resolved_url = str(resolution.get("resolved_url") or "")
+    safe_error = sanitize_error_message(error, max_length=260)
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor,
+        action=_ACTION_LINK_RESOLUTION_FAILED,
+        resource_type="Workspace",
+        resource_id=str(workspace.id),
+        summary=f"Link resolution failed ({res_status}): {safe_error}",
+        metadata={
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "resolution_status": res_status,
+            "ssrf_blocked": bool(resolution.get("ssrf_blocked")),
+            "is_shortlink": bool(resolution.get("is_shortlink")),
+            "original_url": (original_url or "")[:400],
+            "resolved_url": resolved_url[:400],
+            "hops_count": len(resolution.get("hops") or []),
+            "source": source,
+            "error": safe_error,
+        },
+    )
+    delivered = False
+    msg = (
+        f"Link Resolution Failed [Stage: Link Resolution]\n"
+        f"Status: {res_status}\n"
+        f"Submitted URL: {(original_url or '')[:140]}\n"
+        f"Reason: {safe_error}\n"
+        f"Action: Submit a working HTTPS Amazon link with a valid 10-character product ASIN."
+    )
+    if notify_telegram:
+        try:
+            delivered = bool(send_workspace_telegram_message(workspace, msg))
+        except Exception:
+            delivered = False
+    Notification.objects.create(
+        workspace=workspace,
+        event_type="product.link_resolution_failed",
+        severity=Notification.Severity.WARNING,
+        title=f"Link Resolution Failed ({res_status})",
+        message=msg,
+        delivered_telegram=delivered,
+    )
+    return delivered
+
+
+def _is_product_human_rejected(workspace, product_id: str) -> bool:
+    """Return True only when an explicit human rejection is still the latest moderation decision."""
+    logs = list(
+        AuditLog.objects.filter(
+            workspace=workspace,
+            resource_id=str(product_id),
+            action__in=[
+                _ACTION_REJECTED,
+                "product.discovery_v2.rejected",
+                "product.discovery_v2.unrejected",
+                _ACTION_APPROVED,
+            ],
+        ).order_by("-created_at")[:1]
+    )
+    if not logs:
+        return False
+    return logs[0].action in (_ACTION_REJECTED, "product.discovery_v2.rejected")
+
+
 def intake_affiliate_link_v4(
     workspace,
     affiliate_url: str,
@@ -693,9 +955,10 @@ def intake_affiliate_link_v4(
     source: str = "dashboard",
     resolve_dns: bool = True,
     http_get=None,
+    catalog_client: Any = None,
     notify_telegram: bool = True,
 ) -> dict[str, Any]:
-    """Process a submitted affiliate URL safely, resolve shortlinks, dedupe, and verify."""
+    """Process a submitted affiliate URL safely, resolve shortlinks, dedupe, enrich, and verify."""
     resolution = resolve_shortlink_safely(
         affiliate_url,
         max_hops=5,
@@ -703,10 +966,24 @@ def intake_affiliate_link_v4(
         http_get=http_get,
     )
     if not resolution.get("ok"):
+        err_msg = resolution.get("error", "Affiliate URL rejected.")
+        _record_link_resolution_failure(
+            workspace,
+            original_url=resolution.get("original_url") or affiliate_url,
+            resolution=resolution,
+            error=err_msg,
+            source=source,
+            actor=actor,
+            notify_telegram=notify_telegram,
+        )
         return {
             "ok": False,
-            "error": resolution.get("error", "Affiliate URL rejected."),
+            "error": err_msg,
             "ssrf_blocked": bool(resolution.get("ssrf_blocked")),
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+            "resolution_status": resolution.get("resolution_status", "blocked"),
             "resolution": resolution,
         }
 
@@ -715,24 +992,62 @@ def intake_affiliate_link_v4(
     asin = resolution.get("asin")
     tracking_params = resolution.get("tracking_params_present", [])
 
+    # Direct Amazon URLs must also resolve to a valid 10-character ASIN (no unidentifiable Amazon drafts).
+    resolved_host = (urlparse(resolved_url).hostname or "").lower().strip(".").removeprefix("www.")
+    if (_is_amazon_domain(resolved_host) or _is_amazon_shortlink_host(resolved_host)) and not asin:
+        err_msg = "Submitted Amazon URL does not contain a valid 10-character product ASIN."
+        failed_res = {**resolution, "resolution_status": "asin_missing_or_invalid"}
+        _record_link_resolution_failure(
+            workspace,
+            original_url=original_affiliate_url,
+            resolution=failed_res,
+            error=err_msg,
+            source=source,
+            actor=actor,
+            notify_telegram=notify_telegram,
+        )
+        return {
+            "ok": False,
+            "error": err_msg,
+            "ssrf_blocked": False,
+            "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage": FAILURE_STAGE_LINK_RESOLUTION,
+            "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+            "resolution_status": "asin_missing_or_invalid",
+            "resolution": failed_res,
+        }
+
     # Validate optional explicit source_url as HTTPS & SSRF-safe (never scrape it).
     safe_source_url = resolved_url
     if (source_url or "").strip():
         try:
             safe_source_url = _enforce_https_safe_url(source_url, resolve_dns=resolve_dns)
         except ValueError as exc:
-            return {"ok": False, "error": f"Invalid product URL: {exc}", "ssrf_blocked": True}
+            return {
+                "ok": False,
+                "error": f"Invalid product URL: {exc}",
+                "ssrf_blocked": True,
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "stage_label": FAILURE_STAGE_LABELS[FAILURE_STAGE_LINK_RESOLUTION],
+                "resolution_status": "blocked",
+            }
 
     canonical_resolved = normalize_url_for_dedup(resolved_url)
+    canonical_original = normalize_url_for_dedup(original_affiliate_url)
     opportunity = _match_research_opportunity(workspace, opportunity_id=opportunity_id, title=title)
 
-    # Locate existing product: explicit product_id > duplicate detection
+    # Locate existing product: explicit product_id > duplicate/existing unverified candidate detection
     product = None
     matched_existing = False
     if product_id:
         product = Product.objects.filter(workspace=workspace, id=product_id).first()
         if not product:
-            return {"ok": False, "error": "Selected product was not found in this workspace."}
+            return {
+                "ok": False,
+                "error": "Selected product was not found in this workspace.",
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+            }
         # If product already has an Amazon ASIN and submitted link resolves to a DIFFERENT ASIN, reject!
         existing_asin = (product.external_sku or "").strip().upper() or extract_asin_from_product(product)
         if existing_asin and asin and existing_asin.upper() != asin.upper():
@@ -740,6 +1055,8 @@ def intake_affiliate_link_v4(
                 "ok": False,
                 "error": "Submitted affiliate link ASIN does not match the selected product.",
                 "asin_mismatch": True,
+                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                "stage": FAILURE_STAGE_LINK_RESOLUTION,
                 "expected_asin": existing_asin.upper(),
                 "submitted_asin": asin.upper(),
             }
@@ -749,6 +1066,7 @@ def intake_affiliate_link_v4(
             workspace,
             asin=asin,
             canonical_url=canonical_resolved,
+            original_url=canonical_original,
             title=title,
         )
         matched_existing = product is not None
@@ -759,6 +1077,7 @@ def intake_affiliate_link_v4(
     cleaned_brand = (brand or "").strip()
     cleaned_model = (model or "").strip()
     cleaned_specs = (specifications or "").strip()
+    reprocessed_unverified = False
 
     with transaction.atomic():
         network, _ = AffiliateNetwork.objects.get_or_create(
@@ -766,11 +1085,15 @@ def intake_affiliate_link_v4(
             defaults={"name": resolved_merchant},
         )
         if product is None:
-            cat_slug = infer_v2_category_slug(cleaned_title or cleaned_brand or cleaned_model, description=cleaned_specs)
+            cat_slug = (
+                (opportunity or {}).get("category_v2")
+                or infer_v2_category_slug(cleaned_title or cleaned_brand or cleaned_model, description=cleaned_specs)
+            )
+            cat_entry = DISCOVERY_V2_CATEGORY_MAP.get(cat_slug) or DISCOVERY_V2_CATEGORY_MAP["electronics"]
             db_category = (
                 category.strip().lower()
                 if category and category.strip().lower() in dict(Product.Category.choices)
-                else DISCOVERY_V2_CATEGORY_MAP[cat_slug]["db_category"]
+                else cat_entry["db_category"]
             )
             try:
                 price_dec = Decimal(str(current_price or "0.00"))
@@ -799,7 +1122,12 @@ def intake_affiliate_link_v4(
             )
             created_draft = True
         else:
-            # Update draft/existing product preserving owner tracking parameters
+            # Reprocess / update existing candidate preserving owner tracking parameters
+            was_unverified = (
+                not (product.external_sku or "").strip()
+                or (product.title or "").lower().startswith("unverified product")
+                or _is_shortlink_host(product.source_url or "")
+            )
             update_fields = ["affiliate_url", "updated_at"]
             product.affiliate_url = original_affiliate_url[:1000]
             if asin and not (product.external_sku or "").strip():
@@ -810,13 +1138,32 @@ def intake_affiliate_link_v4(
             ):
                 product.title = cleaned_title[:240]
                 update_fields.append("title")
+            elif asin and (product.title or "").lower().startswith("unverified product —"):
+                product.title = f"Unverified product ({asin})"[:240]
+                update_fields.append("title")
             if cleaned_specs and len(cleaned_specs) > len(product.description or ""):
                 product.description = cleaned_specs
                 update_fields.append("description")
-            if safe_source_url and (not product.source_url or _is_shortlink_host(product.source_url)):
+            if safe_source_url and (
+                not product.source_url
+                or _is_shortlink_host(product.source_url)
+                or normalize_url_for_dedup(product.source_url) == canonical_original
+            ):
                 product.source_url = safe_source_url[:600]
                 update_fields.append("source_url")
-            product.save(update_fields=update_fields)
+            if net_slug == "amazon" and (
+                not product.network_id
+                or product.network.slug != "amazon"
+                or (product.merchant or "").strip().lower() in ("", "link", "merchant", "custom")
+            ):
+                product.network = network
+                product.merchant = resolved_merchant[:120]
+                update_fields.extend(["network", "merchant"])
+            if was_unverified and product.status == Product.Status.PAUSED and not _is_product_human_rejected(workspace, str(product.id)):
+                product.status = Product.Status.DRAFT
+                update_fields.append("status")
+                reprocessed_unverified = True
+            product.save(update_fields=list(dict.fromkeys(update_fields)))
             created_draft = False
 
         # Ensure AffiliateLink preserves exact owner tracking params (never fabricates tag!)
@@ -838,17 +1185,44 @@ def intake_affiliate_link_v4(
         except Exception:
             link_obj = None
 
+        # Merge any previously verified metadata for reprocessed candidates
+        prior_meta: dict[str, Any] = {}
+        if matched_existing:
+            for ml in AuditLog.objects.filter(
+                workspace=workspace,
+                action=_ACTION_VERIFY_META,
+                resource_id=str(product.id),
+            ).order_by("created_at"):
+                if isinstance(ml.metadata, dict):
+                    for k, v in ml.metadata.items():
+                        if v not in (None, ""):
+                            prior_meta[k] = v
+
         v4_meta = {
-            "brand": cleaned_brand,
-            "model": cleaned_model,
-            "specifications": cleaned_specs,
-            "asin": asin or "",
-            "identity_verified": bool(asin or (cleaned_brand and cleaned_model)),
-            "opportunity_id": opportunity["id"] if opportunity else opportunity_id,
-            "resolved_url": resolved_url,
-            "is_shortlink": bool(resolution.get("is_shortlink")),
-            "tracking_params_present": tracking_params,
+            **prior_meta,
+            **{
+                k: v
+                for k, v in {
+                    "brand": cleaned_brand,
+                    "model": cleaned_model,
+                    "specifications": cleaned_specs,
+                    "asin": asin or "",
+                    "opportunity_id": opportunity["id"] if opportunity else opportunity_id,
+                    "resolved_url": resolved_url,
+                    "is_shortlink": bool(resolution.get("is_shortlink")),
+                    "tracking_params_present": tracking_params,
+                }.items()
+                if v not in (None, "")
+            },
         }
+        v4_meta["asin"] = asin or prior_meta.get("asin", "")
+        v4_meta["resolved_url"] = resolved_url
+        v4_meta["is_shortlink"] = bool(resolution.get("is_shortlink"))
+        v4_meta["tracking_params_present"] = tracking_params
+        v4_meta["identity_verified"] = bool(
+            v4_meta.get("asin") or (v4_meta.get("brand") and v4_meta.get("model"))
+        )
+
         AuditLog.objects.create(
             workspace=workspace,
             actor=actor,
@@ -871,6 +1245,7 @@ def intake_affiliate_link_v4(
                 "resolved_url": resolved_url,
                 "asin": asin,
                 "tracking_params_present": tracking_params,
+                "reprocessed_unverified": reprocessed_unverified,
                 "fabricated_tag": False,
             },
         )
@@ -882,12 +1257,13 @@ def intake_affiliate_link_v4(
             resource_id=str(product.id),
             summary=(
                 f"Intake V4 processed {'shortlink' if resolution.get('is_shortlink') else 'URL'} "
-                f"({'updated duplicate' if matched_existing else 'created draft'}) for '{product.title[:60]}'."
+                f"({'reprocessed existing' if reprocessed_unverified else ('updated duplicate' if matched_existing else 'created draft')}) for '{product.title[:60]}'."
             ),
             metadata={
                 "source": source,
                 "created_draft": created_draft,
                 "duplicate_detected": matched_existing and not bool(product_id),
+                "reprocessed_unverified": reprocessed_unverified,
                 "is_shortlink": bool(resolution.get("is_shortlink")),
                 "resolution_status": resolution.get("resolution_status"),
                 "resolved_url": resolved_url,
@@ -898,13 +1274,55 @@ def intake_affiliate_link_v4(
             },
         )
 
+    # Attempt authorized metadata enrichment from existing workspace/official sources (never scrapes!)
+    sources_checked: list[str] = []
+    needs_meta = (
+        not (product.title or "")
+        or product.title.lower().startswith("unverified product")
+        or not (product.description or "").strip()
+        or not v4_meta.get("brand")
+        or not v4_meta.get("model")
+    )
+    if asin and needs_meta:
+        try:
+            from apps.automation.autopilot_v6 import acquire_authorized_product_info_v6
+
+            info_res = acquire_authorized_product_info_v6(
+                workspace,
+                product,
+                asin=asin,
+                catalog_client=catalog_client,
+            )
+            sources_checked = list(info_res.get("sources_checked") or [])
+            if isinstance(info_res.get("metadata"), dict):
+                for k, v in info_res["metadata"].items():
+                    if v not in (None, ""):
+                        v4_meta[k] = v
+            product.refresh_from_db()
+        except Exception:
+            pass
+
+    media_verified = AuditLog.objects.filter(
+        workspace=workspace,
+        action=_ACTION_MEDIA_UPLOADED,
+        resource_id=str(product.id),
+    ).exists()
     verification = verify_product_completeness_v4(
         product,
         metadata=v4_meta,
-        exact_media_confirmed=False,
+        exact_media_confirmed=media_verified,
     )
     if notify_telegram and verification["missing_fields"]:
-        _request_missing_info_telegram(workspace, product, verification["missing_fields"], actor=actor)
+        _request_missing_info_telegram(
+            workspace,
+            product,
+            verification["missing_fields"],
+            actor=actor,
+            failure_stage=verification.get("failure_stage"),
+            resolved_url=resolved_url,
+            asin=asin or "",
+            sources_checked=sources_checked,
+        )
 
     return {
         "ok": True,
@@ -913,6 +1331,7 @@ def intake_affiliate_link_v4(
         "title": product.title,
         "created_draft": created_draft,
         "duplicate_detected": matched_existing and not bool(product_id),
+        "reprocessed_unverified": reprocessed_unverified,
         "matched_opportunity": opportunity,
         "affiliate_url": original_affiliate_url,
         "resolved_url": resolved_url,
@@ -922,6 +1341,9 @@ def intake_affiliate_link_v4(
         "tracking_params_present": tracking_params,
         "fabricated_tag": False,
         "short_code": link_obj.short_code if link_obj else None,
+        "sources_checked": sources_checked,
+        "failure_stage": verification.get("failure_stage"),
+        "diagnostic_stage": verification.get("failure_stage"),
         "verification": verification,
         "warning": resolution.get("warning", ""),
     }
@@ -1731,6 +2153,39 @@ def _find_product_by_prefix(workspace, prefix: str) -> Product | None:
     return None
 
 
+def _format_telegram_link_failure_reply(res: dict[str, Any]) -> str:
+    stage_label = res.get("stage_label") or FAILURE_STAGE_LABELS.get(
+        str(res.get("failure_stage") or ""), "Link Resolution"
+    )
+    res_status = str(res.get("resolution_status") or "failed")
+    reason = str(res.get("error") or "Invalid affiliate link.")
+    return (
+        f"Link rejected [Stage: {stage_label}]\n"
+        f"Status: {res_status}\n"
+        f"Reason: {reason}\n"
+        f"Action: Submit a working HTTPS Amazon link (link.amazon / amzn.to / amazon.in) resolving to a valid 10-character product ASIN."
+    )
+
+
+def _format_telegram_v6_skip_reply(
+    res: dict[str, Any],
+    v6: dict[str, Any],
+    *,
+    is_reply: bool = False,
+) -> str:
+    stage_label = v6.get("stage_label") or FAILURE_STAGE_LABELS.get(
+        str(v6.get("failure_stage") or ""), "Verification"
+    )
+    asin_txt = f" | ASIN: {res['asin']}" if res.get("asin") else ""
+    header = (
+        f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}){asin_txt}."
+        if is_reply
+        else f"{'Created' if res.get('created_draft') else 'Updated'} '{res['title'][:60]}' ({res['short_id']}){asin_txt}."
+    )
+    next_action = f"\nAction: {v6['next_action']}" if v6.get("next_action") else ""
+    return f"{header}\nAutopilot V6 Skipped [Stage: {stage_label}]: {v6.get('reason')}{next_action}"
+
+
 def handle_telegram_v4_command(
     chat_id: str,
     text: str,
@@ -1791,7 +2246,13 @@ def handle_telegram_v4_command(
                 notify_telegram=False,
             )
             if not res.get("ok"):
-                return {"handled": True, "ok": False, "reply": f"Link rejected: {res.get('error')}"}
+                return {
+                    "handled": True,
+                    "ok": False,
+                    "failure_stage": res.get("failure_stage") or FAILURE_STAGE_LINK_RESOLUTION,
+                    "resolution_status": res.get("resolution_status"),
+                    "reply": _format_telegram_link_failure_reply(res),
+                }
             v6_error = ""
             try:
                 from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
@@ -1811,8 +2272,9 @@ def handle_telegram_v4_command(
                                 "ok": True,
                                 "command": "reply_link",
                                 "product_id": res["product_id"],
+                                "failure_stage": v6.get("failure_stage"),
                                 "autopilot_v6": v6,
-                                "reply": f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}).\nAutopilot V6 Skipped: {v6.get('reason')}",
+                                "reply": _format_telegram_v6_skip_reply(res, v6, is_reply=True),
                             }
                         return {
                             "handled": True,
@@ -1824,13 +2286,17 @@ def handle_telegram_v4_command(
                         }
             except Exception as exc:
                 v6_error = sanitize_error_message(str(exc))
-            missing = res.get("verification", {}).get("missing_fields", [])
-            suffix = f"\nMissing: {', '.join(missing)}" if missing else "\nReady for approval."
+            ver = res.get("verification") or {}
+            missing = ver.get("missing_fields", [])
+            stage_label = ver.get("stage_label") or FAILURE_STAGE_LABELS.get(str(ver.get("failure_stage") or ""), "")
+            stage_tag = f" [Stage: {stage_label}]" if stage_label and missing else ""
+            suffix = f"\nMissing{stage_tag}: {', '.join(missing)}" if missing else "\nReady for approval."
             out = {
                 "handled": True,
                 "ok": True,
                 "command": "reply_link",
                 "product_id": res["product_id"],
+                "failure_stage": ver.get("failure_stage"),
                 "reply": f"Saved affiliate link for '{res['title'][:60]}' ({res['short_id']}).{suffix}",
             }
             if v6_error:
@@ -1933,7 +2399,14 @@ def handle_telegram_v4_command(
                 notify_telegram=False,
             )
         if not res.get("ok"):
-            return {"handled": True, "ok": False, "command": cmd, "reply": f"Link rejected: {res.get('error')}"}
+            return {
+                "handled": True,
+                "ok": False,
+                "command": cmd,
+                "failure_stage": res.get("failure_stage") or FAILURE_STAGE_LINK_RESOLUTION,
+                "resolution_status": res.get("resolution_status"),
+                "reply": _format_telegram_link_failure_reply(res),
+            }
         v6_error = ""
         try:
             from apps.automation.autopilot_v6 import is_autopilot_v6_enabled, run_autopilot_v6_for_product
@@ -1953,8 +2426,9 @@ def handle_telegram_v4_command(
                             "ok": True,
                             "command": cmd,
                             "product_id": res["product_id"],
+                            "failure_stage": v6.get("failure_stage"),
                             "autopilot_v6": v6,
-                            "reply": f"{'Created' if res['created_draft'] else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).\nAutopilot V6 Skipped: {v6.get('reason')}",
+                            "reply": _format_telegram_v6_skip_reply(res, v6, is_reply=False),
                         }
                     return {
                         "handled": True,
@@ -1966,13 +2440,17 @@ def handle_telegram_v4_command(
                     }
         except Exception as exc:
             v6_error = sanitize_error_message(str(exc))
-        missing = res.get("verification", {}).get("missing_fields", [])
-        miss_txt = f"\nMissing: {', '.join(missing)}" if missing else "\nAll verification fields complete."
+        ver = res.get("verification") or {}
+        missing = ver.get("missing_fields", [])
+        stage_label = ver.get("stage_label") or FAILURE_STAGE_LABELS.get(str(ver.get("failure_stage") or ""), "")
+        stage_tag = f" [Stage: {stage_label}]" if stage_label and missing else ""
+        miss_txt = f"\nMissing{stage_tag}: {', '.join(missing)}" if missing else "\nAll verification fields complete."
         out = {
             "handled": True,
             "ok": True,
             "command": cmd,
             "product_id": res["product_id"],
+            "failure_stage": ver.get("failure_stage"),
             "reply": f"{'Created draft' if res['created_draft'] else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).{miss_txt}",
         }
         if v6_error:
