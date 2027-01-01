@@ -1078,12 +1078,14 @@ def _publish_to_meta(
         diag["category"] = classification["category"]
         diag["action"] = classification["action"]
         _persist_job_payload(job, {"meta_error": diag})
-        # Meta 9007 / subcode 2207027 means the container is not ready for publish yet.
+        # Defer only when Meta confirms the container is genuinely still IN_PROGRESS.
+        # If the container is already FINISHED (or PUBLISHED/ERROR/EXPIRED/unknown),
+        # treat media_publish HTTP 400 as uncertain and require manual reconciliation.
         if classification["category"] == "container_not_ready":
             try:
                 status_info = _check_meta_container_status(graph_base, creation_id, token)
-                sc = status_info.get("status_code") or "IN_PROGRESS"
-                if sc not in ("ERROR", "EXPIRED", "PUBLISHED") and (defer_count + 1) <= CONTAINER_MAX_DEFER_ATTEMPTS:
+                sc = (status_info.get("status_code") or "").strip().upper()
+                if sc == "IN_PROGRESS" and (defer_count + 1) <= CONTAINER_MAX_DEFER_ATTEMPTS:
                     raise ContainerProcessingDeferred(
                         creation_id=creation_id,
                         status_code=sc,

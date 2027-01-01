@@ -128,7 +128,10 @@ def test_product_validation_errors(user_a, workspace_a, bad_override, expected_f
 
 @pytest.mark.django_db
 def test_cross_workspace_account_rejected(user_a, workspace_a, workspace_b):
-    net = AffiliateNetwork.objects.create(slug="cuelinks", name="Cuelinks")
+    net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={"name": "Cuelinks"},
+    )
     foreign_account = AffiliateAccount.objects.create(
         workspace=workspace_b, network=net, account_label="Beta Account"
     )

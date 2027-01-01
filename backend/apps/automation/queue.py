@@ -508,24 +508,25 @@ def _check_daily_render_quota(workspace, job_type: str, *, is_organic: bool = Fa
         created_at__gte=start_ist,
         created_at__lt=end_ist,
         status__in=[AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED],
-    )
+    ).only("id", "payload")
+    jobs = list(qs)
     if is_organic:
         from .models import OrganicContentConfig
 
-        qs = qs.filter(payload__mode="organic")
+        count = sum(1 for j in jobs if isinstance(j.payload, dict) and j.payload.get("mode") == "organic")
         cfg = OrganicContentConfig.objects.filter(workspace=workspace).first()
         if job_type == AutomationJob.JobType.RENDER_VIDEO:
             limit = int(cfg.max_reels_per_day) if cfg else 2
         else:
             limit = int(cfg.max_posts_per_day) if cfg else 3
     else:
-        qs = qs.exclude(payload__mode="organic")
+        count = sum(1 for j in jobs if not (isinstance(j.payload, dict) and j.payload.get("mode") == "organic"))
         limit = (
             workspace.max_reels_per_day
             if job_type == AutomationJob.JobType.RENDER_VIDEO
             else workspace.max_images_per_day
         )
-    return qs.count() < max(0, limit)
+    return count < max(0, limit)
 
 
 def collect_render_dispatch_plan(

@@ -267,9 +267,8 @@ LOGGING = {
             "propagate": False,
         },
         "apps": {
-            "handlers": ["console"],
             "level": os.environ.get("APP_LOG_LEVEL", "INFO"),
-            "propagate": False,
+            "propagate": True,
         },
         "gunicorn.error": {
             "handlers": ["console"],
