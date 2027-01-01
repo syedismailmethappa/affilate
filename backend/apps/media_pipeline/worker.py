@@ -1134,17 +1134,115 @@ def execute_video_render(
         raise
 
 
+def _collect_organic_v2_context(workspace, exclude_post_id=None) -> dict:
+    """Gather recent stock asset IDs, last music track ID, and authorized workspace MediaAssets."""
+    from apps.automation.models import OrganicContentPost
+    from apps.content.models import MediaAsset
+
+    recent_qs = OrganicContentPost.objects.filter(workspace=workspace).order_by("-updated_at")
+    if exclude_post_id is not None:
+        recent_qs = recent_qs.exclude(id=exclude_post_id)
+
+    recent_asset_ids: set[str] = set()
+    last_used_track_id: str | None = None
+    for diag in recent_qs.values_list("diagnostics", flat=True)[:12]:
+        if not isinstance(diag, dict):
+            continue
+        v2_media = diag.get("v2_media")
+        if isinstance(v2_media, dict):
+            for aid in v2_media.get("used_asset_ids") or []:
+                s = str(aid or "").strip()
+                if s:
+                    recent_asset_ids.add(s)
+        if last_used_track_id is None:
+            v2_audio = diag.get("v2_audio")
+            if isinstance(v2_audio, dict) and v2_audio.get("music_track_id"):
+                last_used_track_id = str(v2_audio["music_track_id"]).strip() or None
+
+    authorized_assets: list[dict] = []
+    media_qs = (
+        MediaAsset.objects.filter(
+            workspace=workspace,
+            asset_type__in=[MediaAsset.AssetType.IMAGE, MediaAsset.AssetType.VIDEO],
+        )
+        .exclude(storage_url="")
+        .order_by("-created_at")[:30]
+    )
+    for asset in media_qs:
+        info = asset.codec_info if isinstance(asset.codec_info, dict) else {}
+        rights_status = str(info.get("rights_status") or "").strip().lower()
+        allowed = bool(
+            info.get("commercial_use_allowed")
+            or rights_status in ("authorized", "licensed", "user_owned")
+        )
+        if not allowed:
+            continue
+        url = str(asset.storage_url or "").strip()
+        if not url.startswith("https://"):
+            continue
+        authorized_assets.append(
+            {
+                "id": f"workspace:{asset.id}",
+                "kind": "video" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image",
+                "url": url,
+                "width": asset.width or 1080,
+                "height": asset.height or (1920 if asset.asset_type == MediaAsset.AssetType.VIDEO else 1350),
+                "duration_seconds": asset.duration_seconds,
+                "title": str(info.get("title") or info.get("alt") or ""),
+                "keywords": info.get("keywords") or info.get("tags") or [],
+                "source": "workspace_authorized",
+                "license": str(info.get("license") or "workspace_authorized"),
+                "commercial_use_allowed": True,
+                "attribution": str(info.get("attribution") or workspace.name or "Workspace Media"),
+            }
+        )
+    return {
+        "recent_asset_ids": recent_asset_ids,
+        "last_used_track_id": last_used_track_id,
+        "workspace_authorized_assets": authorized_assets,
+    }
+
+
+def _merge_post_diagnostics_atomic(post, updates: dict) -> dict:
+    """Merge V2 metadata into OrganicContentPost.diagnostics without clobbering notifications or media_history."""
+    from django.db import transaction
+    from apps.automation.models import OrganicContentPost
+
+    with transaction.atomic():
+        locked = (
+            OrganicContentPost.objects.select_for_update()
+            .filter(pk=post.pk)
+            .first()
+        )
+        base = dict(locked.diagnostics) if (locked and isinstance(locked.diagnostics, dict)) else {}
+        if isinstance(post.diagnostics, dict):
+            # Preserve any existing notifications/media_history keys present in DB first.
+            merged = dict(post.diagnostics)
+            for k, v in base.items():
+                merged[k] = v
+        else:
+            merged = base
+        for key, value in updates.items():
+            merged[key] = value
+        if locked is not None:
+            locked.diagnostics = merged
+            locked.save(update_fields=["diagnostics", "updated_at"])
+        post.diagnostics = merged
+        return merged
+
+
 def _execute_organic_render_job(job, worker_id: str) -> dict:
-    """Render an independent OrganicContentPost (JPEG image/carousel or H.264/AAC Reel) and upload to Cloudinary."""
+    """Render an independent OrganicContentPost using Organic Content V2 and upload to Cloudinary."""
     import tempfile
     from pathlib import Path
     from apps.automation.models import OrganicContentConfig, OrganicContentPost
     from apps.automation.organic_planner import evaluate_organic_quality_gate
     from apps.media_pipeline.cloudinary_storage import upload_media_asset
-    from apps.media_pipeline.organic_renderer import (
-        render_organic_carousel_jpegs,
-        render_organic_reel_mp4,
-        render_organic_slide_jpeg,
+    from apps.media_pipeline.image_renderer import check_raqm_support
+    from apps.media_pipeline.organic_renderer_v2 import (
+        RENDERER_VERSION_V2,
+        render_organic_carousel_v2,
+        render_organic_reel_v2,
     )
 
     payload = job.payload or {}
@@ -1162,24 +1260,54 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     post.status = OrganicContentPost.Status.RENDERING
     post.save(update_fields=["status", "updated_at"])
 
+    v2_ctx = _collect_organic_v2_context(job.workspace, exclude_post_id=post.id)
+    slides_input = list(post.script_slides or [])
+    if not slides_input:
+        slides_input = [{"heading": post.topic_title, "body": post.hook, "voiceover_text": post.hook}]
+    style_id = payload.get("design_style") or (
+        slides_input[0].get("design_style") if isinstance(slides_input[0], dict) else None
+    )
+
     started = time.monotonic()
+    v2_quality: dict = {}
+    v2_media_diag: dict = {}
+    v2_audio_diag: dict = {}
+    renderer_version = RENDERER_VERSION_V2
+    urls: list[str] = []
+    media_format = "jpeg"
+    width, height = 1080, 1350
+    duration_seconds = None
+
     try:
-        with tempfile.TemporaryDirectory(prefix="organic_render_") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="organic_render_v2_") as tmp_dir:
             tmp = Path(tmp_dir)
-            urls: list[str] = []
-            media_format = "jpeg"
-            width, height = 1080, 1350
-            duration_seconds = None
 
             if post.content_format == OrganicContentPost.Format.REEL:
-                out_file = tmp / "organic_reel.mp4"
-                rendered = render_organic_reel_mp4(
-                    slides=list(post.script_slides or []),
+                out_file = tmp / "organic_reel_v2.mp4"
+                rendered = render_organic_reel_v2(
+                    slides=slides_input,
                     output_path=out_file,
                     category=post.category,
+                    topic_key=post.topic_key or "general",
+                    language=post.language or "en",
+                    style_id=style_id,
                     brand_name=brand_name,
                     instagram_handle=ig_handle,
+                    hook_text=post.hook or post.topic_title,
+                    cta_text=post.cta_text or "",
+                    workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
+                    recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    last_used_track_id=v2_ctx["last_used_track_id"],
                 )
+                v2_quality = dict(rendered.get("quality") or {})
+                v2_media_diag = dict(rendered.get("visuals") or {})
+                v2_audio_diag = {
+                    "tts": dict(rendered.get("tts") or {}),
+                    "mix": dict(rendered.get("audio_mix") or {}),
+                    "music_track_id": (rendered.get("audio_mix") or {}).get("music_track_id"),
+                }
+                renderer_version = str(rendered.get("renderer_version") or RENDERER_VERSION_V2)
+
                 uploaded = upload_media_asset(
                     rendered["path"],
                     resource_type="video",
@@ -1188,16 +1316,24 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                 urls = [uploaded["secure_url"]]
                 media_format = "mp4"
                 width, height = 1080, 1920
-                duration_seconds = rendered["duration_seconds"]
+                duration_seconds = rendered.get("duration_seconds")
             elif post.content_format == OrganicContentPost.Format.CAROUSEL:
-                rendered_list = render_organic_carousel_jpegs(
-                    slides=list(post.script_slides or []),
-                    output_dir=tmp / "slides",
+                rendered_car = render_organic_carousel_v2(
+                    slides=slides_input,
+                    output_dir=tmp / "slides_v2",
                     category=post.category,
+                    topic_key=post.topic_key or "general",
+                    language=post.language or "en",
+                    style_id=style_id,
                     brand_name=brand_name,
                     instagram_handle=ig_handle,
+                    workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
+                    recent_asset_ids=v2_ctx["recent_asset_ids"],
                 )
-                for item in rendered_list:
+                v2_quality = dict(rendered_car.get("quality") or {})
+                v2_media_diag = dict(rendered_car.get("visuals") or {})
+                renderer_version = str(rendered_car.get("renderer_version") or RENDERER_VERSION_V2)
+                for item in rendered_car.get("slides") or []:
                     uploaded = upload_media_asset(
                         item["path"],
                         resource_type="image",
@@ -1205,20 +1341,27 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     )
                     urls.append(uploaded["secure_url"])
             else:
-                slide0 = (post.script_slides or [{"heading": post.topic_title, "body": post.hook}])[0]
-                out_file = tmp / "organic_image.jpg"
-                rendered = render_organic_slide_jpeg(
-                    slide=slide0,
-                    output_path=out_file,
-                    size=(1080, 1350),
+                single_slide = slides_input[0]
+                rendered_img = render_organic_carousel_v2(
+                    slides=[single_slide],
+                    output_dir=tmp / "single_v2",
                     category=post.category,
+                    topic_key=post.topic_key or "general",
+                    language=post.language or "en",
+                    style_id=style_id,
                     brand_name=brand_name,
                     instagram_handle=ig_handle,
-                    slide_index=1,
-                    total_slides=1,
+                    workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
+                    recent_asset_ids=v2_ctx["recent_asset_ids"],
                 )
+                v2_quality = dict(rendered_img.get("quality") or {})
+                v2_media_diag = dict(rendered_img.get("visuals") or {})
+                renderer_version = str(rendered_img.get("renderer_version") or RENDERER_VERSION_V2)
+                first_slide = (rendered_img.get("slides") or [None])[0]
+                if not first_slide:
+                    raise RuntimeError("Organic V2 single image render produced no output.")
                 uploaded = upload_media_asset(
-                    rendered["path"],
+                    first_slide["path"],
                     resource_type="image",
                     folder="affiliatepilot/organic",
                 )
@@ -1235,6 +1378,17 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
             else OrganicContentPost.Status.PREVIEW
         )
         post.save(update_fields=["retry_count", "last_error", "status", "updated_at"])
+        _merge_post_diagnostics_atomic(
+            post,
+            {
+                "v2_renderer": {
+                    "version": renderer_version,
+                    "worker_id": worker_id,
+                    "last_failure": safe_err,
+                    "raqm_enabled": check_raqm_support(),
+                },
+            },
+        )
         raise
 
     post.media_urls = urls
@@ -1242,7 +1396,11 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     post.media_width = width
     post.media_height = height
     post.duration_seconds = duration_seconds
-    gate = evaluate_organic_quality_gate(post, require_media=True)
+    gate = evaluate_organic_quality_gate(
+        post,
+        require_media=True,
+        v2_validation=v2_quality,
+    )
     post.quality_passed = gate["passed"]
     post.quality_errors = gate["errors"]
     post.quality_score = gate["score"]
@@ -1264,13 +1422,41 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
         ]
     )
     elapsed = round(time.monotonic() - started, 2)
+    _merge_post_diagnostics_atomic(
+        post,
+        {
+            "v2_renderer": {
+                "version": renderer_version,
+                "worker_id": worker_id,
+                "style_id": style_id,
+                "regenerated": bool(payload.get("regenerate")),
+                "execution_seconds": elapsed,
+            },
+            "v2_media": {
+                "counts": v2_media_diag.get("counts") or {},
+                "attributions": v2_media_diag.get("attributions") or [],
+                "used_asset_ids": v2_media_diag.get("used_asset_ids") or [],
+                "provider_status": v2_media_diag.get("provider_status") or {},
+                "errors": v2_media_diag.get("errors") or [],
+            },
+            "v2_audio": v2_audio_diag,
+            "v2_quality": {
+                **v2_quality,
+                "gate_passed": gate["passed"],
+                "gate_score": gate["score"],
+                "gate_errors": gate["errors"],
+                "gate_warnings": gate.get("warnings") or [],
+            },
+        },
+    )
     return {
         "organic_post_id": str(post.id),
         "media_urls": urls,
         "media_format": media_format,
         "quality_passed": gate["passed"],
+        "quality_score": gate["score"],
         "duration_seconds": duration_seconds,
-        "renderer_version": "organic-v1",
+        "renderer_version": renderer_version,
         "execution_seconds": elapsed,
     }
 

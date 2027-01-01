@@ -219,6 +219,19 @@ FREE_GEMINI_DAILY_REQUEST_LIMIT = max(
 )
 FREE_QUOTA_PAUSE_PCT = max(50, min(98, int(os.environ.get("FREE_QUOTA_PAUSE_PCT", "85") or 85)))
 
+# Organic Content V2 (Official free-tier stock media + free/local TTS; ₹0 budget)
+PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
+PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+ORGANIC_VISUAL_MODE = os.environ.get("ORGANIC_VISUAL_MODE", "auto").strip().lower() or "auto"
+ORGANIC_RENDERER_VERSION = os.environ.get("ORGANIC_RENDERER_VERSION", "organic-v2").strip() or "organic-v2"
+ORGANIC_DEFAULT_TTS_EN = (
+    os.environ.get("ORGANIC_DEFAULT_TTS_EN", "en-IN-NeerjaNeural").strip() or "en-IN-NeerjaNeural"
+)
+ORGANIC_DEFAULT_TTS_TA = (
+    os.environ.get("ORGANIC_DEFAULT_TTS_TA", "ta-IN-PallaviNeural").strip() or "ta-IN-PallaviNeural"
+)
+TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "auto").strip().lower() or "auto"
+
 # Default daily publishing quotas (Asia/Kolkata)
 DEFAULT_MAX_IMAGES_PER_DAY = 6
 DEFAULT_MAX_REELS_PER_DAY = 2

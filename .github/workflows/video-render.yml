@@ -60,7 +60,7 @@ jobs:
             if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
               sudo apt-get install -y --no-install-recommends ffmpeg
             fi &&
-            sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core libharfbuzz0b libfribidi0 libraqm0 &&
+            sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-core fonts-dejavu-core libharfbuzz0b libfribidi0 libraqm0 espeak-ng &&
             sudo fc-cache -f
           '
           ffmpeg -version | head -n 1
@@ -90,7 +90,12 @@ jobs:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
-          TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'edge_tts' }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'auto' }}
+          ORGANIC_RENDERER_VERSION: "organic-v2"
+          STRICT_FREE_MODE: "true"
+          MONTHLY_PAID_API_BUDGET_INR: "0"
           DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,affilate-api-zoor.onrender.com"
           CORS_ALLOWED_ORIGINS: "https://affilate.syedmethappa0987.workers.dev"
           DRY_RUN: "true"

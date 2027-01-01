@@ -22,30 +22,252 @@ ORGANIC_CATEGORIES: tuple[str, ...] = (
 )
 
 HOOK_TEMPLATES_EN: tuple[str, ...] = (
-    "Stop scrolling — check this before your next purchase.",
-    "Most shoppers miss this simple rule.",
-    "Save this checklist before you buy anything online.",
-    "Quick 30-second guide that saves real money.",
-    "A small habit that makes everyday tech last longer.",
+    "Here is the quick check most buyers skip.",
+    "One tiny habit that saves you from an early replacement.",
+    "Before you tap buy, take 20 seconds to check this.",
+    "Why this everyday gadget stops working sooner than expected.",
+    "Three practical clues worth spotting right away.",
+    "A simple rule that keeps your setup dependable.",
+    "If you use this every day, this detail matters most.",
 )
 
 HOOK_TEMPLATES_TA: tuple[str, ...] = (
-    "அடுத்த முறை வாங்கும் முன் இதை கவனியுங்கள்!",
-    "பெரும்பாலானோர் செய்யும் இந்தத் தவறை தவிர்க்கவும்.",
-    "உடனே Save செய்து கொள்ளுங்கள் — பயனுள்ள தகவல்!",
-    "ஸ்மார்ட்டாக தேர்வு செய்ய 3 எளிய வழிகள்.",
-    "தினசரி பயன்படுத்தும் சாதனங்களை பாதுகாக்கும் வழி.",
+    "வாங்கும் முன் இந்த 20 விநாடி சரிபார்ப்பை பாருங்கள்!",
+    "பெரும்பாலானோர் கவனிக்காத ஒரு முக்கிய விஷயம்.",
+    "தினமும் பயன்படுத்தும் சாதனங்களில் இந்தத் தவறை தவிர்க்கவும்.",
+    "பணம் வீணாகாமல் இருக்க இந்த எளிய வழியை பின்பற்றுங்கள்.",
+    "உங்கள் சாதனம் நீண்ட நாள் உழைக்க இதுதான் சுலபமான வழி.",
+    "இதை தெரிந்து கொண்டால் அடுத்த தேர்வு இன்னும் எளிதாக இருக்கும்.",
 )
 
 CTA_TEMPLATES_EN: tuple[str, ...] = (
-    "Save this guide for your next purchase & follow ISMAA for daily smart-buying tips.",
-    "Share this with a friend who shops online & follow @ismaa_products24l7.",
-    "Bookmark this post so you never forget these checks. Follow ISMAA!",
+    "Save this checklist for the next time you compare options. More practical guides on @ismaa_products24l7.",
+    "Send this to someone planning an upgrade this week — follow ISMAA for everyday tech clarity.",
+    "Bookmark this so it is handy when you need it. Daily tips at @ismaa_products24l7.",
+    "Which check do you usually look at first? Keep this saved with ISMAA.",
 )
 
 CTA_TEMPLATES_TA: tuple[str, ...] = (
-    "இந்த பதிவை Save செய்து, நண்பர்களுக்கும் பகிருங்கள்! தினசரி தகவல்களுக்கு ISMAA-வை Follow செய்யுங்கள்.",
-    "பயனுள்ளதாக இருந்ததா? Save செய்யவும் & @ismaa_products24l7 பக்கத்தை Follow செய்யுங்கள்.",
+    "அடுத்த முறை வாங்கும்போது பயன்பட Save செய்யுங்கள். தினசரி வழிகாட்டுதலுக்கு @ismaa_products24l7.",
+    "உங்கள் நண்பர் யாராவது இதைத் தேடிக்கொண்டிருந்தால் பகிருங்கள் — ISMAA.",
+    "மறக்காமல் இருக்க Bookmark செய்து கொள்ளுங்கள். பயனுள்ள தகவல்களுக்கு ISMAA-வை பின்தொடருங்கள்.",
+)
+
+# 7 rotating editorial design styles (light + dark magazine variety — zero repetitive single card style)
+DESIGN_STYLES: tuple[dict[str, str], ...] = (
+    {"id": "obsidian_editorial", "bg": "#0B1120", "surface": "#131D33", "accent": "#38BDF8", "text": "#F8FAFC", "muted": "#CBD5E1", "mode": "dark"},
+    {"id": "warm_magazine", "bg": "#FAF7F2", "surface": "#FFFFFF", "accent": "#D97706", "text": "#1C1917", "muted": "#57534E", "mode": "light"},
+    {"id": "slate_clean", "bg": "#F1F5F9", "surface": "#FFFFFF", "accent": "#0F766E", "text": "#0F172A", "muted": "#475569", "mode": "light"},
+    {"id": "emerald_modern", "bg": "#071A16", "surface": "#0E2923", "accent": "#34D399", "text": "#F8FAFC", "muted": "#A7F3D0", "mode": "dark"},
+    {"id": "crimson_alert", "bg": "#1A0D12", "surface": "#2A151D", "accent": "#FB7185", "text": "#FFF1F2", "muted": "#FECDD3", "mode": "dark"},
+    {"id": "cobalt_minimal", "bg": "#EEF2FF", "surface": "#FFFFFF", "accent": "#4338CA", "text": "#1E1B4B", "muted": "#4338CA", "mode": "light"},
+    {"id": "amber_studio", "bg": "#16110A", "surface": "#241B10", "accent": "#FBBF24", "text": "#FFFBEB", "muted": "#FDE68A", "mode": "dark"},
+)
+
+CATEGORY_DEFAULT_STYLES: dict[str, tuple[str, ...]] = {
+    "smartphone_tips": ("obsidian_editorial", "slate_clean", "cobalt_minimal"),
+    "gadget_buying_guides": ("cobalt_minimal", "obsidian_editorial", "amber_studio"),
+    "home_kitchen_tips": ("warm_magazine", "emerald_modern", "slate_clean"),
+    "shopping_mistakes": ("crimson_alert", "warm_magazine", "obsidian_editorial"),
+    "money_saving_tips": ("emerald_modern", "warm_magazine", "slate_clean"),
+    "tech_facts": ("obsidian_editorial", "cobalt_minimal", "slate_clean"),
+    "product_selection_guides": ("slate_clean", "amber_studio", "cobalt_minimal"),
+    "tamil_english_education": ("amber_studio", "warm_magazine", "obsidian_editorial"),
+}
+
+# Scene-specific stock search keywords, diagram types, and comparison pairs per topic
+TOPIC_VISUAL_METADATA: dict[str, dict[str, Any]] = {
+    "phone_battery_care_basics": {
+        "diagram_type": "battery_curve",
+        "scene_keywords": [
+            ["smartphone charging cable desk", "modern smartphone battery"],
+            ["smartphone plugged in charging nightstand"],
+            ["overheated phone sunlight desk", "hands holding smartphone warm"],
+            ["adjusting smartphone screen brightness"],
+            ["usb charging adapter clean desk"],
+        ],
+        "comparison_pair": ("Letting charge hit 0% & hot overnight", "Keeping charge moderate & cool"),
+    },
+    "phone_storage_cleanup_guide": {
+        "diagram_type": "storage_bars",
+        "scene_keywords": [
+            ["person using smartphone storage desk"],
+            ["smartphone app icons screen closeup"],
+            ["scrolling photos on smartphone"],
+            ["headphones phone streaming music"],
+            ["cloud backup laptop smartphone desk"],
+        ],
+        "comparison_pair": ("Deleting priceless photos first", "Clearing cache, duplicates & backing up"),
+    },
+    "phone_privacy_permissions_check": {
+        "diagram_type": "checklist_grid",
+        "scene_keywords": [
+            ["smartphone security lock screen"],
+            ["person holding phone map street"],
+            ["smartphone camera lens macro"],
+            ["typing password laptop phone desk"],
+        ],
+        "comparison_pair": ("Leaving 'Always' access on every app", "Limiting location, mic & camera"),
+    },
+    "earbuds_buying_checklist": {
+        "diagram_type": "comparison_bars",
+        "scene_keywords": [
+            ["wireless earbuds case desk flatlay"],
+            ["person wearing wireless earbuds"],
+            ["making phone call earbuds outdoor"],
+            ["charging earbuds case closeup"],
+            ["minimal electronics box unboxing"],
+        ],
+        "comparison_pair": ("Buying on looks & hype alone", "Checking fit, call mic & warranty"),
+    },
+    "power_bank_selection_basics": {
+        "diagram_type": "checklist_grid",
+        "scene_keywords": [
+            ["portable power bank charging phone"],
+            ["travel backpack tech gadgets"],
+            ["usb cables ports closeup"],
+            ["smartphone battery travel cafe"],
+            ["organized everyday carry desk"],
+        ],
+        "comparison_pair": ("Heaviest uncertified pack", "Compact certified match for your bag"),
+    },
+    "mixer_grinder_care_tips": {
+        "diagram_type": "kitchen_flow",
+        "scene_keywords": [
+            ["kitchen blender appliance counter"],
+            ["pouring ingredients blender jar"],
+            ["clean modern home kitchen counter"],
+            ["drying kitchenware towel clean"],
+            ["wiping kitchen appliance cloth"],
+        ],
+        "comparison_pair": ("Overfilling jars nonstop", "Leaving headroom & short rests"),
+    },
+    "small_kitchen_organization": {
+        "diagram_type": "kitchen_flow",
+        "scene_keywords": [
+            ["organized minimalist kitchen counter"],
+            ["kitchen shelf glass jars pantry"],
+            ["wall rack kitchen utensils"],
+            ["labeled spice jars kitchen"],
+            ["bright clean evening kitchen"],
+        ],
+        "comparison_pair": ("Crowded countertop clutter", "Daily tools only + vertical storage"),
+    },
+    "avoid_impulse_checkout_mistakes": {
+        "diagram_type": "decision_flow",
+        "scene_keywords": [
+            ["online shopping smartphone couch"],
+            ["measuring tape desk home room"],
+            ["opening cardboard delivery box"],
+            ["comparing laptop shopping screen"],
+            ["neat unboxing desk cables"],
+        ],
+        "comparison_pair": ("Rushing flash countdown banners", "Measuring space & checking returns"),
+    },
+    "reading_reviews_smartly": {
+        "diagram_type": "review_bars",
+        "scene_keywords": [
+            ["person reading smartphone reviews cafe"],
+            ["hands typing laptop desk"],
+            ["magnifying glass notebook checklist"],
+            ["happy shopper inspecting item"],
+            ["modern calendar desk planner"],
+        ],
+        "comparison_pair": ("Trusting one-line hype praise", "Reading detailed recurring flaws"),
+    },
+    "wait_48_hours_rule": {
+        "diagram_type": "decision_flow",
+        "scene_keywords": [
+            ["minimalist notebook coffee desk"],
+            ["smartphone wishlist shopping home"],
+            ["calm morning coffee window"],
+            ["writing journal thoughts desk"],
+            ["clean organized desk drawer"],
+        ],
+        "comparison_pair": ("Late-night impulse checkout", "48-hour wishlist pause"),
+    },
+    "cost_per_use_thinking": {
+        "diagram_type": "comparison_bars",
+        "scene_keywords": [
+            ["budget planning notebook desk"],
+            ["everyday laptop coffee workspace"],
+            ["cleaning maintenance home tools"],
+            ["minimalist durable everyday objects"],
+            ["saving coins jar desk"],
+        ],
+        "comparison_pair": ("Cheapest fragile one-time buy", "Dependable tool used daily"),
+    },
+    "usb_c_cables_not_all_same": {
+        "diagram_type": "usbc_lanes",
+        "scene_keywords": [
+            ["usb c cable closeup laptop"],
+            ["plugging usb c connector macro"],
+            ["laptop charging smartphone desk"],
+            ["organized coiled tech cables"],
+            ["minimal tech accessories flatlay"],
+        ],
+        "comparison_pair": ("Assuming every plug performs alike", "Matching cable rating & labeling"),
+    },
+    "wifi_router_placement_fact": {
+        "diagram_type": "wifi_waves",
+        "scene_keywords": [
+            ["wifi router modern living room"],
+            ["bookshelf high router home"],
+            ["modern home interior concrete wall"],
+            ["bright apartment center room"],
+            ["laptop working smoothly living room"],
+        ],
+        "comparison_pair": ("Hidden inside a closed cabinet", "Elevated, central & open airflow"),
+    },
+    "three_step_product_selection": {
+        "diagram_type": "decision_flow",
+        "scene_keywords": [
+            ["checklist notebook workspace desk"],
+            ["writing notes pen paper desk"],
+            ["comparing notebooks laptop table"],
+            ["organized electronics care box"],
+        ],
+        "comparison_pair": ("Endless browsing without a plan", "3-step need, must-have & support check"),
+    },
+    "warranty_terms_selection_guide": {
+        "diagram_type": "checklist_grid",
+        "scene_keywords": [
+            ["electronics warranty document desk"],
+            ["repair technician workspace"],
+            ["home appliance modern living room"],
+            ["smartphone water droplet caution"],
+            ["scanning receipt smartphone desk"],
+        ],
+        "comparison_pair": ("Throwing away bills & skipping terms", "Checking service type & digital invoice"),
+    },
+    "bilingual_ip_rating_explained": {
+        "diagram_type": "ip_matrix",
+        "scene_keywords": [
+            ["smartphone water droplets closeup"],
+            ["dust particles light macro tech"],
+            ["rain splash umbrella phone"],
+            ["wiping smartphone dry towel"],
+        ],
+        "comparison_pair": ("Assuming splash = underwater safe", "Checking both dust & water digits"),
+    },
+    "bilingual_fast_charging_myth": {
+        "diagram_type": "battery_curve",
+        "scene_keywords": [
+            ["fast charging smartphone desk"],
+            ["power adapter outlet wall clean"],
+            ["inspecting charging cable hands"],
+            ["nightstand open airflow phone"],
+        ],
+        "comparison_pair": ("Charging buried under a pillow", "Certified adapter & open airflow"),
+    },
+}
+
+CAROUSEL_CONTENT_LAYOUTS: tuple[str, ...] = (
+    "full_photo_tip",
+    "split_editorial",
+    "comparison_card",
+    "diagram_visual",
+    "checklist_card",
 )
 
 # Original educational topic catalog — strictly fact-safe, zero invented prices/discounts/specs.
@@ -468,9 +690,16 @@ def build_organic_post_draft(
     clean_handle = (instagram_handle or "ismaa_products24l7").lstrip("@")
     clean_brand = (brand_name or "ISMAA").strip()
 
+    vis_meta = TOPIC_VISUAL_METADATA.get(chosen["topic_key"], {})
+    diagram_type = str(vis_meta.get("diagram_type") or "checklist_grid")
+    scene_kw_list = list(vis_meta.get("scene_keywords") or [])
+    comp_pair = vis_meta.get("comparison_pair") or ("Common mistake", "Smarter habit")
+    style_ids = CATEGORY_DEFAULT_STYLES.get(chosen["category"], ("obsidian_editorial", "warm_magazine", "slate_clean"))
+    design_style_id = style_ids[variation_index % len(style_ids)]
+
     if lang == "ta":
         hook = HOOK_TEMPLATES_TA[variation_index % len(HOOK_TEMPLATES_TA)]
-        cta = CTA_TEMPLATES_TA[variation_index % len(CTA_TEMPLATES_TA)]
+        cta = CTA_TEMPLATES_TA[variation_index % len(CTA_TEMPLATES_TA)].replace("ISMAA", clean_brand).replace("ismaa_products24l7", clean_handle)
         display_title = chosen["title_ta"]
         raw_slides = [
             {"heading": h, "body": b, "subtitle_en": chosen["slides_en"][i][0] if i < len(chosen["slides_en"]) else ""}
@@ -497,23 +726,58 @@ def build_organic_post_draft(
             for i, (h, b) in enumerate(chosen["slides_en"])
         ]
 
+    # Attach scene-specific keywords, varied carousel layouts, and natural voiceover lines
+    enriched_tips: list[dict[str, Any]] = []
+    for idx, s in enumerate(raw_slides):
+        kw = scene_kw_list[min(idx + 1, len(scene_kw_list) - 1)] if scene_kw_list else [chosen["category"].replace("_", " ")]
+        layout = CAROUSEL_CONTENT_LAYOUTS[(idx + variation_index) % len(CAROUSEL_CONTENT_LAYOUTS)]
+        # Guarantee at least one diagram slide and one comparison slide in every multi-tip carousel
+        if len(raw_slides) >= 3 and idx == 1:
+            layout = "comparison_card"
+        elif len(raw_slides) >= 3 and idx == len(raw_slides) - 1:
+            layout = "diagram_visual"
+        voice_line = f"{s['heading']}. {s['body']}".strip()
+        enriched_tips.append({
+            "kind": "tip",
+            **s,
+            "layout": layout,
+            "diagram_type": diagram_type,
+            "comparison_avoid": comp_pair[0],
+            "comparison_do": comp_pair[1],
+            "scene_keywords": list(kw),
+            "voiceover_text": voice_line,
+            "design_style": design_style_id,
+        })
+
+    cover_kws = scene_kw_list[0] if scene_kw_list else [chosen["category"].replace("_", " ")]
+    cta_kws = scene_kw_list[-1] if scene_kw_list else [chosen["category"].replace("_", " ")]
+
     if fmt == "image":
-        slides = raw_slides[:3]
+        slides = enriched_tips[:3]
     else:
-        # Carousel (cover + content + CTA) or Reel (hook + points + CTA)
         cover_slide = {
             "kind": "cover",
             "heading": display_title,
             "body": hook,
             "subtitle_ta": chosen["title_ta"] if lang != "ta" else "",
+            "layout": "cover_hero_photo",
+            "diagram_type": diagram_type,
+            "scene_keywords": list(cover_kws),
+            "voiceover_text": f"{hook} {display_title}.",
+            "design_style": design_style_id,
         }
         cta_slide = {
             "kind": "cta",
             "heading": f"Follow {clean_brand}",
             "body": cta,
             "subtitle_ta": f"@{clean_handle}",
+            "layout": "summary_cta",
+            "diagram_type": diagram_type,
+            "scene_keywords": list(cta_kws),
+            "voiceover_text": cta,
+            "design_style": design_style_id,
         }
-        slides = [cover_slide] + [{"kind": "tip", **s} for s in raw_slides] + [cta_slide]
+        slides = [cover_slide] + enriched_tips + [cta_slide]
 
     bullet_lines = [
         f"• {s['heading']}: {s['body']}"
@@ -556,6 +820,7 @@ def build_organic_post_draft(
         "category": chosen["category"],
         "language": lang,
         "content_format": fmt,
+        "design_style": design_style_id,
         "hook": hook[:240],
         "script_slides": slides,
         "caption": caption,
@@ -576,8 +841,13 @@ def evaluate_organic_quality_gate(
     *,
     recent_captions: list[str] | None = None,
     require_media: bool = False,
+    v2_validation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate original organic content against truthfulness, Tamil script, duplicate, and format rules."""
+    """Validate original organic content against truthfulness, Tamil script, duplicate, media, and V2 quality rules.
+
+    Never awards an automatic 100/100 placeholder score when media has not been rendered/verified
+    or when visual/audio/variety warnings exist.
+    """
 
     def _get(name: str, default: Any = None) -> Any:
         if isinstance(post_or_data, dict):
@@ -586,7 +856,7 @@ def evaluate_organic_quality_gate(
 
     errors: list[str] = []
     warnings: list[str] = []
-    score = 100
+    score = 100 if (require_media and v2_validation) else 88
 
     hook = str(_get("hook") or "").strip()
     caption = str(_get("caption") or "").strip()
@@ -640,6 +910,7 @@ def evaluate_organic_quality_gate(
                 break
             if sim >= 0.72:
                 warnings.append(f"Moderate caption similarity ({sim:.0%}) with recent post.")
+                score -= 5
 
     if require_media:
         media_urls = list(_get("media_urls") or [])
@@ -664,10 +935,26 @@ def evaluate_organic_quality_gate(
                 errors.append(f"Instagram feed {fmt} dimensions must be 1080x1350 (got {width}x{height}).")
                 score -= 20
 
+    # Fold real FFmpeg/ffprobe/visual/audio quality metrics when supplied
+    if isinstance(v2_validation, dict):
+        for err in v2_validation.get("errors") or []:
+            if err not in errors:
+                errors.append(str(err))
+        for warn in v2_validation.get("warnings") or []:
+            if warn not in warnings:
+                warnings.append(str(warn))
+        v2_score = v2_validation.get("score")
+        if isinstance(v2_score, (int, float)):
+            score = min(score, int(round(v2_score)))
+
+    if warnings and score >= 100:
+        score = 94
+
     score = max(0, min(100, score))
     return {
-        "passed": len(errors) == 0,
+        "passed": len(errors) == 0 and (score >= 60 if v2_validation else True),
         "score": score,
         "errors": errors,
         "warnings": warnings,
+        **({"breakdown": v2_validation.get("breakdown")} if isinstance(v2_validation, dict) and v2_validation.get("breakdown") else {}),
     }

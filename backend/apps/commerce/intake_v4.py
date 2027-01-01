@@ -3887,6 +3887,35 @@ def handle_telegram_v4_command(
             ),
         }
 
+    if cmd == "/regenerate":
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        if len(tokens) < 2:
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /regenerate <organic-post-id-prefix>"}
+        from apps.automation.organic_service import regenerate_organic_post
+
+        res = regenerate_organic_post(workspace, tokens[1], actor=actor_user)
+        if not res.get("ok"):
+            return {
+                "handled": True,
+                "ok": False,
+                "command": cmd,
+                "reply": f"Regenerate failed for {tokens[1]}: {res.get('error', 'unknown error')}",
+            }
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "post_id": res["post_id"],
+            "render_job_id": res["render_job_id"],
+            "reply": (
+                f"Organic V2 regeneration queued for {res['short_id']} (#{res['regeneration_count']})\n"
+                f"Style: {res['design_style']} | Archived versions: {res['archived_versions']}\n"
+                f"Job ID: {res['render_job_id']}\n"
+                "Previous media & records are preserved. A fresh downloadable preview will arrive after rendering."
+            ),
+        }
+
     if cmd == "/notifications_off":
         if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
             return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}

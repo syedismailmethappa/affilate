@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -19,7 +20,11 @@ from django.utils import timezone
 
 from apps.accounts.models import AuditLog, BrandKit, Workspace
 from apps.analytics.models import Notification
-from apps.analytics.services import send_workspace_telegram_message
+from apps.analytics.services import (
+    send_workspace_telegram_media_group,
+    send_workspace_telegram_message,
+    send_workspace_telegram_video,
+)
 from .models import (
     AutomationJob,
     OrganicContentConfig,
@@ -28,6 +33,8 @@ from .models import (
     _default_organic_schedule_slots,
 )
 from .organic_planner import (
+    CAROUSEL_CONTENT_LAYOUTS,
+    DESIGN_STYLES,
     build_organic_post_draft,
     evaluate_organic_quality_gate,
     select_next_organic_topic,
@@ -372,6 +379,8 @@ def _send_organic_notification_once(
     legacy_diag_keys: tuple[str, ...] = (),
     legacy_title_markers: tuple[str, ...] = (),
     legacy_exact_title: str = "",
+    media_urls: list[str] | None = None,
+    media_format: str = "",
 ) -> dict[str, Any]:
     """Atomically claim a notification slot and send Telegram at most once across workers & restarts."""
     safe_event = str(event_type or "generic")[:48]
@@ -443,7 +452,14 @@ def _send_organic_notification_once(
             _mark_organic_notification_sent(organic_post, safe_event)
         return {"claimed": True, "delivered": False, "suppressed": True, "reason": "notifications_muted"}
 
-    delivered = _notify_organic_event(workspace, safe_title, message, severity=severity)
+    delivered = _notify_organic_event(
+        workspace,
+        safe_title,
+        message,
+        severity=severity,
+        media_urls=media_urls,
+        media_format=media_format,
+    )
     ledger.delivered_telegram = delivered
     ledger.save(update_fields=["delivered_telegram", "updated_at"])
     if organic_post is not None:
@@ -452,7 +468,7 @@ def _send_organic_notification_once(
 
 
 def _send_combined_preview_notification(workspace: Workspace, post: OrganicContentPost) -> dict[str, Any]:
-    """Emit a single combined Render Completed + Preview notification per post and render generation."""
+    """Emit a single combined Render Completed + downloadable Preview notification per post and render generation."""
     if not post.media_urls:
         return {"claimed": False, "delivered": False, "suppressed": True, "reason": "no_media"}
     render_gen = _organic_render_generation(post)
@@ -462,21 +478,39 @@ def _send_combined_preview_notification(workspace: Workspace, post: OrganicConte
         if post.is_dry_run
         else "Ready for scheduled live publishing."
     )
+    diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    v2_audio = diag.get("v2_audio") if isinstance(diag.get("v2_audio"), dict) else {}
+    v2_media = diag.get("v2_media") if isinstance(diag.get("v2_media"), dict) else {}
+    score_line = f"Quality: {post.quality_score}/100"
+    if post.content_format == OrganicContentPost.Format.REEL and post.duration_seconds:
+        score_line += f" | {post.duration_seconds:.1f}s"
+    tts_info = v2_audio.get("tts") if isinstance(v2_audio.get("tts"), dict) else {}
+    if tts_info.get("provider"):
+        score_line += f" | Voice: {tts_info.get('provider')}"
+    counts = v2_media.get("counts") if isinstance(v2_media.get("counts"), dict) else {}
+    if counts:
+        stock_n = int(counts.get("stock", 0)) + int(counts.get("workspace", 0))
+        score_line += f" | Visuals: {stock_n} real, {int(counts.get('illustration', 0))} illust."
+
     return _send_organic_notification_once(
         workspace,
         event_type="render_completed_preview",
         dedupe_key=f"organic:{workspace.id}:{post.id}:render_completed_preview:{render_gen}",
         title=f"Organic {post.content_format.title()} Ready (Preview)",
         message=(
-            f"{post.topic_title} ({post.language.upper()})\n"
+            f"{post.topic_title} ({post.language.upper()}) [{str(post.id)[:8]}]\n"
+            f"{score_line}\n"
             f"{mode_line}\n"
-            f"Preview: {preview_url}"
+            f"Download: {preview_url}\n"
+            f"Regenerate: /regenerate {str(post.id)[:8]}"
         ),
         severity="success",
         organic_post=post,
         render_generation=render_gen,
         legacy_diag_keys=("render_completed", "dry_run_ready", "render_completed_preview"),
         legacy_title_markers=("Render Completed", "Ready (DRY_RUN)", "Ready (Preview)"),
+        media_urls=[str(u) for u in (post.media_urls or []) if str(u).strip()],
+        media_format=str(post.media_format or ""),
     )
 
 
@@ -826,10 +860,25 @@ def _emit_pending_organic_render_notifications(workspace: Workspace) -> int:
     return sent
 
 
-def _notify_organic_event(workspace: Workspace, title: str, message: str, severity: str = "info") -> bool:
+def _notify_organic_event(
+    workspace: Workspace,
+    title: str,
+    message: str,
+    severity: str = "info",
+    *,
+    media_urls: list[str] | None = None,
+    media_format: str = "",
+) -> bool:
     delivered = False
+    full_text = f"{title}\n{message}"
+    valid_urls = [str(u).strip() for u in (media_urls or []) if str(u).strip().startswith("https://")]
     try:
-        delivered = bool(send_workspace_telegram_message(workspace, f"{title}\n{message}"))
+        if valid_urls and media_format.lower() == "mp4":
+            delivered = bool(send_workspace_telegram_video(workspace, valid_urls[0], full_text))
+        elif valid_urls and media_format.lower() in ("jpg", "jpeg", "png"):
+            delivered = bool(send_workspace_telegram_media_group(workspace, valid_urls, full_text))
+        else:
+            delivered = bool(send_workspace_telegram_message(workspace, full_text))
     except Exception:
         delivered = False
     Notification.objects.create(
@@ -1026,6 +1075,116 @@ def retry_organic_post(workspace: Workspace, id_or_prefix: str) -> dict[str, Any
     post.save(update_fields=["status", "last_error", "updated_at"])
     pub_res = publish_organic_post_to_instagram(post)
     return {"ok": bool(pub_res.get("ok")), "action": "retry_publish", "post_id": str(post.id), **pub_res}
+
+
+def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=None) -> dict[str, Any]:
+    """Queue a fresh Organic Content V2 render with rotated style/layout while archiving previous media & history."""
+    token = (id_or_prefix or "").strip().lower()
+    if not token:
+        return {"ok": False, "error": "Provide a post ID or prefix."}
+    matches = [
+        p
+        for p in OrganicContentPost.objects.filter(workspace=workspace).order_by("-created_at")[:120]
+        if str(p.id).lower().startswith(token)
+    ]
+    if not matches:
+        return {"ok": False, "error": f"No organic post found matching '{id_or_prefix}'."}
+
+    post = matches[0]
+    if post.status == OrganicContentPost.Status.PUBLISHED and post.platform_post_id:
+        return {"ok": False, "error": "Cannot regenerate a post that is already live-published to Instagram."}
+
+    with transaction.atomic():
+        locked = OrganicContentPost.objects.select_for_update().get(pk=post.pk)
+        diag = dict(locked.diagnostics) if isinstance(locked.diagnostics, dict) else {}
+        history = list(diag.get("media_history") or [])
+        if locked.media_urls:
+            history.append(
+                {
+                    "archived_at": timezone.now().isoformat(),
+                    "media_urls": list(locked.media_urls),
+                    "media_format": locked.media_format,
+                    "duration_seconds": locked.duration_seconds,
+                    "quality_score": locked.quality_score,
+                    "quality_passed": locked.quality_passed,
+                    "v2_renderer": diag.get("v2_renderer") or {},
+                    "v2_media": diag.get("v2_media") or {},
+                    "v2_audio": diag.get("v2_audio") or {},
+                    "v2_quality": diag.get("v2_quality") or {},
+                }
+            )
+        diag["media_history"] = history[-10:]
+        regen_count = int(diag.get("regeneration_count") or 0) + 1
+        diag["regeneration_count"] = regen_count
+
+        # Rotate editorial design style and slide layouts for a genuinely refreshed visual preview.
+        style_ids = [s["id"] for s in DESIGN_STYLES]
+        prev_style = None
+        slides = [dict(s) for s in (locked.script_slides or []) if isinstance(s, dict)]
+        if slides and slides[0].get("design_style"):
+            prev_style = slides[0]["design_style"]
+        if prev_style in style_ids:
+            next_style = style_ids[(style_ids.index(prev_style) + 1) % len(style_ids)]
+        else:
+            next_style = style_ids[regen_count % len(style_ids)]
+
+        if slides:
+            total = len(slides)
+            for idx, s in enumerate(slides):
+                s["design_style"] = next_style
+                if locked.content_format == OrganicContentPost.Format.CAROUSEL and 0 < idx < total - 1:
+                    s["layout"] = CAROUSEL_CONTENT_LAYOUTS[(idx + regen_count) % len(CAROUSEL_CONTENT_LAYOUTS)]
+            locked.script_slides = slides
+
+        locked.diagnostics = diag
+        locked.status = OrganicContentPost.Status.PREVIEW
+        locked.last_error = ""
+        locked.retry_count = 0
+        locked.save(
+            update_fields=["script_slides", "diagnostics", "status", "last_error", "retry_count", "updated_at"]
+        )
+
+    job_type = (
+        AutomationJob.JobType.RENDER_VIDEO
+        if locked.content_format == OrganicContentPost.Format.REEL
+        else AutomationJob.JobType.RENDER_IMAGE
+    )
+    job, _ = enqueue_job(
+        workspace=workspace,
+        job_type=job_type,
+        idempotency_key=f"organic_regen:{locked.id}:{uuid4().hex[:8]}",
+        payload={
+            "mode": "organic",
+            "organic_post_id": str(locked.id),
+            "content_format": locked.content_format,
+            "language": locked.language,
+            "category": locked.category,
+            "design_style": next_style,
+            "renderer_version": "organic-v2",
+            "regenerate": True,
+            "regeneration_count": regen_count,
+        },
+        max_retries=3,
+    )
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor if actor is not None and getattr(actor, "is_authenticated", False) else None,
+        action="automation.organic.regenerated",
+        resource_type="OrganicContentPost",
+        resource_id=str(locked.id),
+        summary=f"Queued V2 regeneration #{regen_count} (style={next_style}) preserving {len(history)} archived media version(s).",
+        metadata={"job_id": str(job.id), "design_style": next_style, "archived_versions": len(history)},
+    )
+    return {
+        "ok": True,
+        "post_id": str(locked.id),
+        "short_id": str(locked.id)[:8],
+        "render_job_id": str(job.id),
+        "design_style": next_style,
+        "regeneration_count": regen_count,
+        "archived_versions": len(history),
+        "renderer_version": "organic-v2",
+    }
 
 
 def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:

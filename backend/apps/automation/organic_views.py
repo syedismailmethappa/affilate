@@ -14,6 +14,7 @@ from .organic_service import (
     get_organic_analytics,
     get_organic_queue,
     get_organic_status_summary,
+    regenerate_organic_post,
     retry_organic_post,
     run_organic_autopilot_tick,
     serialize_organic_post,
@@ -175,3 +176,18 @@ class OrganicPostSkipView(APIView):
         post.status = OrganicContentPost.Status.SKIPPED
         post.save(update_fields=["status", "updated_at"])
         return Response({"ok": True, "post": serialize_organic_post(post)})
+
+
+class OrganicPostRegenerateView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, post_id: str):
+        ws, _, err = _resolve_workspace(request, min_role="editor")
+        if err:
+            return err
+        res = regenerate_organic_post(ws, str(post_id), actor=request.user)
+        if not res.get("ok"):
+            err_msg = str(res.get("error", "")).lower()
+            code = status.HTTP_404_NOT_FOUND if "not found" in err_msg else status.HTTP_400_BAD_REQUEST
+            return Response(res, status=code)
+        return Response(res, status=status.HTTP_202_ACCEPTED)

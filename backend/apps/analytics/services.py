@@ -195,6 +195,104 @@ def send_workspace_telegram_message(workspace, text: str) -> bool:
     return resp.status_code == 200
 
 
+def _get_workspace_telegram_target(workspace) -> tuple[str, str] | None:
+    """Resolve enabled Telegram (bot_token, chat_id) scoped strictly to workspace."""
+    channel = (
+        NotificationChannel.objects.filter(
+            workspace=workspace,
+            channel_type=NotificationChannel.ChannelType.TELEGRAM,
+            is_enabled=True,
+        )
+        .order_by("-updated_at")
+        .first()
+    )
+    if not channel:
+        return None
+    token = channel.get_token() if channel.encrypted_token else settings.TELEGRAM_BOT_TOKEN
+    chat_id = (channel.destination_id or "").strip()
+    if not token or not chat_id:
+        return None
+    return token, chat_id
+
+
+def _sanitize_telegram_text(workspace, text: str, token: str, *, max_length: int = 1000) -> str:
+    from apps.core.security import sanitize_error_message
+
+    cleaned_text = (text or "").replace(token, "[REDACTED]")
+    safe_text = sanitize_error_message(cleaned_text, max_length=max_length)
+    return f"[{workspace.name}]\n{safe_text}"
+
+
+def send_workspace_telegram_video(workspace, video_url: str, caption: str) -> bool:
+    """Send a downloadable/streamable MP4 preview via Telegram sendVideo, falling back to text link."""
+    url = str(video_url or "").strip()
+    if not url.startswith("https://"):
+        return send_workspace_telegram_message(workspace, caption)
+    target = _get_workspace_telegram_target(workspace)
+    if not target:
+        return False
+    token, chat_id = target
+    safe_caption = _sanitize_telegram_text(workspace, caption, token, max_length=950)
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendVideo",
+            json={
+                "chat_id": chat_id,
+                "video": url,
+                "caption": safe_caption,
+                "supports_streaming": True,
+            },
+            timeout=25,
+        )
+        if resp.status_code == 200:
+            return True
+    except Exception:
+        pass
+    return send_workspace_telegram_message(workspace, caption)
+
+
+def send_workspace_telegram_media_group(workspace, photo_urls: list[str], caption: str) -> bool:
+    """Send 1-10 HTTPS carousel/image previews via Telegram sendPhoto/sendMediaGroup with text fallback."""
+    valid_urls = [str(u).strip() for u in (photo_urls or []) if str(u).strip().startswith("https://")][:10]
+    if not valid_urls:
+        return send_workspace_telegram_message(workspace, caption)
+    target = _get_workspace_telegram_target(workspace)
+    if not target:
+        return False
+    token, chat_id = target
+    safe_caption = _sanitize_telegram_text(workspace, caption, token, max_length=950)
+    try:
+        if len(valid_urls) == 1:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendPhoto",
+                json={
+                    "chat_id": chat_id,
+                    "photo": valid_urls[0],
+                    "caption": safe_caption,
+                },
+                timeout=25,
+            )
+            if resp.status_code == 200:
+                return True
+        else:
+            media = []
+            for idx, url in enumerate(valid_urls):
+                item: dict[str, Any] = {"type": "photo", "media": url}
+                if idx == 0:
+                    item["caption"] = safe_caption
+                media.append(item)
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMediaGroup",
+                json={"chat_id": chat_id, "media": media},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                return True
+    except Exception:
+        pass
+    return send_workspace_telegram_message(workspace, caption)
+
+
 def send_workspace_telegram_test(workspace) -> dict[str, Any]:
     """Send a harmless workspace-isolated connectivity test message via Telegram Bot API."""
     from apps.core.security import sanitize_error_message
