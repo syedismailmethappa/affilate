@@ -52,7 +52,7 @@ from apps.commerce.discovery_v2 import (
     normalize_url_for_dedup,
     verify_media_identity_and_quality,
 )
-from apps.commerce.models import AffiliateLink, AffiliateNetwork, Product, ProductMedia
+from apps.commerce.models import AffiliateAccount, AffiliateLink, AffiliateNetwork, Product, ProductMedia
 from apps.content.models import ContentDraft, MediaAsset, VideoProject
 from apps.core.security import sanitize_error_message, validate_safe_external_url
 from apps.media_pipeline.background_engine import select_background_preset
@@ -1111,7 +1111,6 @@ def intake_affiliate_link_v4(
             )
             
             # Ensure workspace AffiliateAccount exists for Amazon
-            from apps.commerce.models import AffiliateAccount
             aff_account = AffiliateAccount.objects.filter(workspace=workspace, network=network).order_by("-last_verified_at").first()
             if not aff_account and net_slug == "amazon":
                 aff_account = AffiliateAccount.objects.create(
@@ -1135,8 +1134,8 @@ def intake_affiliate_link_v4(
                 current_price=price_dec if price_dec > 0 else Decimal("999.00"),
                 source_url=safe_source_url[:600],
                 affiliate_url=original_affiliate_url[:1000],
-                status=Product.Status.APPROVED if asin else Product.Status.DRAFT,
-                verified_at=timezone.now() if asin else None,
+                status=Product.Status.DRAFT,
+                verified_at=None,
                 availability=Product.Availability.IN_STOCK if asin else Product.Availability.UNKNOWN,
                 is_preview_fixture=False,
             )
@@ -1209,9 +1208,6 @@ def intake_affiliate_link_v4(
             if asin and not product.verified_at:
                 product.verified_at = timezone.now()
                 update_fields.append("verified_at")
-            if product.status == Product.Status.DRAFT and product.verified_at and product.account_id:
-                product.status = Product.Status.APPROVED
-                update_fields.append("status")
 
             product.save(update_fields=list(dict.fromkeys(update_fields)))
             created_draft = False
