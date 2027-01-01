@@ -12,6 +12,7 @@ Strict safeguards:
 from __future__ import annotations
 
 import hmac
+import json
 import re
 import struct
 import tempfile
@@ -1120,21 +1121,26 @@ def intake_affiliate_link_v4(
             )
             display_desc = cleaned_specs or ""
             
-            # Ensure workspace AffiliateAccount exists for Amazon using exact extracted tracking tag
+            # Ensure workspace AffiliateAccount exists for Amazon without falsely marking live API CONNECTED
+            # or assigning numeric Cuelinks publisher IDs to Amazon accounts.
+            safe_amazon_tag = (
+                extracted_tag
+                if extracted_tag and not extracted_tag.isdigit()
+                else ""
+            )
             aff_account = AffiliateAccount.objects.filter(workspace=workspace, network=network).order_by("-last_verified_at").first()
             if not aff_account and net_slug == "amazon":
                 aff_account = AffiliateAccount.objects.create(
                     workspace=workspace,
                     network=network,
                     account_label="Default Amazon Account",
-                    partner_tag=extracted_tag or "",
-                    status=AffiliateAccount.Status.CONNECTED if extracted_tag else AffiliateAccount.Status.NOT_CONFIGURED,
-                    last_verified_at=timezone.now() if extracted_tag else None,
+                    partner_tag=safe_amazon_tag,
+                    status=AffiliateAccount.Status.PENDING_VERIFICATION if safe_amazon_tag else AffiliateAccount.Status.NOT_CONFIGURED,
+                    last_verified_at=None,
                 )
-            elif aff_account and extracted_tag and aff_account.partner_tag != extracted_tag:
-                aff_account.partner_tag = extracted_tag
-                aff_account.status = AffiliateAccount.Status.CONNECTED
-                aff_account.save(update_fields=["partner_tag", "status", "updated_at"])
+            elif aff_account and safe_amazon_tag and net_slug == "amazon" and not aff_account.partner_tag:
+                aff_account.partner_tag = safe_amazon_tag
+                aff_account.save(update_fields=["partner_tag", "updated_at"])
 
             product = Product.objects.create(
                 workspace=workspace,
@@ -1198,20 +1204,24 @@ def intake_affiliate_link_v4(
                 reprocessed_unverified = True
             
             extracted_tag = _extract_tag_from_url(original_affiliate_url)
+            safe_amazon_tag = (
+                extracted_tag
+                if extracted_tag and not extracted_tag.isdigit()
+                else ""
+            )
             aff_account = AffiliateAccount.objects.filter(workspace=workspace, network=network).order_by("-last_verified_at").first()
             if not aff_account and net_slug == "amazon":
                 aff_account = AffiliateAccount.objects.create(
                     workspace=workspace,
                     network=network,
                     account_label="Default Amazon Account",
-                    partner_tag=extracted_tag or "",
-                    status=AffiliateAccount.Status.CONNECTED if extracted_tag else AffiliateAccount.Status.NOT_CONFIGURED,
-                    last_verified_at=timezone.now() if extracted_tag else None,
+                    partner_tag=safe_amazon_tag,
+                    status=AffiliateAccount.Status.PENDING_VERIFICATION if safe_amazon_tag else AffiliateAccount.Status.NOT_CONFIGURED,
+                    last_verified_at=None,
                 )
-            elif aff_account and extracted_tag and aff_account.partner_tag != extracted_tag:
-                aff_account.partner_tag = extracted_tag
-                aff_account.status = AffiliateAccount.Status.CONNECTED
-                aff_account.save(update_fields=["partner_tag", "status", "updated_at"])
+            elif aff_account and safe_amazon_tag and net_slug == "amazon" and not aff_account.partner_tag:
+                aff_account.partner_tag = safe_amazon_tag
+                aff_account.save(update_fields=["partner_tag", "updated_at"])
 
             if aff_account and not product.account_id:
                 product.account = aff_account
@@ -2249,6 +2259,215 @@ def _format_telegram_v6_skip_reply(
     return f"{header}\nAutopilot V6 Skipped [Stage: {stage_label}]: {v6.get('reason')}{next_action}"
 
 
+def _is_amazon_host_url(raw_url: str) -> bool:
+    host = (urlparse((raw_url or "").strip()).hostname or "").lower()
+    return any(
+        host == d or host.endswith(f".{d}")
+        for d in ("amazon.in", "amazon.com", "amzn.to", "amzn.in", "a.co", "link.amazon.com", "link.amazon")
+    )
+
+
+def intake_merchant_via_cuelinks_v4(
+    workspace: Workspace,
+    raw_url: str,
+    *,
+    title: str = "",
+    actor: User | None = None,
+    source: str = "telegram_bare_url",
+    resolve_dns: bool = True,
+) -> dict[str, Any]:
+    """Detect merchant -> check eligible Cuelinks campaign -> convert link -> save DRAFT pending enrichment.
+
+    Never fabricates product titles, prices, specs, warranties, or stock/Unsplash images.
+    """
+    from apps.automation.free_tier import check_connector_operation_free_mode
+    from .connectors.cuelinks import CuelinksApiClient, CuelinksConfig
+    from .connectors.registry import get_connector
+
+    try:
+        safe_url = _enforce_https_safe_url(raw_url, resolve_dns=resolve_dns)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "detail_status": "invalid_url",
+            "error": str(exc),
+            "reply": f"Blocked unsafe or invalid URL: {exc}",
+        }
+
+    domain = (urlparse(safe_url).hostname or "").lower().removeprefix("www.")
+    cuelinks_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={
+            "name": "Cuelinks",
+            "region": "India",
+            "supports_api": True,
+            "supports_csv_import": True,
+            "supports_reporting_api": True,
+            "rate_limit_per_minute": 40,
+            "documentation_url": "https://developers.cuelinks.com/",
+        },
+    )
+    aff_account = (
+        AffiliateAccount.objects.filter(workspace=workspace, network=cuelinks_net)
+        .order_by("-last_verified_at", "-created_at")
+        .first()
+    )
+    connector = get_connector("cuelinks")
+    gate = check_connector_operation_free_mode(connector, "links_convert", workspace)
+    if not gate["allowed"]:
+        return {
+            "ok": False,
+            "detail_status": gate["detail_status"],
+            "error": gate["reason"],
+            "reply": f"Cuelinks operation blocked: {gate['reason']}",
+        }
+
+    raw_creds = aff_account.get_credentials() if aff_account else ""
+    creds_dict = json.loads(raw_creds) if raw_creds else {}
+    if aff_account and aff_account.partner_tag and not creds_dict.get("tracking_tag"):
+        creds_dict["tracking_tag"] = aff_account.partner_tag
+    cfg = CuelinksConfig.from_credentials(creds_dict)
+    if not cfg.is_configured:
+        return {
+            "ok": False,
+            "detail_status": "missing_api_key",
+            "error": "CUELINKS_API_KEY is missing or empty on the Django server.",
+            "reply": "Cannot convert merchant link via Cuelinks: CUELINKS_API_KEY is missing on the Django server.",
+        }
+
+    client = CuelinksApiClient(cfg)
+    camp_res = client.find_matching_campaign(safe_url)
+    if not camp_res.get("ok"):
+        if aff_account and camp_res.get("rate_limit_remaining") is not None:
+            aff_account.rate_limit_remaining = camp_res["rate_limit_remaining"]
+            aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
+        return {
+            "ok": False,
+            "detail_status": camp_res.get("detail_status") or "no_eligible_campaign",
+            "domain": domain,
+            "error": camp_res.get("message") or "No eligible Cuelinks campaign found.",
+            "reply": f"Cuelinks check for '{domain}': {camp_res.get('message')}",
+        }
+
+    conv_res = client.convert_link(safe_url, subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag))
+    if not conv_res.get("ok"):
+        if aff_account and conv_res.get("rate_limit_remaining") is not None:
+            aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
+            aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
+        return {
+            "ok": False,
+            "detail_status": conv_res.get("detail_status") or "api_error",
+            "domain": domain,
+            "error": conv_res.get("message") or "Cuelinks link conversion failed.",
+            "reply": f"Cuelinks link conversion failed for '{domain}': {conv_res.get('message')}",
+        }
+
+    monetized_url = str(conv_res["affiliate_url"])
+    campaign = camp_res.get("campaign") or {}
+    merchant_name = str(campaign.get("name") or domain.split(".")[0].title() or domain)[:120]
+    cleaned_title = (title or "").strip()
+    display_title = cleaned_title or f"Pending enrichment — {merchant_name} link"
+
+    canonical_source = normalize_url_for_dedup(safe_url)
+    with transaction.atomic():
+        existing = _find_duplicate_product(
+            workspace,
+            asin=None,
+            canonical_url=canonical_source,
+            original_url=canonical_source,
+            title=cleaned_title,
+        )
+        if existing is None:
+            product = Product.objects.create(
+                workspace=workspace,
+                network=cuelinks_net,
+                account=aff_account,
+                title=display_title[:240],
+                merchant=merchant_name,
+                category=Product.Category.OTHER,
+                description="",
+                current_price=Decimal("0.00"),
+                source_url=safe_url[:600],
+                affiliate_url=monetized_url[:1000],
+                status=Product.Status.DRAFT,
+                verified_at=None,
+                availability=Product.Availability.UNKNOWN,
+                is_preview_fixture=False,
+            )
+            created_draft = True
+        else:
+            product = existing
+            product.affiliate_url = monetized_url[:1000]
+            product.network = cuelinks_net
+            if aff_account:
+                product.account = aff_account
+            product.save(update_fields=["affiliate_url", "network", "account", "updated_at"])
+            created_draft = False
+
+        try:
+            ensure_trackable_affiliate_link(
+                workspace,
+                product,
+                source_url_override=monetized_url,
+                partner_tag_override=None,
+            )
+        except Exception:
+            pass
+
+        if aff_account:
+            upd = ["last_synced_at", "updated_at"]
+            aff_account.last_synced_at = timezone.now()
+            if conv_res.get("rate_limit_remaining") is not None:
+                aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
+                upd.append("rate_limit_remaining")
+            aff_account.save(update_fields=upd)
+
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action="product.cuelinks_link_intake",
+            resource_type="Product",
+            resource_id=str(product.id),
+            summary=f"Converted '{domain}' link via Cuelinks ({merchant_name}); pending product metadata & authorized media.",
+            metadata={
+                "source": source,
+                "domain": domain,
+                "campaign_id": campaign.get("id"),
+                "campaign_name": campaign.get("name"),
+                "access_status": camp_res.get("access_status"),
+                "monetized_url": monetized_url,
+                "product_feed_available": False,
+                "product_images_available": False,
+                "pending_enrichment": True,
+            },
+        )
+
+    short_id = str(product.id)[:8]
+    return {
+        "ok": True,
+        "handled": True,
+        "command": "cuelinks_intake",
+        "product_id": str(product.id),
+        "short_id": short_id,
+        "created_draft": created_draft,
+        "domain": domain,
+        "merchant": merchant_name,
+        "campaign_name": campaign.get("name"),
+        "affiliate_url": monetized_url,
+        "product_feed_available": False,
+        "product_images_available": False,
+        "pending_enrichment": True,
+        "reply": (
+            f"{'Created draft' if created_draft else 'Updated draft'} ({short_id}) for {merchant_name} via Cuelinks.\n"
+            f"Campaign: {campaign.get('name') or merchant_name} (eligible)\n"
+            f"Monetized link saved: {monetized_url}\n"
+            "Status: Pending enrichment — Cuelinks Publisher API v3 does not provide product feeds, "
+            "item prices, or individual product images. Add verified title, price, and authorized product image "
+            "before content generation & scheduling."
+        ),
+    }
+
+
 def handle_telegram_v4_command(
     chat_id: str,
     text: str,
@@ -2267,6 +2486,7 @@ def handle_telegram_v4_command(
     - /approve <product-id-prefix> confirm            (owner/admin, explicit confirm required)
     - /reject <product-id-prefix> [reason]            (owner/admin)
     - /link <product-id-prefix> <https-affiliate-url> (editor+)
+    - Bare https:// merchant or Amazon URL            (editor+)
     - Reply to a recommendation message with a bare https:// affiliate URL (editor+)
     """
     cleaned_chat = (chat_id or "").strip()
@@ -2366,8 +2586,50 @@ def handle_telegram_v4_command(
                 out["autopilot_v6_error"] = v6_error
             return out
 
+    # 2. Bare https:// URL (non-Amazon merchants route through Cuelinks; Amazon links use V4 intake)
     if not cleaned_text.startswith("/"):
-        return {"handled": False, "ok": False, "reply": ""}
+        url_match = _URL_IN_TEXT_RE.search(cleaned_text)
+        if not url_match:
+            return {"handled": False, "ok": False, "reply": ""}
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "reply": "Insufficient role: editor or higher required."}
+        bare_url = url_match.group(0)
+        if not _is_amazon_host_url(bare_url):
+            cl_res = intake_merchant_via_cuelinks_v4(
+                workspace,
+                bare_url,
+                actor=actor_user,
+                source="telegram_bare_url",
+                resolve_dns=resolve_dns,
+            )
+            return {"handled": True, **cl_res}
+        res = intake_affiliate_link_v4(
+            workspace,
+            bare_url,
+            actor=actor_user,
+            source="telegram_bare_url",
+            resolve_dns=resolve_dns,
+            http_get=http_get,
+            notify_telegram=False,
+        )
+        if not res.get("ok"):
+            return {
+                "handled": True,
+                "ok": False,
+                "failure_stage": res.get("failure_stage") or FAILURE_STAGE_LINK_RESOLUTION,
+                "resolution_status": res.get("resolution_status"),
+                "reply": _format_telegram_link_failure_reply(res),
+            }
+        ver = res.get("verification") or {}
+        missing = ver.get("missing_fields", [])
+        miss_txt = f"\nMissing: {', '.join(missing)}" if missing else "\nAll verification fields complete."
+        return {
+            "handled": True,
+            "ok": True,
+            "command": "bare_url",
+            "product_id": res["product_id"],
+            "reply": f"{'Created draft' if res.get('created_draft') else 'Updated'} '{res['title'][:60]}' ({res['short_id']}).{miss_txt}",
+        }
 
     tokens = cleaned_text.split()
     cmd = tokens[0].split("@")[0].lower()

@@ -183,6 +183,17 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_DEFAULT_CHAT_ID = os.environ.get("TELEGRAM_DEFAULT_CHAT_ID", "")
 TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
 
+# Official Cuelinks Publisher API v3 (FREE for registered publishers; permission-based key)
+CUELINKS_API_KEY = (
+    os.environ.get("CUELINKS_API_KEY", "").strip()
+    or os.environ.get("CUELINKS_API_TOKEN", "").strip()
+)
+CUELINKS_TRACKING_TAG = os.environ.get("CUELINKS_TRACKING_TAG", "").strip()
+CUELINKS_API_BASE_URL = (
+    os.environ.get("CUELINKS_API_BASE_URL", "https://developers.cuelinks.com/pub_api/v3").strip()
+    or "https://developers.cuelinks.com/pub_api/v3"
+)
+
 # Workers
 WORKER_SERVICE_TOKEN = os.environ.get("WORKER_SERVICE_TOKEN", "")
 GITHUB_ACTIONS_TOKEN = os.environ.get("GITHUB_ACTIONS_TOKEN", "")

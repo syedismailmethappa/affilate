@@ -59,24 +59,83 @@ class AffiliateNetworkViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         standard_networks = [
-            ("amazon", "Amazon Associates India"),
-            ("cuelinks", "Cuelinks"),
-            ("admitad", "Admitad"),
-            ("vcommission", "vCommission"),
-            ("earnkaro", "EarnKaro"),
-            ("amazon-creators-india", "Amazon Creators API India"),
+            {
+                "slug": "amazon",
+                "name": "Amazon Associates India",
+                "supports_api": False,
+                "supports_csv_import": True,
+                "supports_reporting_api": False,
+                "rate_limit_per_minute": 30,
+                "documentation_url": "https://affiliate-program.amazon.in/",
+                "disclosure_note": "Manual affiliate links and CSV import supported. PA-API requires separate approval.",
+            },
+            {
+                "slug": "cuelinks",
+                "name": "Cuelinks",
+                "supports_api": True,
+                "supports_csv_import": True,
+                "supports_reporting_api": True,
+                "rate_limit_per_minute": 40,
+                "documentation_url": "https://developers.cuelinks.com/",
+                "disclosure_note": (
+                    "Official Cuelinks Publisher API v3 is free for registered publishers. "
+                    "Product feeds and individual product photographs are not provided via API."
+                ),
+            },
+            {
+                "slug": "admitad",
+                "name": "Admitad",
+                "supports_api": True,
+                "supports_csv_import": True,
+                "supports_reporting_api": True,
+                "rate_limit_per_minute": 60,
+                "documentation_url": "https://developers.admitad.com/",
+                "disclosure_note": "Optional integration; pricing unverified in Strict Free Mode.",
+            },
+            {
+                "slug": "vcommission",
+                "name": "vCommission",
+                "supports_api": True,
+                "supports_csv_import": True,
+                "supports_reporting_api": True,
+                "rate_limit_per_minute": 30,
+                "documentation_url": "",
+                "disclosure_note": "Optional integration; pricing unverified in Strict Free Mode.",
+            },
+            {
+                "slug": "earnkaro",
+                "name": "EarnKaro",
+                "supports_api": False,
+                "supports_csv_import": True,
+                "supports_reporting_api": False,
+                "rate_limit_per_minute": 20,
+                "documentation_url": "",
+                "disclosure_note": "Manual CSV/link import only.",
+            },
+            {
+                "slug": "amazon-creators-india",
+                "name": "Amazon Creators API India",
+                "supports_api": True,
+                "supports_csv_import": True,
+                "supports_reporting_api": False,
+                "rate_limit_per_minute": 60,
+                "documentation_url": "",
+                "disclosure_note": "Optional integration disabled by default in Strict Free Mode.",
+            },
         ]
-        for slug, name in standard_networks:
-            AffiliateNetwork.objects.get_or_create(
-                slug=slug,
-                defaults={
-                    "name": name,
-                    "region": "India",
-                    "supports_api": True,
-                    "supports_csv_import": True,
-                    "supports_reporting_api": True,
-                },
-            )
+        for spec in standard_networks:
+            slug = spec["slug"]
+            defaults = {k: v for k, v in spec.items() if k != "slug"}
+            defaults["region"] = "India"
+            obj, created = AffiliateNetwork.objects.get_or_create(slug=slug, defaults=defaults)
+            if not created and slug == "cuelinks":
+                changed = []
+                for field in ("supports_api", "supports_reporting_api", "documentation_url"):
+                    if getattr(obj, field) != defaults[field]:
+                        setattr(obj, field, defaults[field])
+                        changed.append(field)
+                if changed:
+                    obj.save(update_fields=changed)
         return AffiliateNetwork.objects.all().order_by("name")
 
 
@@ -86,50 +145,266 @@ class AffiliateAccountViewSet(viewsets.ModelViewSet):
     required_role = "admin"
 
     def get_queryset(self):
-        return AffiliateAccount.objects.filter(
+        qs = AffiliateAccount.objects.filter(
             workspace__memberships__user=self.request.user,
             workspace__memberships__is_active=True,
         ).select_related("network", "workspace").distinct()
+        workspace_id = self.request.query_params.get("workspace")
+        if workspace_id:
+            qs = qs.filter(workspace_id=workspace_id)
+        return qs.order_by("network__name", "created_at")
+
+    def create(self, request, *args, **kwargs):
+        """Idempotently create or update the workspace account for a given network (prevents duplicates)."""
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        workspace = serializer.validated_data["workspace"]
+        network = serializer.validated_data["network"]
+        existing = (
+            AffiliateAccount.objects.filter(workspace=workspace, network=network)
+            .order_by("-last_verified_at", "-created_at")
+            .first()
+        )
+        if existing is not None:
+            upd_data = {
+                k: v for k, v in request.data.items() if k not in ("workspace", "network")
+            }
+            upd_ser = self.get_serializer(existing, data=upd_data, partial=True)
+            upd_ser.is_valid(raise_exception=True)
+            self.perform_update(upd_ser)
+            return Response(upd_ser.data, status=status.HTTP_200_OK)
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def _run_cuelinks_op(self, request, account: AffiliateAccount, operation: str, fn):
+        from apps.automation.free_tier import check_connector_operation_free_mode
+        from .connectors.cuelinks import CuelinksApiClient, CuelinksConfig
+
+        connector = get_connector(account.network.slug)
+        if account.network.slug != "cuelinks":
+            return Response(
+                {"ok": False, "detail": "This endpoint is only available for Cuelinks accounts."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        gate = check_connector_operation_free_mode(connector, operation, account.workspace)
+        if not gate["allowed"]:
+            return Response(
+                {
+                    "ok": False,
+                    "status": gate["status"],
+                    "detail_status": gate["detail_status"],
+                    "pricing_tier": gate["pricing_tier"],
+                    "free_operation_available": gate["free_operation_available"],
+                    "message": gate["reason"],
+                },
+                status=status.HTTP_403_FORBIDDEN if gate["status"] == "paid_operation_blocked" else status.HTTP_200_OK,
+            )
+        raw_creds = account.get_credentials()
+        creds_dict = json.loads(raw_creds) if raw_creds else {}
+        if account.partner_tag and not creds_dict.get("tracking_tag"):
+            creds_dict["tracking_tag"] = account.partner_tag
+        cfg = CuelinksConfig.from_credentials(creds_dict)
+        client = CuelinksApiClient(cfg)
+        result = fn(client)
+        if result.get("rate_limit_remaining") is not None:
+            account.rate_limit_remaining = result["rate_limit_remaining"]
+            account.save(update_fields=["rate_limit_remaining", "updated_at"])
+        if result.get("ok"):
+            account.last_synced_at = timezone.now()
+            account.save(update_fields=["last_synced_at", "updated_at"])
+        http_status = status.HTTP_200_OK
+        if result.get("status_code") == 429:
+            http_status = status.HTTP_429_TOO_MANY_REQUESTS
+        return Response(
+            {
+                **result,
+                "pricing_tier": gate["pricing_tier"],
+                "free_operation_available": True,
+                "product_feed_available": False,
+                "product_images_available": False,
+            },
+            status=http_status,
+        )
 
     @action(detail=True, methods=["post"], url_path="test-connection")
     def test_connection(self, request, pk=None):
-        from apps.automation.free_tier import get_workspace_free_mode_config
+        from apps.automation.free_tier import check_connector_operation_free_mode
 
         account = self.get_object()
         connector = get_connector(account.network.slug)
-        free_cfg = get_workspace_free_mode_config(account.workspace)
-        if getattr(connector, "is_optional_paid_integration", False) and (
-            free_cfg.get("strict_free_mode", True) or not free_cfg.get("allow_paid_integrations", False)
-        ):
+        gate = check_connector_operation_free_mode(connector, "verify_credentials", account.workspace)
+        if not gate["allowed"]:
             return Response(
                 {
                     "connected": False,
-                    "status": "disabled_by_default",
-                    "optional_disabled": True,
-                    "message": (
-                        f"{connector.name} is an optional paid/API integration and remains disabled by default "
-                        "in Strict Free Mode (₹0 budget). Manual affiliate links and CSV import remain active."
-                    ),
+                    "status": gate["status"],
+                    "detail_status": gate["detail_status"],
+                    "optional_disabled": gate["optional_disabled"],
+                    "pricing_tier": gate["pricing_tier"],
+                    "free_operation_available": gate["free_operation_available"],
+                    "product_feed_available": False,
+                    "product_images_available": False,
+                    "message": gate["reason"],
                     "capabilities": ["csv_import", "manual_entry"],
                 }
             )
         raw_creds = account.get_credentials()
         creds_dict = json.loads(raw_creds) if raw_creds else {}
+        if account.partner_tag and not creds_dict.get("tracking_tag"):
+            creds_dict["tracking_tag"] = account.partner_tag
         result = connector.verify_credentials(creds_dict)
         account.status = result.status
+        update_fields = ["status", "last_error", "updated_at"]
         if result.connected:
             account.last_verified_at = timezone.now()
             account.last_error = ""
+            update_fields.append("last_verified_at")
+            if result.publisher_id and not account.partner_tag:
+                account.partner_tag = result.publisher_id[:120]
+                update_fields.append("partner_tag")
         else:
             account.last_error = result.message[:400]
-        account.save(update_fields=["status", "last_verified_at", "last_error"])
+        if result.rate_limit_remaining is not None:
+            account.rate_limit_remaining = result.rate_limit_remaining
+            update_fields.append("rate_limit_remaining")
+        account.save(update_fields=update_fields)
         return Response(
             {
                 "connected": result.connected,
                 "status": result.status,
+                "detail_status": result.detail_status or result.status,
+                "optional_disabled": False,
+                "pricing_tier": result.pricing_tier,
+                "free_operation_available": result.free_operation_available,
+                "product_feed_available": result.product_feed_available,
+                "product_images_available": result.product_images_available,
+                "scopes": result.scopes,
+                "publisher_id": result.publisher_id or account.partner_tag or None,
+                "rate_limit_remaining": result.rate_limit_remaining,
+                "last_verified_at": account.last_verified_at.isoformat() if account.last_verified_at else None,
                 "message": result.message,
                 "capabilities": result.capabilities,
             }
+        )
+
+    @action(detail=True, methods=["get"], url_path="cuelinks/capabilities")
+    def cuelinks_capabilities(self, request, pk=None):
+        account = self.get_object()
+        connector = get_connector(account.network.slug)
+        return Response(
+            {
+                "network": account.network.slug,
+                "pricing_tier": getattr(connector, "pricing_tier", "unknown"),
+                "pricing_note": getattr(connector, "pricing_note", ""),
+                "docs_url": getattr(connector, "docs_url", ""),
+                "operation_pricing": getattr(connector, "operation_pricing", {}),
+                "product_feed_available": False,
+                "product_images_available": False,
+                "partner_tag_present": bool((account.partner_tag or "").strip()),
+                "status": account.status,
+                "last_verified_at": account.last_verified_at.isoformat() if account.last_verified_at else None,
+                "last_synced_at": account.last_synced_at.isoformat() if account.last_synced_at else None,
+                "last_error": account.last_error,
+                "rate_limit_remaining": account.rate_limit_remaining,
+            }
+        )
+
+    @staticmethod
+    def _safe_int(raw_val, default: int, *, min_val: int = 1, max_val: int = 100) -> int:
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError):
+            val = default
+        return max(min_val, min(max_val, val))
+
+    @action(detail=True, methods=["get"], url_path="cuelinks/campaigns")
+    def cuelinks_campaigns(self, request, pk=None):
+        account = self.get_object()
+        page = self._safe_int(request.query_params.get("page"), 1, min_val=1, max_val=1000)
+        per_page = self._safe_int(request.query_params.get("per_page"), 20, min_val=1, max_val=100)
+        return self._run_cuelinks_op(
+            request,
+            account,
+            "campaigns",
+            lambda client: client.get_campaigns(
+                search=str(request.query_params.get("search") or ""),
+                access_status=str(request.query_params.get("access_status") or ""),
+                sort=str(request.query_params.get("sort") or ""),
+                page=page,
+                per_page=per_page,
+            ),
+        )
+
+    @action(detail=True, methods=["get"], url_path="cuelinks/offers")
+    def cuelinks_offers(self, request, pk=None):
+        account = self.get_object()
+        page = self._safe_int(request.query_params.get("page"), 1, min_val=1, max_val=1000)
+        per_page = self._safe_int(request.query_params.get("per_page"), 20, min_val=1, max_val=100)
+        return self._run_cuelinks_op(
+            request,
+            account,
+            "offers",
+            lambda client: client.get_offers(
+                search=str(request.query_params.get("search") or ""),
+                campaign_id=request.query_params.get("campaign_id"),
+                page=page,
+                per_page=per_page,
+            ),
+        )
+
+    @action(detail=True, methods=["get", "post"], url_path="cuelinks/channels")
+    def cuelinks_channels(self, request, pk=None):
+        account = self.get_object()
+        if request.method.lower() == "post":
+            name = str(request.data.get("name") or "").strip()
+            url = str(request.data.get("url") or "").strip()
+            channel_type = str(request.data.get("channel_type") or "social").strip()
+            if not name or not url:
+                return Response(
+                    {"ok": False, "detail": "Both name and url are required to create a channel."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            return self._run_cuelinks_op(
+                request,
+                account,
+                "channels",
+                lambda client: client.create_channel(name, url, channel_type=channel_type),
+            )
+        return self._run_cuelinks_op(request, account, "channels", lambda client: client.get_channels())
+
+    @action(detail=True, methods=["get"], url_path="cuelinks/transactions")
+    def cuelinks_transactions(self, request, pk=None):
+        account = self.get_object()
+        page = self._safe_int(request.query_params.get("page"), 1, min_val=1, max_val=1000)
+        per_page = self._safe_int(request.query_params.get("per_page"), 25, min_val=1, max_val=100)
+        return self._run_cuelinks_op(
+            request,
+            account,
+            "transactions",
+            lambda client: client.get_transactions(
+                start_date=str(request.query_params.get("start_date") or ""),
+                end_date=str(request.query_params.get("end_date") or ""),
+                page=page,
+                per_page=per_page,
+            ),
+        )
+
+    @action(detail=True, methods=["post"], url_path="cuelinks/convert-link")
+    def cuelinks_convert_link(self, request, pk=None):
+        account = self.get_object()
+        raw_url = str(request.data.get("url") or "").strip()
+        try:
+            safe_url = validate_safe_external_url(raw_url, resolve_dns=False)
+        except ValueError as exc:
+            return Response({"ok": False, "detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        subid = str(request.data.get("subid") or "").strip()
+        shorten = bool(request.data.get("shorten", False))
+        return self._run_cuelinks_op(
+            request,
+            account,
+            "links_convert",
+            lambda client: client.convert_link(safe_url, subid=subid, shorten=shorten),
         )
 
 

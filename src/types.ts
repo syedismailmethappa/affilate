@@ -73,6 +73,7 @@ export interface Product {
 
 export interface AffiliateNetworkAccount {
   id: string;
+  accountId?: string;
   slug: string;
   name: string;
   region: string;
@@ -80,11 +81,27 @@ export interface AffiliateNetworkAccount {
   supportsReportingApi: boolean;
   supportsCsvImport: boolean;
   rateLimitPerMin: number;
-  status: 'not_configured' | 'pending_verification' | 'connected' | 'manual_only' | 'error';
+  status:
+    | 'not_configured'
+    | 'pending_verification'
+    | 'connected'
+    | 'manual_only'
+    | 'disabled_by_default'
+    | 'error';
+  detailStatus?: string;
   lastSyncedAt?: string;
+  lastVerifiedAt?: string;
+  lastError?: string;
   partnerTag?: string;
   credentialsConfigured: boolean;
   note: string;
+  pricingTier?: 'free_documented' | 'paid' | 'unknown' | string;
+  isOptionalPaidIntegration?: boolean;
+  freeOperationAvailable?: boolean;
+  productFeedAvailable?: boolean;
+  productImagesAvailable?: boolean;
+  rateLimitRemaining?: number | null;
+  scopes?: string[];
 }
 
 export interface DraftMediaAssetDetail {

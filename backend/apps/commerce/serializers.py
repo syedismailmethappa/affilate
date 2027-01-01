@@ -11,6 +11,38 @@ from .models import (
 
 
 class AffiliateNetworkSerializer(serializers.ModelSerializer):
+    pricing_tier = serializers.SerializerMethodField(read_only=True)
+    is_optional_paid_integration = serializers.SerializerMethodField(read_only=True)
+    free_operation_available = serializers.SerializerMethodField(read_only=True)
+    pricing_note = serializers.SerializerMethodField(read_only=True)
+    product_feed_available = serializers.SerializerMethodField(read_only=True)
+    product_images_available = serializers.SerializerMethodField(read_only=True)
+
+    def _connector(self, obj):
+        from .connectors.registry import get_connector
+
+        return get_connector(obj.slug)
+
+    def get_pricing_tier(self, obj) -> str:
+        return str(getattr(self._connector(obj), "pricing_tier", "unknown") or "unknown")
+
+    def get_is_optional_paid_integration(self, obj) -> bool:
+        return bool(getattr(self._connector(obj), "is_optional_paid_integration", False))
+
+    def get_free_operation_available(self, obj) -> bool:
+        return self.get_pricing_tier(obj) == "free_documented"
+
+    def get_pricing_note(self, obj) -> str:
+        return str(getattr(self._connector(obj), "pricing_note", "") or "")
+
+    def get_product_feed_available(self, obj) -> bool:
+        op_map = getattr(self._connector(obj), "operation_pricing", None) or {}
+        return op_map.get("product_feed") in ("free", "paid")
+
+    def get_product_images_available(self, obj) -> bool:
+        op_map = getattr(self._connector(obj), "operation_pricing", None) or {}
+        return op_map.get("product_images") in ("free", "paid")
+
     class Meta:
         model = AffiliateNetwork
         fields = [
@@ -24,13 +56,42 @@ class AffiliateNetworkSerializer(serializers.ModelSerializer):
             "rate_limit_per_minute",
             "documentation_url",
             "disclosure_note",
+            "pricing_tier",
+            "is_optional_paid_integration",
+            "free_operation_available",
+            "pricing_note",
+            "product_feed_available",
+            "product_images_available",
         ]
 
 
 class AffiliateAccountSerializer(serializers.ModelSerializer):
     network_name = serializers.CharField(source="network.name", read_only=True)
     network_slug = serializers.CharField(source="network.slug", read_only=True)
+    pricing_tier = serializers.SerializerMethodField(read_only=True)
+    free_operation_available = serializers.SerializerMethodField(read_only=True)
+    product_feed_available = serializers.SerializerMethodField(read_only=True)
+    product_images_available = serializers.SerializerMethodField(read_only=True)
     credentials = serializers.JSONField(write_only=True, required=False)
+
+    def _connector(self, obj):
+        from .connectors.registry import get_connector
+
+        return get_connector(obj.network.slug)
+
+    def get_pricing_tier(self, obj) -> str:
+        return str(getattr(self._connector(obj), "pricing_tier", "unknown") or "unknown")
+
+    def get_free_operation_available(self, obj) -> bool:
+        return self.get_pricing_tier(obj) == "free_documented"
+
+    def get_product_feed_available(self, obj) -> bool:
+        op_map = getattr(self._connector(obj), "operation_pricing", None) or {}
+        return op_map.get("product_feed") in ("free", "paid")
+
+    def get_product_images_available(self, obj) -> bool:
+        op_map = getattr(self._connector(obj), "operation_pricing", None) or {}
+        return op_map.get("product_images") in ("free", "paid")
 
     class Meta:
         model = AffiliateAccount
@@ -48,6 +109,10 @@ class AffiliateAccountSerializer(serializers.ModelSerializer):
             "last_synced_at",
             "last_error",
             "rate_limit_remaining",
+            "pricing_tier",
+            "free_operation_available",
+            "product_feed_available",
+            "product_images_available",
             "created_at",
         ]
         # encrypted_credentials is NEVER exposed in responses
@@ -58,8 +123,71 @@ class AffiliateAccountSerializer(serializers.ModelSerializer):
             "last_synced_at",
             "last_error",
             "rate_limit_remaining",
+            "pricing_tier",
+            "free_operation_available",
+            "product_feed_available",
+            "product_images_available",
             "created_at",
         ]
+
+    def validate(self, attrs):
+        from django.conf import settings
+
+        network = attrs.get("network") or (self.instance.network if self.instance else None)
+        workspace = attrs.get("workspace") or (self.instance.workspace if self.instance else None)
+        partner_tag = attrs.get("partner_tag")
+        if partner_tag is None and self.instance is not None:
+            partner_tag = self.instance.partner_tag
+        cleaned_tag = (partner_tag or "").strip()
+
+        if network and cleaned_tag:
+            net_slug = (network.slug or "").lower()
+            env_cuelinks_tag = str(getattr(settings, "CUELINKS_TRACKING_TAG", "") or "").strip()
+            # Prevent cross-network contamination: Cuelinks numeric publisher IDs must not be saved on Amazon accounts
+            if net_slug.startswith("amazon"):
+                if env_cuelinks_tag and cleaned_tag == env_cuelinks_tag:
+                    raise serializers.ValidationError(
+                        {
+                            "partner_tag": (
+                                f"Tracking ID '{cleaned_tag}' belongs to Cuelinks (CUELINKS_TRACKING_TAG) "
+                                "and cannot be assigned to an Amazon account."
+                            )
+                        }
+                    )
+                if workspace:
+                    cuelinks_match = AffiliateAccount.objects.filter(
+                        workspace=workspace,
+                        network__slug="cuelinks",
+                        partner_tag=cleaned_tag,
+                    ).exists()
+                    if cuelinks_match:
+                        raise serializers.ValidationError(
+                            {
+                                "partner_tag": (
+                                    f"Tracking ID '{cleaned_tag}' is already registered as a Cuelinks Publisher ID "
+                                    "in this workspace and cannot be assigned to an Amazon account."
+                                )
+                            }
+                        )
+                if cleaned_tag.isdigit():
+                    raise serializers.ValidationError(
+                        {
+                            "partner_tag": (
+                                "Amazon Associates tracking tags are alphanumeric store IDs (for example, 'mystore-21'), "
+                                "not numeric publisher IDs."
+                            )
+                        }
+                    )
+            elif net_slug == "cuelinks" and cleaned_tag.endswith("-21"):
+                raise serializers.ValidationError(
+                    {
+                        "partner_tag": (
+                            f"Tracking ID '{cleaned_tag}' looks like an Amazon Associates store tag, "
+                            "not a Cuelinks Publisher ID."
+                        )
+                    }
+                )
+        return attrs
 
     def create(self, validated_data):
         import json

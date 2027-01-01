@@ -2485,9 +2485,14 @@ export interface AffiliateAccountApiRecord {
   account_label: string;
   partner_tag: string;
   status: string;
-  last_verified_at?: string;
-  last_synced_at?: string;
+  last_verified_at?: string | null;
+  last_synced_at?: string | null;
   last_error?: string;
+  rate_limit_remaining?: number | null;
+  pricing_tier?: string;
+  free_operation_available?: boolean;
+  product_feed_available?: boolean;
+  product_images_available?: boolean;
 }
 
 export interface AffiliateNetworkApiRecord {
@@ -2499,10 +2504,34 @@ export interface AffiliateNetworkApiRecord {
   supports_csv_import: boolean;
   supports_reporting_api: boolean;
   rate_limit_per_minute: number;
+  documentation_url?: string;
   disclosure_note: string;
+  pricing_tier?: string;
+  is_optional_paid_integration?: boolean;
+  free_operation_available?: boolean;
+  pricing_note?: string;
+  product_feed_available?: boolean;
+  product_images_available?: boolean;
 }
 
-export function ensureArray<T>(payload: unknown): T[] {
+export interface AffiliateConnectionTestResult {
+  connected: boolean;
+  status: string;
+  detail_status?: string;
+  optional_disabled?: boolean;
+  pricing_tier?: string;
+  free_operation_available?: boolean;
+  product_feed_available?: boolean;
+  product_images_available?: boolean;
+  scopes?: string[];
+  publisher_id?: string | null;
+  rate_limit_remaining?: number | null;
+  last_verified_at?: string | null;
+  message: string;
+  capabilities: string[];
+}
+
+export function ensureArray<T>(payload: unknown, contextLabel = 'API response'): T[] {
   if (Array.isArray(payload)) return payload as T[];
   if (payload && typeof payload === 'object') {
     const obj = payload as Record<string, unknown>;
@@ -2510,18 +2539,83 @@ export function ensureArray<T>(payload: unknown): T[] {
     if (Array.isArray(obj.data)) return obj.data as T[];
     if (Array.isArray(obj.items)) return obj.items as T[];
   }
-  return [];
+  throw new Error(
+    `Unexpected ${contextLabel} format: expected an array or paginated results object.`
+  );
+}
+
+function normalizeNextPath(nextUrl: string, baseUrl: string): string | null {
+  if (!nextUrl || typeof nextUrl !== 'string') return null;
+  const cleanedBase = baseUrl.replace(/\/+$/, '');
+  const apiPrefix = `${cleanedBase}/api/v1`;
+  if (nextUrl.startsWith(apiPrefix)) {
+    return nextUrl.slice(apiPrefix.length);
+  }
+  if (nextUrl.startsWith('/api/v1/')) {
+    return nextUrl.slice('/api/v1'.length);
+  }
+  if (nextUrl.startsWith('/')) {
+    return nextUrl;
+  }
+  try {
+    const parsed = new URL(nextUrl);
+    if (parsed.pathname.startsWith('/api/v1/')) {
+      return `${parsed.pathname.slice('/api/v1'.length)}${parsed.search}`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function fetchAllPaginated<T>(
+  baseUrl: string,
+  initialPath: string,
+  contextLabel: string,
+  maxPages = 20
+): Promise<T[]> {
+  const collected: T[] = [];
+  let nextPath: string | null = initialPath;
+  let pages = 0;
+
+  while (nextPath && pages < maxPages) {
+    pages += 1;
+    const payload = await apiRequest<unknown>(baseUrl, nextPath, { method: 'GET' });
+    const pageItems = ensureArray<T>(payload, contextLabel);
+    collected.push(...pageItems);
+
+    if (
+      payload &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      typeof (payload as Record<string, unknown>).next === 'string'
+    ) {
+      nextPath = normalizeNextPath((payload as Record<string, unknown>).next as string, baseUrl);
+    } else {
+      nextPath = null;
+    }
+  }
+  return collected;
 }
 
 export async function fetchAffiliateNetworks(baseUrl: string): Promise<AffiliateNetworkApiRecord[]> {
-  const data = await apiRequest<unknown>(baseUrl, '/commerce/networks/', { method: 'GET' });
-  return ensureArray<AffiliateNetworkApiRecord>(data);
+  return fetchAllPaginated<AffiliateNetworkApiRecord>(
+    baseUrl,
+    '/commerce/networks/',
+    'affiliate networks'
+  );
 }
 
-export async function fetchAffiliateAccounts(baseUrl: string, workspaceId: string): Promise<AffiliateAccountApiRecord[]> {
+export async function fetchAffiliateAccounts(
+  baseUrl: string,
+  workspaceId: string
+): Promise<AffiliateAccountApiRecord[]> {
   const qs = new URLSearchParams({ workspace: workspaceId }).toString();
-  const data = await apiRequest<unknown>(baseUrl, `/commerce/accounts/?${qs}`, { method: 'GET' });
-  return ensureArray<AffiliateAccountApiRecord>(data);
+  return fetchAllPaginated<AffiliateAccountApiRecord>(
+    baseUrl,
+    `/commerce/accounts/?${qs}`,
+    'affiliate accounts'
+  );
 }
 
 export function createOrUpdateAffiliateAccount(
@@ -2553,8 +2647,33 @@ export function updateAffiliateAccountTag(
 export function testAffiliateAccountConnection(
   baseUrl: string,
   accountId: string
-): Promise<{ connected: boolean; status: string; message: string; capabilities: string[] }> {
-  return apiRequest(baseUrl, `/commerce/accounts/${accountId}/test-connection/`, {
-    method: 'POST',
+): Promise<AffiliateConnectionTestResult> {
+  return apiRequest<AffiliateConnectionTestResult>(
+    baseUrl,
+    `/commerce/accounts/${accountId}/test-connection/`,
+    { method: 'POST' }
+  );
+}
+
+export function fetchCuelinksCapabilities(
+  baseUrl: string,
+  accountId: string
+): Promise<{
+  network: string;
+  pricing_tier: string;
+  pricing_note: string;
+  docs_url: string;
+  operation_pricing: Record<string, string>;
+  product_feed_available: boolean;
+  product_images_available: boolean;
+  partner_tag_present: boolean;
+  status: string;
+  last_verified_at?: string | null;
+  last_synced_at?: string | null;
+  last_error?: string;
+  rate_limit_remaining?: number | null;
+}> {
+  return apiRequest(baseUrl, `/commerce/accounts/${accountId}/cuelinks/capabilities/`, {
+    method: 'GET',
   });
 }

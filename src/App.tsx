@@ -410,6 +410,7 @@ function AffiliatePilotShell() {
         const acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
         return {
           id: net.id,
+          accountId: acc?.id,
           slug: net.slug,
           name: net.name,
           region: net.region,
@@ -417,18 +418,30 @@ function AffiliatePilotShell() {
           supportsReportingApi: net.supports_reporting_api,
           supportsCsvImport: net.supports_csv_import,
           rateLimitPerMin: net.rate_limit_per_minute,
-          status: (acc?.status as any) || 'not_configured',
-          lastSyncedAt: acc?.last_synced_at || acc?.last_verified_at,
+          status: (acc?.status as AffiliateNetworkAccount['status']) || 'not_configured',
+          detailStatus: acc?.status === 'connected' ? 'connected' : undefined,
+          lastSyncedAt: acc?.last_synced_at || undefined,
+          lastVerifiedAt: acc?.last_verified_at || undefined,
+          lastError: acc?.last_error || undefined,
           partnerTag: acc?.partner_tag || '',
           credentialsConfigured: Boolean(acc?.id),
-          note: net.disclosure_note || `Official ${net.name} integration adapter.`,
+          note: net.pricing_note || net.disclosure_note || `Official ${net.name} integration adapter.`,
+          pricingTier: net.pricing_tier || acc?.pricing_tier,
+          isOptionalPaidIntegration: net.is_optional_paid_integration,
+          freeOperationAvailable: net.free_operation_available ?? acc?.free_operation_available,
+          productFeedAvailable: net.product_feed_available ?? acc?.product_feed_available,
+          productImagesAvailable: net.product_images_available ?? acc?.product_images_available,
+          rateLimitRemaining: acc?.rate_limit_remaining ?? null,
         };
       });
       setNetworks(mapped);
-    } catch {
-      // keep preview/fallback
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : 'Failed to load affiliate networks from Django backend.',
+        'error'
+      );
     }
-  }, [liveWorkspaceId, workspace.apiBaseUrl]);
+  }, [liveWorkspaceId, workspace.apiBaseUrl, notify]);
 
   useEffect(() => {
     if (isLive) {
@@ -750,13 +763,14 @@ function AffiliatePilotShell() {
                 const net = networks.find((n) => n.id === id);
                 if (!net) return;
                 if (!isLive || !liveWorkspaceId) {
-                  notify(`${net.name}: Live verification requires connecting to the Django server.`, 'info');
+                  notify(`Connect to the Django backend to run live verification for ${net.name}.`, 'error');
                   return;
                 }
                 try {
-                  notify(`Testing live connection for ${net.name}...`, 'info');
                   const accRecords = await fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId);
-                  let acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
+                  let acc = accRecords.find(
+                    (a) => a.id === net.accountId || a.network === net.id || a.network_slug === net.slug
+                  );
                   if (!acc) {
                     acc = await createOrUpdateAffiliateAccount(workspace.apiBaseUrl, {
                       workspace: liveWorkspaceId,
@@ -766,7 +780,38 @@ function AffiliatePilotShell() {
                     });
                   }
                   const res = await testAffiliateAccountConnection(workspace.apiBaseUrl, acc.id);
-                  notify(res.message, res.connected ? 'success' : 'error');
+                  setNetworks((prev) =>
+                    prev.map((item) =>
+                      item.id === net.id
+                        ? {
+                            ...item,
+                            accountId: acc.id,
+                            status: (res.status as AffiliateNetworkAccount['status']) || item.status,
+                            detailStatus: res.detail_status || res.status,
+                            pricingTier: res.pricing_tier || item.pricingTier,
+                            freeOperationAvailable:
+                              res.free_operation_available ?? item.freeOperationAvailable,
+                            productFeedAvailable:
+                              res.product_feed_available ?? item.productFeedAvailable,
+                            productImagesAvailable:
+                              res.product_images_available ?? item.productImagesAvailable,
+                            rateLimitRemaining: res.rate_limit_remaining ?? item.rateLimitRemaining,
+                            lastVerifiedAt: res.last_verified_at || item.lastVerifiedAt,
+                            lastError: res.connected ? undefined : res.message,
+                            scopes: res.scopes,
+                            partnerTag: res.publisher_id || item.partnerTag,
+                          }
+                        : item
+                    )
+                  );
+                  notify(
+                    res.message,
+                    res.connected
+                      ? 'success'
+                      : res.status === 'disabled_by_default'
+                      ? 'info'
+                      : 'error'
+                  );
                   await loadLiveNetworks();
                 } catch (err) {
                   notify(err instanceof Error ? err.message : 'Connection test failed.', 'error');
@@ -776,15 +821,14 @@ function AffiliatePilotShell() {
                 const net = networks.find((n) => n.id === id);
                 if (!net) return;
                 if (!isLive || !liveWorkspaceId) {
-                  setNetworks((prev) =>
-                    prev.map((n) => (n.id === id ? { ...n, partnerTag } : n))
-                  );
-                  notify('Partner tag saved locally. Connect to Django backend to persist in Neon.');
+                  notify(`Connect to the Django backend to persist ${net.name} tracking ID in Neon.`, 'error');
                   return;
                 }
                 try {
                   const accRecords = await fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId);
-                  let acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
+                  const acc = accRecords.find(
+                    (a) => a.id === net.accountId || a.network === net.id || a.network_slug === net.slug
+                  );
                   if (acc) {
                     await updateAffiliateAccountTag(workspace.apiBaseUrl, acc.id, partnerTag.trim());
                   } else {
@@ -795,7 +839,7 @@ function AffiliatePilotShell() {
                       partner_tag: partnerTag.trim(),
                     });
                   }
-                  notify(`Partner tag saved and persisted in Neon for ${net.name}.`);
+                  notify(`Partner tag saved in Neon for ${net.name}.`, 'success');
                   await loadLiveNetworks();
                 } catch (err) {
                   notify(err instanceof Error ? err.message : 'Failed to save tracking tag in Neon.', 'error');

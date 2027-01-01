@@ -14,6 +14,14 @@ class ConnectorVerificationResult:
     status: str
     message: str
     capabilities: list[str] = field(default_factory=list)
+    detail_status: str = ""
+    pricing_tier: str = "unknown"
+    free_operation_available: bool = False
+    product_feed_available: bool = False
+    product_images_available: bool = False
+    scopes: list[str] = field(default_factory=list)
+    publisher_id: str | None = None
+    rate_limit_remaining: int | None = None
 
 
 class BaseAffiliateConnector:
@@ -23,6 +31,10 @@ class BaseAffiliateConnector:
     supports_reporting_api: bool = False
     supports_csv_import: bool = True
     is_optional_paid_integration: bool = False
+    pricing_tier: str = "unknown"  # "free_documented" | "paid" | "unknown"
+    operation_pricing: dict[str, str] = {}  # operation -> "free" | "paid" | "unknown" | "unavailable"
+    docs_url: str = ""
+    pricing_note: str = "Pricing has not been verified as free for automated API access."
     rate_limit_per_minute: int = 30
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -81,7 +93,26 @@ class CuelinksConnector(BaseAffiliateConnector):
     name = "Cuelinks"
     supports_api = True
     supports_reporting_api = True
-    is_optional_paid_integration = True
+    is_optional_paid_integration = False
+    pricing_tier = "free_documented"
+    docs_url = "https://developers.cuelinks.com/"
+    pricing_note = (
+        "Official Cuelinks Publisher API v3 is free for registered publishers "
+        "(revenue-share on affiliate commissions only; no API fee or paid credits). "
+        "Product feeds and individual product photographs are not provided by the API."
+    )
+    operation_pricing = {
+        "verify_credentials": "free",
+        "ping": "free",
+        "campaigns": "free",
+        "links_convert": "free",
+        "offers": "free",
+        "channels": "free",
+        "transactions": "free",
+        "reports": "free",
+        "product_feed": "unavailable",
+        "product_images": "unavailable",
+    }
     rate_limit_per_minute = 40
 
     def verify_credentials(self, credentials_json: dict[str, Any]) -> ConnectorVerificationResult:
@@ -95,7 +126,24 @@ class CuelinksConnector(BaseAffiliateConnector):
             status=res["status"],
             message=res["message"],
             capabilities=res["capabilities"],
+            detail_status=res.get("detail_status") or res["status"],
+            pricing_tier=res.get("pricing_tier", "free_documented"),
+            free_operation_available=bool(res.get("free_operation_available", True)),
+            product_feed_available=bool(res.get("product_feed_available", False)),
+            product_images_available=bool(res.get("product_images_available", False)),
+            scopes=list(res.get("scopes") or []),
+            publisher_id=res.get("publisher_id"),
+            rate_limit_remaining=res.get("rate_limit_remaining"),
         )
+
+    def fetch_commission_report(
+        self, credentials_json: dict[str, Any], date_from: str, date_to: str
+    ) -> list[dict[str, Any]]:
+        from .cuelinks import CuelinksConfig, CuelinksApiClient
+
+        cfg = CuelinksConfig.from_credentials(credentials_json)
+        client = CuelinksApiClient(cfg)
+        return client.get_transactions_report(start_date=date_from, end_date=date_to)
 
 
 class AdmitadConnector(BaseAffiliateConnector):

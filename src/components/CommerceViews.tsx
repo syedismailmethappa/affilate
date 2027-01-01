@@ -1774,13 +1774,35 @@ export function ProductCatalogView({
 
 interface NetworksViewProps {
   networks: AffiliateNetworkAccount[];
-  onTestNetwork: (id: string) => void;
-  onSaveTag: (id: string, partnerTag: string) => void;
+  onTestNetwork: (id: string) => Promise<void> | void;
+  onSaveTag: (id: string, partnerTag: string) => Promise<void> | void;
 }
+
+const NETWORK_DETAIL_LABELS: Record<string, string> = {
+  connected: 'Connected',
+  missing_api_key: 'Missing API key',
+  invalid_credentials: 'Invalid credentials',
+  insufficient_permissions: 'Insufficient permissions',
+  free_operation_available: 'Free operation available',
+  paid_operation_blocked: 'Paid operation blocked',
+  pricing_unverified: 'Pricing unverified',
+  product_feed_unavailable: 'Product feed unavailable',
+  campaign_approval_required: 'Campaign approval required',
+  rate_limit_exceeded: 'Rate limit exceeded',
+  unsupported_api_version: 'Unsupported API version',
+  connection_failure: 'Connection failure',
+  disabled_by_default: 'Disabled by default',
+  pending_verification: 'Pending verification',
+  not_configured: 'Not configured',
+  manual_only: 'Manual only',
+};
 
 export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: NetworksViewProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState('');
+  const [tagError, setTagError] = useState('');
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [savingId, setSavingId] = useState<string | null>(null);
 
   const monogramColor = (slug: string) => {
     if (slug.includes('amazon')) return 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
@@ -1790,11 +1812,74 @@ export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: Ne
     return 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300';
   };
 
-  const statusTone = (st: AffiliateNetworkAccount['status']) => {
+  const statusTone = (st: AffiliateNetworkAccount['status'], detail?: string) => {
     if (st === 'connected') return 'text-emerald-600 dark:text-emerald-400';
-    if (st === 'error') return 'text-rose-600 dark:text-rose-400';
-    if (st === 'pending_verification') return 'text-amber-600 dark:text-amber-400';
+    if (
+      st === 'error' ||
+      detail === 'invalid_credentials' ||
+      detail === 'insufficient_permissions' ||
+      detail === 'paid_operation_blocked' ||
+      detail === 'rate_limit_exceeded'
+    ) {
+      return 'text-rose-600 dark:text-rose-400';
+    }
+    if (
+      st === 'pending_verification' ||
+      st === 'disabled_by_default' ||
+      detail === 'pricing_unverified' ||
+      detail === 'campaign_approval_required'
+    ) {
+      return 'text-amber-600 dark:text-amber-400';
+    }
     return 'text-slate-500 dark:text-slate-400';
+  };
+
+  const statusLabel = (net: AffiliateNetworkAccount) => {
+    if (net.status === 'connected') return 'Connected';
+    if (net.detailStatus && NETWORK_DETAIL_LABELS[net.detailStatus]) {
+      return NETWORK_DETAIL_LABELS[net.detailStatus];
+    }
+    if (NETWORK_DETAIL_LABELS[net.status]) {
+      return NETWORK_DETAIL_LABELS[net.status];
+    }
+    return net.status.replace(/_/g, ' ');
+  };
+
+  const validateTagForNetwork = (net: AffiliateNetworkAccount, rawTag: string): string => {
+    const cleaned = rawTag.trim();
+    if (!cleaned) return '';
+    if (net.slug.startsWith('amazon') && /^\d+$/.test(cleaned)) {
+      return 'Amazon store tags are alphanumeric (for example, yourtag-21), not numeric Cuelinks publisher IDs.';
+    }
+    if (net.slug === 'cuelinks' && cleaned.endsWith('-21')) {
+      return 'Enter your numeric Cuelinks Publisher ID, not an Amazon Associates store tag.';
+    }
+    return '';
+  };
+
+  const handleSave = async (net: AffiliateNetworkAccount) => {
+    const validationErr = validateTagForNetwork(net, tagInput);
+    if (validationErr) {
+      setTagError(validationErr);
+      return;
+    }
+    setTagError('');
+    setSavingId(net.id);
+    try {
+      await onSaveTag(net.id, tagInput.trim());
+      setEditingId(null);
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  const handleTest = async (netId: string) => {
+    setTestingId(netId);
+    try {
+      await onTestNetwork(netId);
+    } finally {
+      setTestingId(null);
+    }
   };
 
   const connectedCount = networks.filter((n) => n.status === 'connected').length;
@@ -1814,114 +1899,176 @@ export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: Ne
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        {networks.map((net) => (
-          <div
-            key={net.id}
-            className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col justify-between gap-5"
-          >
-            <div className="space-y-4">
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex items-center gap-3.5 min-w-0">
-                  <div className={`w-11 h-11 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${monogramColor(net.slug)}`}>
-                    {net.name.slice(0, 2).toUpperCase()}
+        {networks.map((net) => {
+          const isTesting = testingId === net.id;
+          const isSaving = savingId === net.id;
+          const isFreeDocumented = net.pricingTier === 'free_documented' || net.freeOperationAvailable;
+          const isUnverifiedPricing =
+            net.isOptionalPaidIntegration && !isFreeDocumented && net.pricingTier !== 'paid';
+
+          return (
+            <div
+              key={net.id}
+              className="bg-white dark:bg-[#0C1527] border border-slate-200 dark:border-slate-800/80 rounded-xl p-6 flex flex-col justify-between gap-5"
+            >
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className={`w-11 h-11 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${monogramColor(net.slug)}`}>
+                      {net.name.slice(0, 2).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">{net.name}</h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {net.region} · Rate limit {net.rateLimitPerMin}/min
+                        {net.rateLimitRemaining != null ? ` · Remaining ${net.rateLimitRemaining}` : ''}
+                      </p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">{net.name}</h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {net.region} · Rate limit {net.rateLimitPerMin}/min
-                    </p>
+                  <span className={`text-xs font-medium whitespace-nowrap ${statusTone(net.status, net.detailStatus)}`}>
+                    {isTesting ? 'Testing...' : statusLabel(net)}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{net.note}</p>
+
+                {(isFreeDocumented || isUnverifiedPricing || net.slug === 'cuelinks') && (
+                  <div className="text-[11px] leading-relaxed space-y-1 text-slate-600 dark:text-slate-400">
+                    {isFreeDocumented && (
+                      <p className="text-emerald-700 dark:text-emerald-400 font-medium">
+                        Free operation available — permitted in Strict Free Mode (₹0 budget).
+                      </p>
+                    )}
+                    {isUnverifiedPricing && (
+                      <p className="text-amber-700 dark:text-amber-400 font-medium">
+                        Pricing unverified — blocked by default in Strict Free Mode (₹0 budget).
+                      </p>
+                    )}
+                    {net.slug === 'cuelinks' && (
+                      <p>
+                        Product feed unavailable &amp; individual product images unavailable via Cuelinks API.
+                        Campaigns, link conversion, offers, channels, and transactions are supported.
+                      </p>
+                    )}
                   </div>
-                </div>
-                <span className={`text-xs font-medium capitalize whitespace-nowrap ${statusTone(net.status)}`}>
-                  {net.status.replace(/_/g, ' ')}
-                </span>
-              </div>
+                )}
 
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{net.note}</p>
+                {net.lastError && net.status !== 'connected' && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400 leading-relaxed bg-rose-500/5 border border-rose-500/20 rounded-lg px-3 py-2">
+                    {net.lastError}
+                  </p>
+                )}
 
-              <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
-                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
-                  <span className="block text-slate-400">Product API</span>
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    {net.supportsApi ? 'Supported' : 'Manual only'}
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
-                  <span className="block text-slate-400">CSV import</span>
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    {net.supportsCsvImport ? 'Supported' : 'Unavailable'}
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
-                  <span className="block text-slate-400">Reporting</span>
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    {net.supportsReportingApi ? 'API / CSV' : 'CSV only'}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {editingId === net.id ? (
-              <div className="flex gap-2 pt-3 border-t border-slate-200 dark:border-slate-800/80">
-                <input
-                  value={tagInput}
-                  onChange={(e) => setTagInput(e.target.value)}
-                  placeholder="Workspace partner tag / tracking ID"
-                  className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSaveTag(net.id, tagInput);
-                    setEditingId(null);
-                  }}
-                  className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white"
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingId(null)}
-                  className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800/80">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-mono">
-                    {net.partnerTag ? `Tag: ${net.partnerTag}` : 'No tracking ID set'}
-                  </span>
-                  {net.lastSyncedAt && (
-                    <span className="block text-[11px] text-slate-400 mt-0.5">
-                      Last checked {new Date(net.lastSyncedAt).toLocaleString('en-IN')}
+                <div className="grid grid-cols-3 gap-2 pt-1 text-[11px]">
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                    <span className="block text-slate-400">API access</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {net.supportsApi ? 'Supported' : 'Manual only'}
                     </span>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                    <span className="block text-slate-400">CSV import</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {net.supportsCsvImport ? 'Supported' : 'Unavailable'}
+                    </span>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-200/80 dark:border-slate-800">
+                    <span className="block text-slate-400">Product feed</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      {net.productFeedAvailable ? 'Available' : 'Unavailable'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {editingId === net.id ? (
+                <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800/80">
+                  <div className="flex gap-2">
+                    <input
+                      value={tagInput}
+                      onChange={(e) => {
+                        setTagInput(e.target.value);
+                        if (tagError) setTagError('');
+                      }}
+                      placeholder={
+                        net.slug === 'cuelinks'
+                          ? 'Cuelinks Publisher ID (numeric)'
+                          : net.slug.startsWith('amazon')
+                          ? 'Amazon Associates store tag (e.g. tag-21)'
+                          : 'Workspace partner tag / tracking ID'
+                      }
+                      className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => handleSave(net)}
+                      className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white inline-flex items-center gap-1.5"
+                    >
+                      {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={() => {
+                        setEditingId(null);
+                        setTagError('');
+                      }}
+                      className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {tagError && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400">{tagError}</p>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingId(net.id);
-                      setTagInput(net.partnerTag || '');
-                    }}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                  >
-                    Configure Tag
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onTestNetwork(net.id)}
-                    className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 text-white"
-                  >
-                    Test Health
-                  </button>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200 dark:border-slate-800/80">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-mono">
+                      {net.partnerTag ? `Tag: ${net.partnerTag}` : 'No tracking ID set'}
+                    </span>
+                    {net.lastVerifiedAt && (
+                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                        Verified {new Date(net.lastVerifiedAt).toLocaleString('en-IN')}
+                      </span>
+                    )}
+                    {!net.lastVerifiedAt && net.lastSyncedAt && (
+                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                        Last synced {new Date(net.lastSyncedAt).toLocaleString('en-IN')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isTesting || isSaving}
+                      onClick={() => {
+                        setEditingId(net.id);
+                        setTagInput(net.partnerTag || '');
+                        setTagError('');
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60"
+                    >
+                      Configure Tag
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isTesting || isSaving}
+                      onClick={() => handleTest(net.id)}
+                      className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white inline-flex items-center gap-1.5"
+                    >
+                      {isTesting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {isTesting ? 'Testing...' : 'Test Health'}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
-        ))}
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

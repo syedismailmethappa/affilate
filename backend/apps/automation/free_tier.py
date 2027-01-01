@@ -518,3 +518,108 @@ def check_free_tier_quota_for_generation(
         "reason": combined_reason,
         "status": summary,
     }
+
+
+def check_connector_operation_free_mode(
+    connector: Any,
+    operation: str,
+    workspace: Workspace | None = None,
+) -> dict[str, Any]:
+    """Gate affiliate API operations in Strict Free Mode without blocking documented free APIs.
+
+    Policy:
+    - Never weakens global STRICT_FREE_MODE or ₹0 budget protection.
+    - Operations explicitly documented as "free" on a connector with pricing_tier="free_documented"
+      are permitted even when STRICT_FREE_MODE=True.
+    - Operations marked "unavailable" are rejected honestly with status="product_feed_unavailable".
+    - Operations marked "paid" are blocked with status="paid_operation_blocked".
+    - Connectors/operations with unknown/unverified pricing remain disabled_by_default (pricing_unverified)
+      unless the server explicitly allows paid integrations with a non-zero budget.
+    """
+    free_cfg = get_workspace_free_mode_config(workspace)
+    strict_free = bool(free_cfg.get("strict_free_mode", True))
+    budget_inr = int(free_cfg.get("monthly_paid_api_budget_inr", 0) or 0)
+    allow_paid = bool(free_cfg.get("allow_paid_integrations", False)) and not strict_free and budget_inr > 0
+
+    pricing_tier = str(getattr(connector, "pricing_tier", "unknown") or "unknown")
+    op_map = getattr(connector, "operation_pricing", None) or {}
+    op_cost = str(op_map.get(operation, "free" if pricing_tier == "free_documented" else "unknown"))
+    connector_name = str(getattr(connector, "name", None) or getattr(connector, "slug", "Integration"))
+
+    if op_cost == "unavailable":
+        return {
+            "allowed": False,
+            "status": "product_feed_unavailable",
+            "detail_status": "product_feed_unavailable",
+            "optional_disabled": False,
+            "pricing_tier": pricing_tier,
+            "free_operation_available": False,
+            "reason": (
+                f"{connector_name} does not offer '{operation}' through its official API."
+            ),
+        }
+
+    if pricing_tier == "free_documented" and op_cost == "free":
+        return {
+            "allowed": True,
+            "status": "free_operation_available",
+            "detail_status": "free_operation_available",
+            "optional_disabled": False,
+            "pricing_tier": pricing_tier,
+            "free_operation_available": True,
+            "reason": (
+                f"{connector_name} '{operation}' is documented as free for registered publishers "
+                "and is permitted in Strict Free Mode (₹0 budget)."
+            ),
+        }
+
+    if op_cost == "paid" or pricing_tier == "paid":
+        if allow_paid:
+            return {
+                "allowed": True,
+                "status": "paid_operation_allowed",
+                "detail_status": "paid_operation_allowed",
+                "optional_disabled": False,
+                "pricing_tier": pricing_tier,
+                "free_operation_available": False,
+                "reason": f"{connector_name} paid operation permitted by server budget configuration.",
+            }
+        return {
+            "allowed": False,
+            "status": "paid_operation_blocked",
+            "detail_status": "paid_operation_blocked",
+            "optional_disabled": True,
+            "pricing_tier": pricing_tier,
+            "free_operation_available": False,
+            "reason": (
+                f"{connector_name} '{operation}' is a paid operation and is blocked in Strict Free Mode "
+                "(₹0 budget). No credits or subscriptions were activated."
+            ),
+        }
+
+    # Unknown or unverified pricing stays disabled by default in Strict Free Mode
+    is_optional_paid = bool(getattr(connector, "is_optional_paid_integration", False))
+    if (is_optional_paid or pricing_tier == "unknown") and not allow_paid:
+        return {
+            "allowed": False,
+            "status": "disabled_by_default",
+            "detail_status": "pricing_unverified",
+            "optional_disabled": True,
+            "pricing_tier": pricing_tier,
+            "free_operation_available": False,
+            "reason": (
+                f"{connector_name} is an optional paid/API integration and remains disabled by default "
+                "in Strict Free Mode (₹0 budget). Pricing is unverified as free; manual affiliate links and CSV import remain active."
+            ),
+        }
+
+    return {
+        "allowed": True,
+        "status": "allowed",
+        "detail_status": "allowed",
+        "optional_disabled": False,
+        "pricing_tier": pricing_tier,
+        "free_operation_available": pricing_tier == "free_documented",
+        "reason": f"{connector_name} '{operation}' permitted.",
+    }
+

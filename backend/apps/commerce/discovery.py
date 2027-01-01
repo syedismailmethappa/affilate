@@ -170,14 +170,13 @@ def validate_and_apply_tracking(
 
 
 def resolve_workspace_partner_tag(workspace, network: AffiliateNetwork | None = None) -> str:
-    """Lookup workspace-specific partner tracking ID from AffiliateAccount (never returns secrets)."""
+    """Lookup workspace-specific partner tracking ID from AffiliateAccount (never leaks across networks)."""
     if not workspace:
         return ""
     qs = AffiliateAccount.objects.filter(workspace=workspace).exclude(partner_tag="")
     if network is not None:
         matched = qs.filter(network=network).order_by("-last_verified_at", "-created_at").first()
-        if matched:
-            return matched.partner_tag.strip()
+        return matched.partner_tag.strip() if matched else ""
     fallback = qs.order_by("-last_verified_at", "-created_at").first()
     return fallback.partner_tag.strip() if fallback else ""
 
@@ -745,12 +744,34 @@ def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
         AffiliateAccount.objects.filter(workspace=workspace).select_related("network")
     )
     connected_api_count = sum(1 for a in accounts if a.status == AffiliateAccount.Status.CONNECTED)
+    cuelinks_account = next((a for a in accounts if getattr(a.network, "slug", "") == "cuelinks"), None)
     products_qs = Product.objects.filter(workspace=workspace)
     approved_count = products_qs.filter(status=Product.Status.APPROVED).count()
     csv_runs = AuditLog.objects.filter(workspace=workspace, action="product.csv_imported").count()
     paid_disabled = bool(free_cfg.get("strict_free_mode", True) or not free_cfg.get("allow_paid_integrations"))
+    cuelinks_connected = bool(cuelinks_account and cuelinks_account.status == AffiliateAccount.Status.CONNECTED)
 
     return [
+        {
+            "id": "cuelinks_api",
+            "name": "Cuelinks Publisher API v3 (Free)",
+            "status": (
+                "connected"
+                if cuelinks_connected
+                else (cuelinks_account.status if cuelinks_account else "pending_setup")
+            ),
+            "detail": (
+                "Connected on free publisher tier (campaigns, link conversion, offers, channels, transactions). Product feeds & individual product images are unavailable via Cuelinks API."
+                if cuelinks_connected
+                else "Free documented publisher API permitted in Strict Free Mode (₹0 budget). Verify CUELINKS_API_KEY via Test Health. Product feeds & individual product images are unavailable via Cuelinks API."
+            ),
+            "item_count": 1 if cuelinks_connected else 0,
+            "supports_auto_sync": False,
+            "optional_paid": False,
+            "pricing_tier": "free_documented",
+            "product_feed_available": False,
+            "product_images_available": False,
+        },
         {
             "id": "official_api",
             "name": "Optional Affiliate APIs",
@@ -772,7 +793,7 @@ def get_discovery_sources_status(workspace) -> list[dict[str, Any]]:
                     "id": "amazon_creators_api",
                     "name": "Amazon Creators API",
                     "status": "disabled_by_default" if paid_disabled else "pending_setup",
-                    "detail": "Optional paid integration disabled by default in Strict Free Mode.",
+                    "detail": "Optional paid/unverified integration disabled by default in Strict Free Mode.",
                     "item_count": 0,
                     "supports_auto_sync": False,
                     "optional_paid": True,
