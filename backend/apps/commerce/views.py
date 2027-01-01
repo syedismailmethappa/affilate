@@ -57,6 +57,28 @@ class AffiliateNetworkViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = AffiliateNetworkSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        standard_networks = [
+            ("amazon", "Amazon Associates India"),
+            ("cuelinks", "Cuelinks"),
+            ("admitad", "Admitad"),
+            ("vcommission", "vCommission"),
+            ("earnkaro", "EarnKaro"),
+            ("amazon-creators-india", "Amazon Creators API India"),
+        ]
+        for slug, name in standard_networks:
+            AffiliateNetwork.objects.get_or_create(
+                slug=slug,
+                defaults={
+                    "name": name,
+                    "region": "India",
+                    "supports_api": True,
+                    "supports_csv_import": True,
+                    "supports_reporting_api": True,
+                },
+            )
+        return AffiliateNetwork.objects.all().order_by("name")
+
 
 class AffiliateAccountViewSet(viewsets.ModelViewSet):
     serializer_class = AffiliateAccountSerializer

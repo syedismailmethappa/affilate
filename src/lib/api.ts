@@ -2502,13 +2502,26 @@ export interface AffiliateNetworkApiRecord {
   disclosure_note: string;
 }
 
-export function fetchAffiliateNetworks(baseUrl: string): Promise<AffiliateNetworkApiRecord[]> {
-  return apiRequest<AffiliateNetworkApiRecord[]>(baseUrl, '/commerce/networks/', { method: 'GET' });
+export function ensureArray<T>(payload: unknown): T[] {
+  if (Array.isArray(payload)) return payload as T[];
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    if (Array.isArray(obj.results)) return obj.results as T[];
+    if (Array.isArray(obj.data)) return obj.data as T[];
+    if (Array.isArray(obj.items)) return obj.items as T[];
+  }
+  return [];
 }
 
-export function fetchAffiliateAccounts(baseUrl: string, workspaceId: string): Promise<AffiliateAccountApiRecord[]> {
+export async function fetchAffiliateNetworks(baseUrl: string): Promise<AffiliateNetworkApiRecord[]> {
+  const data = await apiRequest<unknown>(baseUrl, '/commerce/networks/', { method: 'GET' });
+  return ensureArray<AffiliateNetworkApiRecord>(data);
+}
+
+export async function fetchAffiliateAccounts(baseUrl: string, workspaceId: string): Promise<AffiliateAccountApiRecord[]> {
   const qs = new URLSearchParams({ workspace: workspaceId }).toString();
-  return apiRequest<AffiliateAccountApiRecord[]>(baseUrl, `/commerce/accounts/?${qs}`, { method: 'GET' });
+  const data = await apiRequest<unknown>(baseUrl, `/commerce/accounts/?${qs}`, { method: 'GET' });
+  return ensureArray<AffiliateAccountApiRecord>(data);
 }
 
 export function createOrUpdateAffiliateAccount(
