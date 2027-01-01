@@ -234,8 +234,14 @@ def test_strict_free_mode_allows_cuelinks_free_blocks_paid_and_unverified():
 @override_settings(CUELINKS_TRACKING_TAG="293452")
 def test_cross_network_tracking_id_contamination_blocked_and_isolated():
     _, ws, _ = _make_workspace_with_owner("iso")
-    cl_net = AffiliateNetwork.objects.create(slug="cuelinks", name="Cuelinks", supports_api=True)
-    amz_net = AffiliateNetwork.objects.create(slug="amazon-creators-india", name="Amazon Creators API India", supports_api=True)
+    cl_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={"name": "Cuelinks", "supports_api": True},
+    )
+    amz_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="amazon-creators-india",
+        defaults={"name": "Amazon Creators API India", "supports_api": True},
+    )
     AffiliateAccount.objects.create(
         workspace=ws,
         network=cl_net,
@@ -279,7 +285,10 @@ def test_cross_network_tracking_id_contamination_blocked_and_isolated():
         partner_tag="293452",
         status=AffiliateAccount.Status.CONNECTED,
     )
-    legit_amz_net = AffiliateNetwork.objects.create(slug="amazon", name="Amazon Associates India")
+    legit_amz_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="amazon",
+        defaults={"name": "Amazon Associates India"},
+    )
     legit = AffiliateAccount.objects.create(
         workspace=ws,
         network=legit_amz_net,
@@ -306,7 +315,10 @@ def test_cross_network_tracking_id_contamination_blocked_and_isolated():
 @patch("requests.get")
 def test_neon_account_persistence_dedup_and_test_connection_endpoint(mock_get):
     _, ws, client = _make_workspace_with_owner("persist")
-    cl_net = AffiliateNetwork.objects.create(slug="cuelinks", name="Cuelinks", supports_api=True)
+    cl_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={"name": "Cuelinks", "supports_api": True},
+    )
 
     r1 = client.post(
         "/api/v1/commerce/accounts/",
@@ -361,7 +373,10 @@ def test_telegram_bare_merchant_link_intake_honest_pending_enrichment_and_no_dup
         destination_id="999888777",
         is_enabled=True,
     )
-    cl_net = AffiliateNetwork.objects.create(slug="cuelinks", name="Cuelinks", supports_api=True)
+    cl_net, _ = AffiliateNetwork.objects.get_or_create(
+        slug="cuelinks",
+        defaults={"name": "Cuelinks", "supports_api": True},
+    )
     AffiliateAccount.objects.create(
         workspace=ws,
         network=cl_net,
