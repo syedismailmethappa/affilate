@@ -1,33 +1,34 @@
-"""Organic Content V2 Renderer — Editorial Carousels & Motion-Rich Narrated Instagram Reels.
+"""Organic Content V2 Renderer — 100% Full-Bleed Editorial Carousels & Cinematic Reels.
 
-Upgrades static text cards into Instagram-ready creative assets at zero API cost:
-- Editorial Carousels (1080x1350 JPEG):
-  - 7 rotating light/dark magazine design styles
-  - Distinct layouts: cover_hero_photo, full_photo_tip, split_editorial,
-    comparison_card (Avoid vs Do), diagram_visual (8 original vector diagrams),
-    checklist_card, summary_cta
-  - Full-width photography from Pexels/Pixabay/workspace media with readability scrims
-  - High-contrast dual Tamil + English shaping (HarfBuzz/RAQM)
-- Professional Instagram Reels (1080x1920 H.264/AAC 30fps MP4, 15-30s):
-  - Scene cuts every 2-4 seconds synced to real voiceover cues
-  - Stock video clips OR high-res photos with smooth Ken Burns camera movement
-  - Strong visual hook within the first 2 seconds
-  - Smooth xfade scene transitions
-  - Bold animated ASS captions inside Instagram Reels UI safe zones
-  - Auto-ducked copyright-free background music under Tamil/English narration
-  - Subtle corner ISMAA watermark
+Enforces mandatory full-screen, edge-to-edge Instagram design rules at zero cost:
+- Zero borders, zero letterboxing, zero decorative frames
+- Zero dashboard cards, zero boxed layouts, zero plain solid-color backgrounds
+- Zero presentation-style slides
+- Aspect-ratio-preserving focal-point cover cropping (never stretches or distorts)
+- Photography or video covers 100% of the canvas on every single slide/scene
+- Subtle dark directional gradient scrims behind text for crisp readability
+- Small transparent ISMAA watermark (alpha composited)
+- Carousels (1080x1350 JPEG):
+  - Unique relevant authorized photograph per slide
+  - Magazine-style typography with short 5-8 word headlines & minimal supporting text
+  - Smart placement based on detected focal point so text avoids covering the subject
+- Reels (1080x1920 H.264/AAC 30fps MP4, 15-30s):
+  - Real-world vertical footage (or focal-cropped photo with smooth Ken Burns motion)
+  - Smooth xfade cinematic transitions
+  - Large clean animated text directly over footage (no opaque subtitle boxes)
+  - Strict Instagram safe zones (top=185, bottom=380, left=72, right=132)
+  - Natural Tamil/English voiceover + auto-ducked authorized background music
 """
 from __future__ import annotations
 
 import logging
-import math
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
 
 from apps.automation.organic_planner import DESIGN_STYLES
 from .image_renderer import (
@@ -52,7 +53,7 @@ from .subtitles import _fmt_ass_time, _format_ass_mixed_line, _wrap_caption_line
 
 logger = logging.getLogger(__name__)
 
-RENDERER_VERSION_V2 = "organic-v2"
+RENDERER_VERSION_V2 = "organic-v2-fullbleed"
 
 # Instagram Reels UI safe zones on 1080x1920 canvas
 REEL_SAFE_TOP = 185
@@ -60,7 +61,26 @@ REEL_SAFE_BOTTOM = 380
 REEL_SAFE_LEFT = 72
 REEL_SAFE_RIGHT = 132
 
+MAX_HEADLINE_WORDS = 8
+MAX_SUPPORTING_WORDS = 16
+
 _STYLE_BY_ID: dict[str, dict[str, str]] = {s["id"]: s for s in DESIGN_STYLES}
+
+# Map legacy layout identifiers onto strictly full-bleed magazine layouts (zero cards/boxes)
+_LAYOUT_NORMALIZATION: dict[str, str] = {
+    "cover_hero_photo": "magazine_cover_bleed",
+    "magazine_cover_bleed": "magazine_cover_bleed",
+    "full_photo_tip": "magazine_bottom_editorial",
+    "split_editorial": "magazine_bottom_editorial",
+    "magazine_bottom_editorial": "magazine_bottom_editorial",
+    "comparison_card": "magazine_upper_editorial",
+    "magazine_upper_editorial": "magazine_upper_editorial",
+    "diagram_visual": "magazine_side_accent",
+    "checklist_card": "magazine_side_accent",
+    "magazine_side_accent": "magazine_side_accent",
+    "summary_cta": "magazine_cta_bleed",
+    "magazine_cta_bleed": "magazine_cta_bleed",
+}
 
 
 def _resolve_style(style_id: str | None) -> dict[str, str]:
@@ -69,48 +89,178 @@ def _resolve_style(style_id: str | None) -> dict[str, str]:
     return DESIGN_STYLES[0]
 
 
-def _cover_crop_resize(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    """Center-crop and resize any image to fill (target_w, target_h) with zero stretching."""
+def clamp_headline_words(text: str, *, max_words: int = MAX_HEADLINE_WORDS) -> str:
+    """Keep magazine headlines punchy (5-8 words max) without breaking Unicode clusters."""
+    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words]).rstrip(",.;:-—")
+
+
+def clamp_supporting_words(text: str, *, max_words: int = MAX_SUPPORTING_WORDS) -> str:
+    """Keep supporting copy crisp and minimal over full-bleed photography."""
+    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
+    if len(words) <= max_words:
+        return " ".join(words)
+    clipped = " ".join(words[:max_words]).rstrip(",.;:-—")
+    return clipped if clipped.endswith((".", "!", "?")) else f"{clipped}."
+
+
+def detect_focal_point(img: Image.Image) -> tuple[float, float]:
+    """Estimate the main visual subject centroid (fx, fy in 0..1) using pure-Pillow edge energy."""
+    thumb = img.convert("L")
+    tw, th = thumb.size
+    scale = 96.0 / max(1, max(tw, th))
+    nw = max(16, int(round(tw * scale)))
+    nh = max(16, int(round(th * scale)))
+    small = thumb.resize((nw, nh), Image.Resampling.BILINEAR)
+
+    # Approximate horizontal + vertical gradient magnitude using shifted image diffs
+    shifted_x = small.transform((nw, nh), Image.Transform.AFFINE, (1, 0, -1, 0, 1, 0))
+    shifted_y = small.transform((nw, nh), Image.Transform.AFFINE, (1, 0, 0, 0, 1, -1))
+    gx = ImageChops.difference(small, shifted_x)
+    gy = ImageChops.difference(small, shifted_y)
+    energy = ImageChops.add(gx, gy)
+    px = energy.load()
+
+    # Ignore outer 4% edge margin so border contrast doesn't pull focal point
+    margin_x = max(1, int(nw * 0.04))
+    margin_y = max(1, int(nh * 0.04))
+    total_w = 0.0
+    sum_x = 0.0
+    sum_y = 0.0
+    for y in range(margin_y, nh - margin_y):
+        for x in range(margin_x, nw - margin_x):
+            val = float(px[x, y])
+            if val < 14.0:
+                continue
+            weight = val * val
+            total_w += weight
+            sum_x += x * weight
+            sum_y += y * weight
+
+    if total_w <= 0.0:
+        return (0.5, 0.45)
+    fx = max(0.15, min(0.85, (sum_x / total_w) / nw))
+    fy = max(0.15, min(0.85, (sum_y / total_w) / nh))
+    return (round(fx, 3), round(fy, 3))
+
+
+def _focal_cover_crop_resize(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+) -> tuple[Image.Image, dict[str, Any]]:
+    """Aspect-ratio-preserving cover crop anchored to detected subject focal point (zero distortion)."""
     src = img.convert("RGB")
     sw, sh = src.size
     if sw <= 0 or sh <= 0:
-        return Image.new("RGB", (target_w, target_h), (15, 23, 42))
+        raise ValueError("Source image has invalid dimensions for full-bleed cover crop.")
+
+    fx, fy = detect_focal_point(src)
     target_ratio = target_w / target_h
     src_ratio = sw / sh
+
     if src_ratio > target_ratio:
-        new_w = int(sh * target_ratio)
-        left = (sw - new_w) // 2
-        src = src.crop((left, 0, left + new_w, sh))
+        crop_h = sh
+        crop_w = max(1, int(round(sh * target_ratio)))
+        cx = int(round(fx * sw))
+        left = max(0, min(sw - crop_w, cx - crop_w // 2))
+        top = 0
     else:
-        new_h = int(sw / target_ratio)
-        top = (sh - new_h) // 2
-        src = src.crop((0, top, sw, top + new_h))
-    return src.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        crop_w = sw
+        crop_h = max(1, int(round(sw / target_ratio)))
+        cy = int(round(fy * sh))
+        top = max(0, min(sh - crop_h, cy - crop_h // 2))
+        left = 0
+
+    cropped = src.crop((left, top, left + crop_w, top + crop_h))
+    # Verify aspect ratio preserved before final uniform resize (never stretches)
+    crop_ratio = crop_w / max(1, crop_h)
+    ar_drift = abs(crop_ratio - target_ratio) / target_ratio
+    if ar_drift > 0.03:
+        raise ValueError(f"Aspect ratio distortion detected during crop (drift={ar_drift:.3f}).")
+
+    # Map focal point into output canvas coordinates (0..1) so text placement avoids the subject
+    out_fx = max(0.0, min(1.0, (fx * sw - left) / max(1, crop_w)))
+    out_fy = max(0.0, min(1.0, (fy * sh - top) / max(1, crop_h)))
+
+    resized = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    return resized, {
+        "source_width": sw,
+        "source_height": sh,
+        "focal_x": round(out_fx, 3),
+        "focal_y": round(out_fy, 3),
+        "ar_drift": round(ar_drift, 4),
+        "stretched": False,
+    }
 
 
-def _apply_gradient_scrim(
+def _apply_directional_scrim(
     base: Image.Image,
     *,
-    top_alpha: int = 110,
-    bottom_alpha: int = 225,
-    color_rgb: tuple[int, int, int] = (7, 11, 22),
+    zone: str = "bottom",
+    top_alpha: int = 125,
+    bottom_alpha: int = 215,
+    color_rgb: tuple[int, int, int] = (6, 10, 18),
 ) -> Image.Image:
-    """Overlay smooth editorial vertical scrim so white headlines stay crisp over any photo."""
+    """Apply subtle dark gradient scrim behind typography while keeping the photo's subject clear."""
     w, h = base.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
-    steps = 120
+    steps = 135
     band_h = h / steps
+
     for i in range(steps):
         t = i / max(1, steps - 1)
-        # Stronger darkening at top (badge/watermark) and bottom (headline/caption)
-        if t < 0.35:
-            a = int(top_alpha * (1.0 - t / 0.35))
-        elif t > 0.45:
-            a = int(bottom_alpha * ((t - 0.45) / 0.55) ** 1.15)
+        if zone == "top":
+            # Stronger darkening in upper third, clear subject below
+            if t < 0.50:
+                a = int(top_alpha * ((1.0 - t / 0.50) ** 1.1))
+            elif t > 0.80:
+                a = int(95 * ((t - 0.80) / 0.20))
+            else:
+                a = 0
+        elif zone == "center":
+            # Soft vignette + gentle middle band for CTA typography
+            dist = abs(t - 0.56)
+            mid_a = int(175 * max(0.0, 1.0 - dist / 0.34) ** 1.35)
+            edge_a = int(90 * max(0.0, (0.16 - min(t, 1.0 - t)) / 0.16))
+            a = max(mid_a, edge_a)
+        elif zone == "left":
+            # Vertical scrim handled below; keep subtle top/bottom vignette
+            if t < 0.22:
+                a = int(95 * (1.0 - t / 0.22))
+            elif t > 0.58:
+                a = int(bottom_alpha * ((t - 0.58) / 0.42) ** 1.2)
+            else:
+                a = 0
         else:
-            a = 20
-        od.rectangle([(0, int(i * band_h)), (w, int((i + 1) * band_h) + 1)], fill=(*color_rgb, max(0, min(255, a))))
+            # Default bottom: crisp clear upper/center photo, smooth dark fade behind lower headline
+            if t < 0.18:
+                a = int(85 * (1.0 - t / 0.18))
+            elif t > 0.48:
+                a = int(bottom_alpha * ((t - 0.48) / 0.52) ** 1.2)
+            else:
+                a = 0
+        if a > 0:
+            od.rectangle(
+                [(0, int(i * band_h)), (w, int((i + 1) * band_h) + 1)],
+                fill=(*color_rgb, max(0, min(255, a))),
+            )
+
+    if zone == "left":
+        h_steps = 80
+        bw = w / h_steps
+        for j in range(h_steps):
+            tx = j / max(1, h_steps - 1)
+            if tx < 0.68:
+                ax = int(155 * ((1.0 - tx / 0.68) ** 1.35))
+                od.rectangle(
+                    [(int(j * bw), 0), (int((j + 1) * bw) + 1, h)],
+                    fill=(*color_rgb, max(0, min(255, ax))),
+                )
+
     return Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
 
 
@@ -120,7 +270,7 @@ def _wrap_text_tracked(
     max_width: float,
     latin_font,
     tamil_font,
-    max_lines: int = 4,
+    max_lines: int = 3,
     label: str = "text",
 ) -> tuple[list[str], list[str]]:
     """Wrap mixed EN/TA text and emit clipping warnings when copy overflows max_lines."""
@@ -131,7 +281,7 @@ def _wrap_text_tracked(
     warnings: list[str] = []
     cur = words[0]
     overflowed = False
-    for idx, word in enumerate(words[1:], start=1):
+    for word in words[1:]:
         trial = f"{cur} {word}"
         if _measure_mixed_width(draw, trial, latin_font, tamil_font) <= max_width:
             cur = trial
@@ -148,205 +298,124 @@ def _wrap_text_tracked(
     return lines[:max_lines], warnings
 
 
-def _draw_rich_backdrop(size: tuple[int, int], style: dict[str, str], seed_idx: int = 1) -> Image.Image:
-    """Create a rich, layered editorial backdrop (radial glow + subtle grid texture — never flat blank)."""
-    w, h = size
-    bg_rgb = _hex_to_rgb(style["bg"])
-    acc_rgb = _hex_to_rgb(style["accent"])
-    img = Image.new("RGB", (w, h), bg_rgb)
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-
-    # Diagonal soft spotlight blooms
-    cx1 = int(w * (0.2 if seed_idx % 2 == 0 else 0.82))
-    cy1 = int(h * 0.18)
-    cx2 = int(w * (0.85 if seed_idx % 2 == 0 else 0.15))
-    cy2 = int(h * 0.78)
-    alpha_scale = 0.22 if style["mode"] == "dark" else 0.14
-    for r, frac in ((460, 0.25), (320, 0.45), (180, 0.75)):
-        a = int(255 * alpha_scale * frac)
-        gd.ellipse([(cx1 - r, cy1 - r), (cx1 + r, cy1 + r)], fill=(*acc_rgb, a))
-        gd.ellipse([(cx2 - r, cy2 - r), (cx2 + r, cy2 + r)], fill=(*acc_rgb, max(10, a // 2)))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=65))
-    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
-
-    # Subtle architectural dot/line grid texture
-    draw = ImageDraw.Draw(img)
-    grid_col = (
-        tuple(min(255, c + 16) for c in bg_rgb)
-        if style["mode"] == "dark"
-        else tuple(max(0, c - 14) for c in bg_rgb)
-    )
-    step = 90
-    for gx in range(step, w, step):
-        draw.line([(gx, 0), (gx, h)], fill=grid_col, width=1)
-    for gy in range(step, h, step):
-        draw.line([(0, gy), (w, gy)], fill=grid_col, width=1)
-    return img
-
-
-def _draw_topic_diagram(
-    img: Image.Image,
-    box: tuple[int, int, int, int],
-    diagram_type: str,
-    style: dict[str, str],
+def _draw_shadowed_mixed_text(
+    base_img: Image.Image,
+    xy: tuple[float, float],
+    text: str,
+    *,
+    fill: str,
+    latin_font,
+    tamil_font,
+    alpha: int = 255,
+    centered: bool = False,
+    shadow_alpha: int = 120,
 ) -> None:
-    """Render an original, high-contrast topic-specific vector diagram inside `box`."""
-    x0, y0, x1, y1 = box
-    w = x1 - x0
-    h = y1 - y0
-    draw = ImageDraw.Draw(img)
-    surface = style["surface"]
-    accent = style["accent"]
-    muted = style["muted"]
-    text_col = style["text"]
-    is_dark = style["mode"] == "dark"
-    track_col = "#1E293B" if is_dark else "#E2E8F0"
-    warn_col = "#F43F5E"
-    ok_col = "#10B981"
+    """Draw crisp RGBA-composited typography with soft drop shadow directly over photography."""
+    layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
+    ld = ImageDraw.Draw(layer)
+    x, y = xy
+    fg = (*_hex_to_rgb(fill), max(0, min(255, alpha)))
+    sh = (0, 0, 0, max(0, min(255, shadow_alpha)))
 
-    draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=28, fill=surface, outline=accent, width=3)
-    lbl_lat, lbl_ta = _load_font_pair(None, 24, bold=True)
-    sm_lat, sm_ta = _load_font_pair(None, 20, bold=False)
-
-    cx = (x0 + x1) // 2
-    pad = 48
-
-    if diagram_type == "battery_curve":
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "BATTERY HEALTH ZONE", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        bar_y = y0 + h // 2 - 36
-        bar_x0, bar_x1 = x0 + pad, x1 - pad
-        bw = bar_x1 - bar_x0
-        draw.rounded_rectangle([(bar_x0, bar_y), (bar_x1, bar_y + 72)], radius=18, fill=track_col)
-        # Red low zone (0-20%), Green sweet spot (20-80%), Amber high (80-100%)
-        draw.rounded_rectangle([(bar_x0, bar_y), (bar_x0 + int(bw * 0.2), bar_y + 72)], radius=14, fill=warn_col)
-        draw.rectangle([(bar_x0 + int(bw * 0.2), bar_y), (bar_x0 + int(bw * 0.8), bar_y + 72)], fill=ok_col)
-        draw.rounded_rectangle([(bar_x0 + int(bw * 0.8), bar_y), (bar_x1, bar_y + 72)], radius=14, fill="#F59E0B")
-        _draw_centered_mixed_text(draw, bar_x0 + bw * 0.1, bar_y + 92, "0-20%", fill=warn_col, latin_font=sm_lat, tamil_font=sm_ta)
-        _draw_centered_mixed_text(draw, bar_x0 + bw * 0.5, bar_y + 92, "SWEET SPOT (COOL)", fill=ok_col, latin_font=lbl_lat, tamil_font=lbl_ta)
-        _draw_centered_mixed_text(draw, bar_x0 + bw * 0.9, bar_y + 92, "HOT 100%", fill="#F59E0B", latin_font=sm_lat, tamil_font=sm_ta)
-        # Battery tip nub
-        draw.rounded_rectangle([(bar_x1 + 4, bar_y + 20), (bar_x1 + 20, bar_y + 52)], radius=6, fill=accent)
-
-    elif diagram_type == "usbc_lanes":
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "SAME PLUG · DIFFERENT WIRING", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        rows = [("Basic Charge Cable", 0.35, "#F59E0B"), ("Fast Charge + Data", 0.72, accent), ("Full Speed Certified", 1.0, ok_col)]
-        ry = y0 + 100
-        for label, frac, col in rows:
-            _draw_mixed_text(draw, (x0 + pad, ry), label, fill=text_col, latin_font=sm_lat, tamil_font=sm_ta)
-            bx0, bx1 = x0 + pad, x1 - pad
-            draw.rounded_rectangle([(bx0, ry + 34), (bx1, ry + 60)], radius=13, fill=track_col)
-            draw.rounded_rectangle([(bx0, ry + 34), (bx0 + int((bx1 - bx0) * frac), ry + 60)], radius=13, fill=col)
-            ry += 92
-
-    elif diagram_type == "wifi_waves":
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "ROUTER PLACEMENT COVERAGE", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        # Floorplan box
-        fx0, fy0, fx1, fy1 = x0 + pad, y0 + 88, x1 - pad, y1 - 68
-        draw.rounded_rectangle([(fx0, fy0), (fx1, fy1)], radius=16, outline=muted, width=3)
-        rcx, rcy = (fx0 + fx1) // 2, (fy0 + fy1) // 2
-        for rad in (60, 115, 170):
-            if rcy - rad > fy0 - 10 and rcx - rad > fx0:
-                draw.ellipse([(rcx - rad, rcy - rad), (rcx + rad, rcy + rad)], outline=accent, width=3)
-        draw.ellipse([(rcx - 16, rcy - 16), (rcx + 16, rcy + 16)], fill=ok_col)
-        _draw_centered_mixed_text(draw, rcx, fy1 + 18, "CENTER + ELEVATED = EVEN SIGNAL", fill=ok_col, latin_font=sm_lat, tamil_font=sm_ta)
-
-    elif diagram_type == "ip_matrix":
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "DECODING IP RATING DIGITS", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        cw = (w - pad * 3) // 2
-        c1x = x0 + pad
-        c2x = c1x + cw + pad
-        cy0, cy1 = y0 + 100, y1 - 54
-        draw.rounded_rectangle([(c1x, cy0), (c1x + cw, cy1)], radius=20, fill=track_col, outline=accent, width=2)
-        draw.rounded_rectangle([(c2x, cy0), (c2x + cw, cy1)], radius=20, fill=track_col, outline=ok_col, width=2)
-        big_lat, big_ta = _load_font_pair(None, 56, bold=True)
-        _draw_centered_mixed_text(draw, c1x + cw / 2, cy0 + 26, "1st", fill=accent, latin_font=big_lat, tamil_font=big_ta)
-        _draw_centered_mixed_text(draw, c1x + cw / 2, cy0 + 108, "DUST PROTECTION", fill=text_col, latin_font=lbl_lat, tamil_font=lbl_ta)
-        _draw_centered_mixed_text(draw, c2x + cw / 2, cy0 + 26, "2nd", fill=ok_col, latin_font=big_lat, tamil_font=big_ta)
-        _draw_centered_mixed_text(draw, c2x + cw / 2, cy0 + 108, "WATER PROTECTION", fill=text_col, latin_font=lbl_lat, tamil_font=lbl_ta)
-
-    elif diagram_type in ("storage_bars", "review_bars", "comparison_bars"):
-        title_txt = {
-            "storage_bars": "WHERE SPACE HIDES",
-            "review_bars": "SIGNAL VS NOISE",
-            "comparison_bars": "LONG-TERM VALUE CHECK",
-        }[diagram_type]
-        bars = {
-            "storage_bars": [("App Caches", 0.78, accent), ("Duplicates", 0.56, "#F59E0B"), ("Old Downloads", 0.42, ok_col)],
-            "review_bars": [("Recurring Flaws", 0.85, warn_col), ("Long-Term Notes", 0.76, ok_col), ("One-Line Hype", 0.25, muted)],
-            "comparison_bars": [("Daily Frequency", 0.88, ok_col), ("Easy Care/Spares", 0.74, accent), ("Flashy Extras", 0.28, "#F59E0B")],
-        }[diagram_type]
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), title_txt, fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        ry = y0 + 100
-        for label, frac, col in bars:
-            _draw_mixed_text(draw, (x0 + pad, ry), label, fill=text_col, latin_font=sm_lat, tamil_font=sm_ta)
-            bx0, bx1 = x0 + pad, x1 - pad
-            draw.rounded_rectangle([(bx0, ry + 34), (bx1, ry + 62)], radius=14, fill=track_col)
-            draw.rounded_rectangle([(bx0, ry + 34), (bx0 + int((bx1 - bx0) * frac), ry + 62)], radius=14, fill=col)
-            ry += 92
-
-    elif diagram_type == "decision_flow":
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "SMART DECISION FLOW", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        steps = ["1. DEFINE NEED", "2. PAUSE & COMPARE", "3. VERIFY SUPPORT"]
-        sw = (w - pad * 2 - 48) // 3
-        sy0, sy1 = y0 + 120, y1 - 80
-        for idx, st in enumerate(steps):
-            sx0 = x0 + pad + idx * (sw + 24)
-            sx1 = sx0 + sw
-            draw.rounded_rectangle([(sx0, sy0), (sx1, sy1)], radius=20, fill=track_col, outline=accent if idx != 2 else ok_col, width=3)
-            _draw_centered_mixed_text(draw, (sx0 + sx1) / 2, (sy0 + sy1) / 2 - 14, st, fill=text_col, latin_font=sm_lat, tamil_font=sm_ta)
-            if idx < 2:
-                ax = sx1 + 4
-                ay = (sy0 + sy1) // 2
-                draw.line([(ax, ay), (ax + 16, ay)], fill=accent, width=4)
-                draw.polygon([(ax + 16, ay - 7), (ax + 24, ay), (ax + 16, ay + 7)], fill=accent)
-
+    if centered:
+        _draw_centered_mixed_text(ld, x + 2, y + 3, text, fill=sh, latin_font=latin_font, tamil_font=tamil_font)
+        _draw_centered_mixed_text(ld, x, y, text, fill=fg, latin_font=latin_font, tamil_font=tamil_font)
     else:
-        # kitchen_flow / checklist_grid
-        _draw_mixed_text(draw, (x0 + pad, y0 + 28), "QUICK ACTION CHECKLIST", fill=accent, latin_font=lbl_lat, tamil_font=lbl_ta)
-        items = ["Keep Space Clear", "Avoid Overloading", "Check Care Label", "Save Digital Bill"]
-        cell_w = (w - pad * 3) // 2
-        cell_h = (h - 140) // 2
-        for idx, item in enumerate(items):
-            col_i = idx % 2
-            row_i = idx // 2
-            cx0 = x0 + pad + col_i * (cell_w + pad)
-            cy0 = y0 + 96 + row_i * (cell_h + 18)
-            draw.rounded_rectangle([(cx0, cy0), (cx0 + cell_w, cy0 + cell_h)], radius=18, fill=track_col, outline=accent, width=2)
-            # Check dot
-            draw.ellipse([(cx0 + 20, cy0 + cell_h // 2 - 14), (cx0 + 48, cy0 + cell_h // 2 + 14)], fill=ok_col)
-            _draw_mixed_text(draw, (cx0 + 62, cy0 + cell_h // 2 - 14), item, fill=text_col, latin_font=sm_lat, tamil_font=sm_ta)
+        _draw_mixed_text(ld, (x + 2, y + 3), text, fill=sh, latin_font=latin_font, tamil_font=tamil_font)
+        _draw_mixed_text(ld, (x, y), text, fill=fg, latin_font=latin_font, tamil_font=tamil_font)
+    composited = Image.alpha_composite(base_img.convert("RGBA"), layer).convert("RGB")
+    base_img.paste(composited)
 
 
-def _draw_watermark_and_footer(
+def _draw_transparent_watermark_and_chrome(
     img: Image.Image,
     *,
     brand_name: str,
     instagram_handle: str,
-    style: dict[str, str],
+    accent_hex: str,
     slide_index: int,
     total_slides: int,
-    over_photo: bool = False,
 ) -> None:
+    """Render small transparent ISMAA watermark + minimal hairline slide indicator (no boxes/frames)."""
     w, h = img.size
-    draw = ImageDraw.Draw(img)
-    wm_lat, wm_ta = _load_font_pair(None, 24, bold=True)
+    wm_lat, wm_ta = _load_font_pair(None, 23, bold=True)
+    meta_lat, meta_ta = _load_font_pair(None, 21, bold=False)
     clean_handle = (instagram_handle or "ismaa_products24l7").lstrip("@")
-    fg = "#FFFFFF" if over_photo else style["text"]
-    acc = style["accent"]
 
-    # Small clean ISMAA watermark top-left + slide counter top-right
-    _draw_mixed_text(draw, (64, 52), brand_name.upper(), fill=fg, latin_font=wm_lat, tamil_font=wm_ta)
+    # Small transparent ISMAA watermark top-left (~42% opacity)
+    _draw_shadowed_mixed_text(
+        img,
+        (56, 46),
+        (brand_name or "ISMAA").upper(),
+        fill="#FFFFFF",
+        latin_font=wm_lat,
+        tamil_font=wm_ta,
+        alpha=110,
+        shadow_alpha=75,
+    )
+
+    # Minimal slide number top-right (~55% opacity)
+    tmp_d = ImageDraw.Draw(img)
     counter = f"{slide_index:02d} / {total_slides:02d}"
-    cw = _measure_mixed_width(draw, counter, wm_lat, wm_ta)
-    _draw_mixed_text(draw, (w - 64 - cw, 52), counter, fill=fg, latin_font=wm_lat, tamil_font=wm_ta)
+    cw = _measure_mixed_width(tmp_d, counter, meta_lat, meta_ta)
+    _draw_shadowed_mixed_text(
+        img,
+        (w - 56 - cw, 48),
+        counter,
+        fill="#FFFFFF",
+        latin_font=meta_lat,
+        tamil_font=meta_ta,
+        alpha=145,
+        shadow_alpha=85,
+    )
 
-    # Bottom hairline footer
-    foot_y = h - 78
-    _draw_mixed_text(draw, (64, foot_y), f"@{clean_handle}", fill=fg, latin_font=wm_lat, tamil_font=wm_ta)
-    swipe = "SWIPE ->" if slide_index < total_slides else "SAVE THIS"
-    sw = _measure_mixed_width(draw, swipe, wm_lat, wm_ta)
-    _draw_mixed_text(draw, (w - 64 - sw, foot_y), swipe, fill=acc, latin_font=wm_lat, tamil_font=wm_ta)
+    # Minimal subtle bottom handle & swipe cue
+    foot_y = h - 68
+    _draw_shadowed_mixed_text(
+        img,
+        (56, foot_y),
+        f"@{clean_handle}",
+        fill="#FFFFFF",
+        latin_font=meta_lat,
+        tamil_font=meta_ta,
+        alpha=135,
+        shadow_alpha=85,
+    )
+    cue = "SWIPE" if slide_index < total_slides else "SAVE"
+    sw = _measure_mixed_width(tmp_d, cue, wm_lat, wm_ta)
+    _draw_shadowed_mixed_text(
+        img,
+        (w - 56 - sw, foot_y - 1),
+        cue,
+        fill=accent_hex,
+        latin_font=wm_lat,
+        tamil_font=wm_ta,
+        alpha=185,
+        shadow_alpha=90,
+    )
+
+
+def _create_reel_gradient_scrim_png(output_path: Path, size: tuple[int, int] = (1080, 1920)) -> Path:
+    """Create a transparent RGBA vertical scrim PNG so Reels text stays legible over any footage."""
+    w, h = size
+    scrim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(scrim)
+    steps = 160
+    band_h = h / steps
+    for i in range(steps):
+        t = i / max(1, steps - 1)
+        if t < 0.20:
+            # Subtle top fade behind transparent ISMAA watermark
+            a = int(105 * ((1.0 - t / 0.20) ** 1.3))
+        elif t > 0.56:
+            # Subtle cinematic bottom gradient behind animated captions (safe zone)
+            a = int(195 * ((t - 0.56) / 0.44) ** 1.25)
+        else:
+            a = 0
+        if a > 0:
+            draw.rectangle([(0, int(i * band_h)), (w, int((i + 1) * band_h) + 1)], fill=(4, 8, 16, a))
+    scrim.save(str(output_path), format="PNG")
+    return output_path
 
 
 def render_editorial_slide_v2(
@@ -361,228 +430,183 @@ def render_editorial_slide_v2(
     slide_index: int = 1,
     total_slides: int = 1,
     size: tuple[int, int] = (1080, 1350),
+    require_real_photo: bool = True,
 ) -> dict[str, Any]:
-    """Render one editorial 1080x1350 carousel slide using varied magazine layouts."""
+    """Render one 100% full-bleed magazine carousel slide (no cards, no borders, no solid fills)."""
     w, h = size
     style = _resolve_style(style_id or slide.get("design_style"))
-    layout = str(slide.get("layout") or ("cover_hero_photo" if slide_index == 1 else "split_editorial"))
-    heading = str(slide.get("heading") or "").strip()
-    body = str(slide.get("body") or "").strip()
-    subtitle = str(slide.get("subtitle_ta") or slide.get("subtitle_en") or "").strip()
-    diagram_type = str(slide.get("diagram_type") or "checklist_grid")
-    badge_label = category.replace("_", " ").upper()
+    raw_layout = str(slide.get("layout") or ("magazine_cover_bleed" if slide_index == 1 else "magazine_bottom_editorial"))
+    layout = _LAYOUT_NORMALIZATION.get(raw_layout, "magazine_bottom_editorial")
 
-    has_photo = bool(photo_path and Path(photo_path).exists())
+    raw_heading = str(slide.get("heading") or "").strip()
+    raw_body = str(slide.get("body") or "").strip()
+    heading = clamp_headline_words(raw_heading, max_words=MAX_HEADLINE_WORDS)
+    body = clamp_supporting_words(raw_body, max_words=MAX_SUPPORTING_WORDS)
+    kicker = category.replace("_", " ").upper()[:24]
+
     photo_img: Image.Image | None = None
+    has_photo = bool(photo_path and Path(photo_path).exists())
     if has_photo:
         try:
             with Image.open(str(photo_path)) as raw:
                 photo_img = raw.convert("RGB")
                 photo_img = ImageEnhance.Contrast(photo_img).enhance(1.06)
                 photo_img = ImageEnhance.Color(photo_img).enhance(1.08)
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to open slide %d photo: %s", slide_index, exc)
             photo_img = None
             has_photo = False
 
+    if photo_img is None:
+        if require_real_photo:
+            raise RuntimeError(
+                f"Slide {slide_index} rejected: full-bleed photography is required (no text-only or solid-color slides)."
+            )
+        # Only reachable when explicitly invoked with require_real_photo=False
+        raise RuntimeError(f"Slide {slide_index} missing photograph.")
+
+    img, crop_meta = _focal_cover_crop_resize(photo_img, w, h)
+    focal_y = float(crop_meta["focal_y"])
     warnings: list[str] = []
-    h_lat, h_ta = _load_font_pair(None, 64 if layout == "cover_hero_photo" else 52, bold=True)
-    b_lat, b_ta = _load_font_pair(None, 36, bold=False)
-    tag_lat, tag_ta = _load_font_pair(None, 24, bold=True)
+    if len(raw_heading.split()) > MAX_HEADLINE_WORDS:
+        warnings.append(f"Headline condensed from {len(raw_heading.split())} to {MAX_HEADLINE_WORDS} words.")
 
-    if layout == "cover_hero_photo":
-        if photo_img:
-            img = _cover_crop_resize(photo_img, w, h)
-            img = _apply_gradient_scrim(img, top_alpha=130, bottom_alpha=240, color_rgb=(8, 12, 24))
-            over_photo = True
-            txt_col, sub_col = "#FFFFFF", "#E2E8F0"
-        else:
-            img = _draw_rich_backdrop((w, h), style, seed_idx=slide_index)
-            _draw_topic_diagram(img, (64, 150, w - 64, 590), diagram_type, style)
-            over_photo = False
-            txt_col, sub_col = style["text"], style["muted"]
+    # Dynamically shift typography away from the detected main subject when needed
+    text_zone = "bottom"
+    if layout == "magazine_upper_editorial":
+        text_zone = "top" if focal_y >= 0.42 else "bottom"
+    elif layout == "magazine_bottom_editorial":
+        text_zone = "top" if focal_y > 0.64 else "bottom"
+    elif layout == "magazine_cover_bleed":
+        text_zone = "top" if focal_y > 0.66 else "bottom"
+    elif layout == "magazine_cta_bleed":
+        text_zone = "center"
+    elif layout == "magazine_side_accent":
+        text_zone = "left"
 
-        draw = ImageDraw.Draw(img)
-        pill_y = 665 if not photo_img else 680
-        draw.rounded_rectangle([(64, pill_y), (64 + 340, pill_y + 46)], radius=23, fill=style["accent"])
-        _draw_mixed_text(draw, (86, pill_y + 10), badge_label[:22], fill="#0B1120", latin_font=tag_lat, tamil_font=tag_ta)
-        y = pill_y + 72
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 128, h_lat, h_ta, max_lines=4, label="cover_heading")
-        warnings.extend(w1)
-        for ln in lines:
-            _draw_mixed_text(draw, (64, y), ln, fill=txt_col, latin_font=h_lat, tamil_font=h_ta)
+    img = _apply_directional_scrim(img, zone=text_zone, top_alpha=175, bottom_alpha=215)
+    draw = ImageDraw.Draw(img)
+
+    margin_x = 64
+    max_text_w = w - margin_x * 2
+    accent = style["accent"]
+    kicker_lat, kicker_ta = _load_font_pair(None, 23, bold=True)
+    body_lat, body_ta = _load_font_pair(None, 32, bold=False)
+
+    if layout == "magazine_cover_bleed":
+        h_lat, h_ta = _load_font_pair(None, 80, bold=True)
+        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="cover_headline")
+        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="cover_sub")
+        warnings.extend(w1 + w2)
+
+        block_h = 40 + len(h_lines) * 90 + (18 + len(b_lines) * 42 if b_lines else 0)
+        start_y = 132 if text_zone == "top" else (h - 118 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), kicker, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        y = start_y + 42
+        for ln in h_lines:
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
+            y += 90
+        if b_lines:
+            y += 14
+            for ln in b_lines:
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
+                y += 42
+
+    elif layout == "magazine_cta_bleed":
+        h_lat, h_ta = _load_font_pair(None, 72, bold=True)
+        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w - 40, h_lat, h_ta, max_lines=2, label="cta_headline")
+        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w - 60, body_lat, body_ta, max_lines=2, label="cta_body")
+        warnings.extend(w1 + w2)
+        total_h = 40 + len(h_lines) * 82 + 24 + len(b_lines) * 44 + 62
+        y = (h - total_h) // 2 + 40
+        _draw_shadowed_mixed_text(img, (w / 2, y), "SAVE & FOLLOW", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, centered=True, shadow_alpha=130)
+        y += 44
+        for ln in h_lines:
+            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, centered=True, shadow_alpha=145)
+            y += 82
+        # Delicate accent hairline (no box)
+        hair = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(hair).line([(w // 2 - 48, y + 10), (w // 2 + 48, y + 10)], fill=(*_hex_to_rgb(accent), 220), width=4)
+        img.paste(Image.alpha_composite(img.convert("RGBA"), hair).convert("RGB"))
+        y += 30
+        for ln in b_lines:
+            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=235, centered=True, shadow_alpha=130)
+            y += 44
+
+    elif layout == "magazine_side_accent":
+        h_lat, h_ta = _load_font_pair(None, 64, bold=True)
+        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w - 40, h_lat, h_ta, max_lines=3, label="accent_headline")
+        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w - 40, body_lat, body_ta, max_lines=2, label="accent_body")
+        warnings.extend(w1 + w2)
+        block_h = 38 + len(h_lines) * 76 + (14 + len(b_lines) * 42 if b_lines else 0)
+        start_y = h - 122 - block_h
+        # Single thin vertical hairline accent (not a box/card)
+        bar = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(bar).rectangle([(margin_x, start_y + 4), (margin_x + 6, start_y + block_h - 6)], fill=(*_hex_to_rgb(accent), 235))
+        img.paste(Image.alpha_composite(img.convert("RGBA"), bar).convert("RGB"))
+
+        tx = margin_x + 28
+        eyebrow = f"{max(1, slide_index - 1):02d}  {kicker[:18]}"
+        _draw_shadowed_mixed_text(img, (tx, start_y), eyebrow, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        y = start_y + 38
+        for ln in h_lines:
+            _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=140)
+            y += 76
+        if b_lines:
+            y += 12
+            for ln in b_lines:
+                _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=125)
+                y += 42
+
+    elif layout == "magazine_upper_editorial":
+        h_lat, h_ta = _load_font_pair(None, 66, bold=True)
+        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="upper_headline")
+        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="upper_body")
+        warnings.extend(w1 + w2)
+        block_h = 38 + len(h_lines) * 78 + (14 + len(b_lines) * 42 if b_lines else 0)
+        start_y = 126 if text_zone == "top" else (h - 120 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"INSIGHT {max(1, slide_index - 1):02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        y = start_y + 40
+        for ln in h_lines:
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
             y += 78
-        y += 18
-        blines, w2 = _wrap_text_tracked(draw, body, w - 128, b_lat, b_ta, max_lines=3, label="cover_hook")
-        warnings.extend(w2)
-        for ln in blines:
-            _draw_mixed_text(draw, (64, y), ln, fill=sub_col, latin_font=b_lat, tamil_font=b_ta)
-            y += 50
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=over_photo,
-        )
-
-    elif layout == "full_photo_tip" and photo_img:
-        img = _cover_crop_resize(photo_img, w, h)
-        img = _apply_gradient_scrim(img, top_alpha=115, bottom_alpha=245, color_rgb=(6, 10, 20))
-        draw = ImageDraw.Draw(img)
-        panel_y = h - 570
-        draw.rounded_rectangle([(48, panel_y), (w - 48, h - 118)], radius=30, fill=(11, 17, 32))
-        num_txt = f"TIP {max(1, slide_index - 1):02d}"
-        draw.rounded_rectangle([(84, panel_y + 38), (220, panel_y + 82)], radius=22, fill=style["accent"])
-        _draw_mixed_text(draw, (108, panel_y + 47), num_txt, fill="#0B1120", latin_font=tag_lat, tamil_font=tag_ta)
-        y = panel_y + 112
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 168, h_lat, h_ta, max_lines=2, label="tip_heading")
-        warnings.extend(w1)
-        for ln in lines:
-            _draw_mixed_text(draw, (84, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta)
-            y += 66
-        y += 14
-        blines, w2 = _wrap_text_tracked(draw, body, w - 168, b_lat, b_ta, max_lines=4, label="tip_body")
-        warnings.extend(w2)
-        for ln in blines:
-            _draw_mixed_text(draw, (84, y), ln, fill="#E2E8F0", latin_font=b_lat, tamil_font=b_ta)
-            y += 48
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=True,
-        )
-
-    elif layout == "comparison_card":
-        img = _draw_rich_backdrop((w, h), style, seed_idx=slide_index)
-        draw = ImageDraw.Draw(img)
-        if photo_img:
-            hero = _cover_crop_resize(photo_img, w - 128, 340)
-            img.paste(hero, (64, 132))
-            top_y = 510
-        else:
-            top_y = 160
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 128, h_lat, h_ta, max_lines=2, label="cmp_heading")
-        warnings.extend(w1)
-        y = top_y
-        for ln in lines:
-            _draw_mixed_text(draw, (64, y), ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 64
-        avoid_txt = str(slide.get("comparison_avoid") or "Rushing without checking basics")
-        do_txt = str(slide.get("comparison_do") or body)
-        cy = y + 28
-        cw = (w - 156) // 2
-        draw.rounded_rectangle([(64, cy), (64 + cw, cy + 360)], radius=24, fill="#2A1215", outline="#FB7185", width=3)
-        draw.rounded_rectangle([(92 + cw, cy), (w - 64, cy + 360)], radius=24, fill="#0B2922", outline="#34D399", width=3)
-        _draw_mixed_text(draw, (96, cy + 32), "AVOID THIS", fill="#FB7185", latin_font=tag_lat, tamil_font=tag_ta)
-        _draw_mixed_text(draw, (124 + cw, cy + 32), "DO THIS INSTEAD", fill="#34D399", latin_font=tag_lat, tamil_font=tag_ta)
-        ay = cy + 92
-        for ln in _wrap_text_tracked(draw, avoid_txt, cw - 64, b_lat, b_ta, max_lines=4, label="avoid")[0]:
-            _draw_mixed_text(draw, (96, ay), ln, fill="#FFE4E6", latin_font=b_lat, tamil_font=b_ta)
-            ay += 48
-        dy = cy + 92
-        for ln in _wrap_text_tracked(draw, do_txt, cw - 64, b_lat, b_ta, max_lines=4, label="do")[0]:
-            _draw_mixed_text(draw, (124 + cw, dy), ln, fill="#ECFDF5", latin_font=b_lat, tamil_font=b_ta)
-            dy += 48
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=False,
-        )
-
-    elif layout == "diagram_visual":
-        img = _draw_rich_backdrop((w, h), style, seed_idx=slide_index)
-        draw = ImageDraw.Draw(img)
-        _draw_mixed_text(draw, (64, 140), f"VISUAL GUIDE · {badge_label[:18]}", fill=style["accent"], latin_font=tag_lat, tamil_font=tag_ta)
-        y = 190
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 128, h_lat, h_ta, max_lines=2, label="diag_heading")
-        warnings.extend(w1)
-        for ln in lines:
-            _draw_mixed_text(draw, (64, y), ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 66
-        _draw_topic_diagram(img, (64, y + 32, w - 64, y + 480), diagram_type, style)
-        by = y + 528
-        blines, w2 = _wrap_text_tracked(draw, body, w - 128, b_lat, b_ta, max_lines=4, label="diag_body")
-        warnings.extend(w2)
-        for ln in blines:
-            _draw_mixed_text(draw, (64, by), ln, fill=style["muted"], latin_font=b_lat, tamil_font=b_ta)
-            by += 48
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=False,
-        )
-
-    elif layout == "summary_cta":
-        img = _draw_rich_backdrop((w, h), style, seed_idx=slide_index)
-        if photo_img:
-            top_strip = _cover_crop_resize(photo_img, w, 460)
-            top_strip = _apply_gradient_scrim(top_strip, top_alpha=110, bottom_alpha=200, color_rgb=_hex_to_rgb(style["bg"]))
-            img.paste(top_strip, (0, 0))
-        draw = ImageDraw.Draw(img)
-        card_y = 420 if photo_img else 240
-        draw.rounded_rectangle([(64, card_y), (w - 64, h - 150)], radius=32, fill=style["surface"], outline=style["accent"], width=3)
-        _draw_centered_mixed_text(draw, w / 2, card_y + 72, "QUICK RECAP", fill=style["accent"], latin_font=tag_lat, tamil_font=tag_ta)
-        y = card_y + 132
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 200, h_lat, h_ta, max_lines=2, label="cta_heading")
-        warnings.extend(w1)
-        for ln in lines:
-            _draw_centered_mixed_text(draw, w / 2, y, ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 66
-        draw.rounded_rectangle([(w // 2 - 64, y + 12), (w // 2 + 64, y + 18)], radius=3, fill=style["accent"])
-        y += 56
-        blines, w2 = _wrap_text_tracked(draw, body, w - 200, b_lat, b_ta, max_lines=4, label="cta_body")
-        warnings.extend(w2)
-        for ln in blines:
-            _draw_centered_mixed_text(draw, w / 2, y, ln, fill=style["muted"], latin_font=b_lat, tamil_font=b_ta)
-            y += 50
-        handle_box_y = h - 290
-        draw.rounded_rectangle([(w // 2 - 220, handle_box_y), (w // 2 + 220, handle_box_y + 68)], radius=34, fill=style["accent"])
-        _draw_centered_mixed_text(
-            draw, w / 2, handle_box_y + 18,
-            f"@{(instagram_handle or 'ismaa_products24l7').lstrip('@')}",
-            fill="#0B1120", latin_font=tag_lat, tamil_font=tag_ta,
-        )
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=bool(photo_img),
-        )
+        if b_lines:
+            y += 12
+            for ln in b_lines:
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
+                y += 42
 
     else:
-        # split_editorial / checklist_card: crisp top photo + editorial lower panel
-        img = Image.new("RGB", (w, h), _hex_to_rgb(style["bg"]))
-        photo_h = int(h * 0.52)
-        if photo_img:
-            top_img = _cover_crop_resize(photo_img, w, photo_h)
-            img.paste(top_img, (0, 0))
-            over_top = True
-        else:
-            top_panel = _draw_rich_backdrop((w, photo_h), style, seed_idx=slide_index)
-            _draw_topic_diagram(top_panel, (64, 130, w - 64, photo_h - 32), diagram_type, style)
-            img.paste(top_panel, (0, 0))
-            over_top = False
-        draw = ImageDraw.Draw(img)
-        # Clean diagonal/accent rule between photo and editorial copy
-        draw.rectangle([(0, photo_h), (w, photo_h + 10)], fill=style["accent"])
-        badge_y = photo_h + 48
-        num_label = f"CHECKLIST #{max(1, slide_index - 1)}" if layout == "checklist_card" else f"KEY POINT {max(1, slide_index - 1):02d}"
-        _draw_mixed_text(draw, (64, badge_y), num_label, fill=style["accent"], latin_font=tag_lat, tamil_font=tag_ta)
-        y = badge_y + 52
-        lines, w1 = _wrap_text_tracked(draw, heading, w - 128, h_lat, h_ta, max_lines=2, label="split_heading")
-        warnings.extend(w1)
-        for ln in lines:
-            _draw_mixed_text(draw, (64, y), ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 66
-        y += 16
-        blines, w2 = _wrap_text_tracked(draw, body, w - 128, b_lat, b_ta, max_lines=4, label="split_body")
-        warnings.extend(w2)
-        for ln in blines:
-            _draw_mixed_text(draw, (64, y), ln, fill=style["muted"], latin_font=b_lat, tamil_font=b_ta)
-            y += 48
-        if subtitle:
-            sub_lat, sub_ta = _load_font_pair(None, 28, bold=False)
-            _draw_mixed_text(draw, (64, h - 148), subtitle[:64], fill=style["accent"], latin_font=sub_lat, tamil_font=sub_ta)
-        _draw_watermark_and_footer(
-            img, brand_name=brand_name, instagram_handle=instagram_handle,
-            style=style, slide_index=slide_index, total_slides=total_slides, over_photo=over_top,
-        )
+        # magazine_bottom_editorial
+        h_lat, h_ta = _load_font_pair(None, 68, bold=True)
+        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="edit_headline")
+        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="edit_body")
+        warnings.extend(w1 + w2)
+        block_h = 40 + len(h_lines) * 80 + (14 + len(b_lines) * 42 if b_lines else 0)
+        start_y = 126 if text_zone == "top" else (h - 120 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"TIP {max(1, slide_index - 1):02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        y = start_y + 40
+        for ln in h_lines:
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
+            y += 80
+        if b_lines:
+            y += 12
+            for ln in b_lines:
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
+                y += 42
+
+    _draw_transparent_watermark_and_chrome(
+        img,
+        brand_name=brand_name,
+        instagram_handle=instagram_handle,
+        accent_hex=accent,
+        slide_index=slide_index,
+        total_slides=total_slides,
+    )
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    img.convert("RGB").save(str(out), format="JPEG", quality=92, optimize=True)
+    img.convert("RGB").save(str(out), format="JPEG", quality=93, optimize=True)
     return {
         "path": str(out),
         "format": "jpeg",
@@ -590,7 +614,11 @@ def render_editorial_slide_v2(
         "height": h,
         "layout": layout,
         "style_id": style["id"],
-        "has_photo": has_photo,
+        "has_photo": True,
+        "headline": heading,
+        "headline_word_count": len(heading.split()),
+        "text_zone": text_zone,
+        "crop_meta": crop_meta,
         "clipping_warnings": warnings,
         "bytes": out.stat().st_size,
     }
@@ -608,8 +636,9 @@ def render_organic_carousel_v2(
     instagram_handle: str = "ismaa_products24l7",
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     recent_asset_ids: set[str] | None = None,
+    require_real_visuals: bool = True,
 ) -> dict[str, Any]:
-    """Source relevant photography and render a full 1080x1350 editorial Carousel V2 + quality report."""
+    """Source unique real photographs and render a 100% full-bleed 1080x1350 editorial Carousel V2."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="org_car_media_") as mdir:
@@ -623,6 +652,17 @@ def render_organic_carousel_v2(
             used_asset_ids=recent_asset_ids,
             download=True,
         )
+        missing_slides = [
+            vis.get("scene_index", idx)
+            for idx, vis in enumerate(visuals["scenes"], start=1)
+            if vis.get("kind") != "image" or not vis.get("local_path")
+        ]
+        if require_real_visuals and missing_slides:
+            raise RuntimeError(
+                f"Carousel rejected by full-bleed gate: missing authorized real photography for slide(s) {missing_slides}. "
+                "Configure PEXELS_API_KEY, PIXABAY_API_KEY, or authorized workspace media."
+            )
+
         total = max(1, len(slides))
         results: list[dict[str, Any]] = []
         for idx, (slide, vis) in enumerate(zip(slides, visuals["scenes"]), start=1):
@@ -637,6 +677,7 @@ def render_organic_carousel_v2(
                 instagram_handle=instagram_handle,
                 slide_index=idx,
                 total_slides=total,
+                require_real_photo=require_real_visuals,
             )
             results.append(res)
 
@@ -649,6 +690,7 @@ def render_organic_carousel_v2(
         recent_asset_ids=recent_asset_ids,
         raqm_enabled=raqm_ok,
         combined_text=combined_text,
+        require_full_bleed=require_real_visuals,
     )
     return {
         "slides": results,
@@ -671,9 +713,9 @@ def _build_safe_zone_ass(
     language: str,
     brand_name: str,
 ) -> str:
-    """Generate 1080x1920 ASS captions strictly inside Instagram Reels UI safe zones."""
+    """Generate 1080x1920 animated ASS text directly over footage (no opaque boxes, transparent watermark)."""
     primary_style = "Tamil" if language == "ta" else "Latin"
-    max_chars = 26 if language == "ta" else 32
+    max_chars = 24 if language == "ta" else 28
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -685,12 +727,14 @@ def _build_safe_zone_ass(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Tamil,Noto Sans Tamil,46,&H00FFFFFF,&H0038BDF8,&HA6060D1A,&HA6060D1A,"
-        f"1,0,0,0,100,100,0,0,3,12,0,2,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_BOTTOM},1\n"
-        f"Style: Latin,Noto Sans,52,&H00FFFFFF,&H0038BDF8,&HA6060D1A,&HA6060D1A,"
-        f"1,0,0,0,100,100,0,0,3,12,0,2,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_BOTTOM},1\n"
-        f"Style: Watermark,Noto Sans,24,&H40FFFFFF,&H00FFFFFF,&H80000000,&H00000000,"
-        f"1,0,0,0,100,100,2,0,1,2,0,7,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_TOP},1\n\n"
+        # BorderStyle=1 = clean outline + soft shadow directly over darkened gradient scrim (no box/card!)
+        f"Style: Tamil,Noto Sans Tamil,54,&H00FFFFFF,&H0038BDF8,&H96000000,&H64000000,"
+        f"1,0,0,0,100,100,0,0,1,3,2,2,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_BOTTOM},1\n"
+        f"Style: Latin,Noto Sans,62,&H00FFFFFF,&H0038BDF8,&H96000000,&H64000000,"
+        f"1,0,0,0,100,100,0,0,1,3,2,2,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_BOTTOM},1\n"
+        # Transparent ISMAA watermark (~42% opacity) top-left inside safe margin
+        f"Style: Watermark,Noto Sans,24,&H96FFFFFF,&H00FFFFFF,&H60000000,&H00000000,"
+        f"1,0,0,0,100,100,2,0,1,1,1,7,{REEL_SAFE_LEFT},{REEL_SAFE_RIGHT},{REEL_SAFE_TOP},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -698,7 +742,7 @@ def _build_safe_zone_ass(
     if cues:
         end_total = cues[-1][1]
         events.append(
-            f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(end_total)},Watermark,,0,0,0,,{brand_name.upper()}"
+            f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(end_total)},Watermark,,0,0,0,,{(brand_name or 'ISMAA').upper()}"
         )
     for start, end, text in cues:
         safe = (text or "").replace("{", "").replace("}", "").replace("\n", " ").strip()
@@ -706,86 +750,37 @@ def _build_safe_zone_ass(
             continue
         lines = _wrap_caption_lines(safe, max_chars_per_line=max_chars)
         body = "\\N".join(_format_ass_mixed_line(ln, primary_style) for ln in lines)
-        # Subtle fade-in/out pop animation
+        # Smooth animated fade + subtle pop directly over footage
+        anim = r"{\fad(150,120)\t(0,180,\fscx104\fscy104)\t(180,320,\fscx100\fscy100)}"
         events.append(
-            f"Dialogue: 0,{_fmt_ass_time(start)},{_fmt_ass_time(end)},{primary_style},,0,0,0,,{{\\fad(120,100)}}{body}"
+            f"Dialogue: 0,{_fmt_ass_time(start)},{_fmt_ass_time(end)},{primary_style},,0,0,0,,{anim}{body}"
         )
     return header + "\n".join(events) + "\n"
-
-
-def _render_reel_fallback_frame(
-    *,
-    slide: dict[str, Any],
-    output_path: Path,
-    category: str,
-    style: dict[str, str],
-    scene_index: int,
-    total_scenes: int,
-    brand_name: str,
-) -> dict[str, Any]:
-    """Render a crisp, high-contrast 1080x1920 vertical scene frame for Ken Burns motion when stock footage is absent."""
-    w, h = 1080, 1920
-    img = _draw_rich_backdrop((w, h), style, seed_idx=scene_index)
-    draw = ImageDraw.Draw(img)
-    diagram_type = str(slide.get("diagram_type") or "checklist_grid")
-    heading = str(slide.get("heading") or "").strip()
-    is_hook = scene_index == 1
-
-    # Position visual centerpiece comfortably in Reels safe zone (y=260..1180)
-    if is_hook:
-        tag_lat, tag_ta = _load_font_pair(None, 28, bold=True)
-        h_lat, h_ta = _load_font_pair(None, 72, bold=True)
-        badge = category.replace("_", " ").upper()
-        draw.rounded_rectangle([(REEL_SAFE_LEFT, 320), (REEL_SAFE_LEFT + 380, 376)], radius=28, fill=style["accent"])
-        _draw_mixed_text(draw, (REEL_SAFE_LEFT + 28, 331), badge[:22], fill="#0B1120", latin_font=tag_lat, tamil_font=tag_ta)
-        lines, warns = _wrap_text_tracked(draw, heading, w - REEL_SAFE_LEFT - REEL_SAFE_RIGHT, h_lat, h_ta, max_lines=4, label="reel_hook")
-        y = 430
-        for ln in lines:
-            _draw_mixed_text(draw, (REEL_SAFE_LEFT, y), ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 92
-        _draw_topic_diagram(img, (REEL_SAFE_LEFT, 860, w - REEL_SAFE_RIGHT, 1300), diagram_type, style)
-    else:
-        _draw_topic_diagram(img, (REEL_SAFE_LEFT, 300, w - REEL_SAFE_RIGHT, 780), diagram_type, style)
-        tag_lat, tag_ta = _load_font_pair(None, 26, bold=True)
-        h_lat, h_ta = _load_font_pair(None, 58, bold=True)
-        _draw_mixed_text(draw, (REEL_SAFE_LEFT, 830), f"POINT {scene_index - 1:02d}", fill=style["accent"], latin_font=tag_lat, tamil_font=tag_ta)
-        lines, warns = _wrap_text_tracked(draw, heading, w - REEL_SAFE_LEFT - REEL_SAFE_RIGHT, h_lat, h_ta, max_lines=3, label=f"reel_s{scene_index}")
-        y = 885
-        for ln in lines:
-            _draw_mixed_text(draw, (REEL_SAFE_LEFT, y), ln, fill=style["text"], latin_font=h_lat, tamil_font=h_ta)
-            y += 74
-
-    # Progress dots inside top safe margin
-    dot_y = 240
-    for i in range(1, total_scenes + 1):
-        dx = REEL_SAFE_LEFT + (i - 1) * 56
-        col = style["accent"] if i <= scene_index else "#334155"
-        draw.rounded_rectangle([(dx, dot_y), (dx + 42, dot_y + 8)], radius=4, fill=col)
-
-    img.convert("RGB").save(str(output_path), format="JPEG", quality=92)
-    return {"clipping_warnings": warns}
 
 
 def _build_scene_clip(
     *,
     ffmpeg_bin: str,
     visual: dict[str, Any],
-    fallback_image: Path | None,
     output_mp4: Path,
     duration: float,
     scene_index: int,
+    tmp_dir: Path,
 ) -> None:
-    """Encode a single normalized 1080x1920 30fps scene clip with real footage OR smooth Ken Burns motion."""
+    """Encode a full-screen 1080x1920 30fps scene clip with aspect-ratio-preserving focal crop & zero borders."""
     dur = max(2.0, min(6.0, float(duration)))
     frames = max(60, int(round(dur * 30)))
     local_path = visual.get("local_path")
+    if not local_path or not Path(local_path).exists():
+        raise RuntimeError(
+            f"Reel scene {scene_index} rejected by full-bleed gate: missing real authorized footage or photography."
+        )
 
-    if local_path and visual.get("kind") == "video" and Path(local_path).exists():
-        # Real vertical video clip: trim/loop, scale-crop to 1080x1920, subtle grade + contrast scrim
+    if visual.get("kind") == "video":
         vf = (
             "scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,fps=30,"
-            "eq=contrast=1.05:saturation=1.08:brightness=-0.04,"
+            "crop=1080:1920,setsar=1,fps=30,"
+            "eq=contrast=1.06:saturation=1.08:brightness=-0.02,"
             "format=yuv420p"
         )
         cmd = [
@@ -795,39 +790,41 @@ def _build_scene_clip(
             "-t", f"{dur:.3f}",
             "-an",
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-r", "30", "-pix_fmt", "yuv420p",
             str(output_mp4),
         ]
     else:
-        src_img = Path(local_path) if (local_path and Path(local_path).exists()) else fallback_image
-        if src_img is None or not src_img.exists():
-            raise RuntimeError(f"Scene {scene_index} missing image source.")
-        # Alternate smooth camera motion directions so consecutive cuts feel dynamic & never static
+        # Focal-point cover crop photo at oversized resolution for silky Ken Burns motion (zero borders/stretching)
+        prepped = tmp_dir / f"prepped_scene_{scene_index:02d}.jpg"
+        with Image.open(str(local_path)) as raw:
+            cropped, _ = _focal_cover_crop_resize(raw, 1296, 2304)
+            cropped = ImageEnhance.Contrast(cropped).enhance(1.05)
+            cropped = ImageEnhance.Color(cropped).enhance(1.08)
+            cropped.save(str(prepped), format="JPEG", quality=93)
+
         mode = scene_index % 4
         if mode == 1:
-            zp = f"z='min(zoom+0.0014,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            zp = "z='min(zoom+0.0014,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
         elif mode == 2:
-            zp = f"z='if(lte(zoom,1.0),1.16,max(1.0,zoom-0.0013))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            zp = "z='if(lte(zoom,1.0),1.17,max(1.0,zoom-0.0013))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
         elif mode == 3:
-            zp = f"z='1.12':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)'"
+            zp = f"z='1.13':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)'"
         else:
-            zp = f"z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(on/{frames})'"
+            zp = f"z='1.13':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(on/{frames})'"
         vf = (
-            "scale=1280:2276:force_original_aspect_ratio=increase,"
-            "crop=1280:2276,"
             f"zoompan={zp}:d={frames}:s=1080x1920:fps=30,"
-            "eq=contrast=1.04:saturation=1.06,"
+            "setsar=1,eq=contrast=1.04:saturation=1.06,"
             "format=yuv420p"
         )
         cmd = [
             ffmpeg_bin, "-y",
             "-loop", "1",
-            "-i", str(src_img),
+            "-i", str(prepped),
             "-t", f"{dur:.3f}",
             "-an",
             "-vf", vf,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-r", "30", "-pix_fmt", "yuv420p",
             str(output_mp4),
         ]
@@ -845,7 +842,7 @@ def _join_scene_clips(
     output_mp4: Path,
     transition_duration: float = 0.35,
 ) -> float:
-    """Join clips with smooth FFmpeg `xfade` crossfades (with clean concat fallback)."""
+    """Join clips with smooth cinematic FFmpeg `xfade` transitions (concat fallback)."""
     if len(clip_paths) == 1:
         shutil.copy2(clip_paths[0], output_mp4)
         return durations[0]
@@ -858,7 +855,7 @@ def _join_scene_clips(
     filter_parts: list[str] = []
     prev_label = "[0:v]"
     offset = max(0.5, durations[0] - trans)
-    transitions = ("fade", "slideleft", "smoothleft", "fadeblack")
+    transitions = ("fade", "slideleft", "smoothleft", "zoomin")
     for idx in range(1, len(clip_paths)):
         out_label = f"[v{idx}]" if idx < len(clip_paths) - 1 else "[vout]"
         tname = transitions[(idx - 1) % len(transitions)]
@@ -873,7 +870,7 @@ def _join_scene_clips(
         *inputs,
         "-filter_complex", ";".join(filter_parts),
         "-map", "[vout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-pix_fmt", "yuv420p", "-r", "30",
         str(output_mp4),
     ]
@@ -881,14 +878,13 @@ def _join_scene_clips(
     if proc.returncode == 0 and output_mp4.exists():
         return round(sum(durations) - trans * (len(clip_paths) - 1), 2)
 
-    # Fallback: concat demuxer if xfade isn't supported
     list_file = output_mp4.parent / "concat_scenes.txt"
     list_file.write_text("\n".join(f"file '{p}'" for p in clip_paths), encoding="utf-8")
     fb_cmd = [
         ffmpeg_bin, "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(list_file),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
         "-pix_fmt", "yuv420p", "-r", "30",
         str(output_mp4),
     ]
@@ -931,8 +927,9 @@ def render_organic_reel_v2(
     voice_name: str | None = None,
     tts_provider: str | None = None,
     custom_music_path: str | Path | None = None,
+    require_real_visuals: bool = True,
 ) -> dict[str, Any]:
-    """Render a professional 1080x1920 H.264/AAC 30fps Organic V2 Reel with motion, voiceover, music ducking & validation."""
+    """Render a full-screen 1080x1920 H.264/AAC 30fps Reel with gradient scrims, animated text & voiceover."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg is not installed; Organic Reel V2 rendering requires FFmpeg.")
@@ -945,13 +942,12 @@ def render_organic_reel_v2(
         raise ValueError("Organic Reel V2 requires at least 1 scene.")
 
     full_script, per_scene_lines = _compose_narration_script(clean_slides, hook_text, cta_text)
-    clipping_warnings: list[str] = []
     raqm_ok = check_raqm_support()
 
     with tempfile.TemporaryDirectory(prefix="organic_reel_v2_") as tmp_dir:
         tmp = Path(tmp_dir)
 
-        # 1. Source relevant vertical video clips / photos per scene (with original illustration fallback)
+        # 1. Source relevant vertical video clips / photos for every scene
         visuals = resolve_scene_visuals(
             scenes=clean_slides,
             category=category,
@@ -962,8 +958,18 @@ def render_organic_reel_v2(
             used_asset_ids=recent_asset_ids,
             download=True,
         )
+        missing_scenes = [
+            vis.get("scene_index", idx)
+            for idx, vis in enumerate(visuals["scenes"], start=1)
+            if vis.get("kind") not in ("video", "image") or not vis.get("local_path")
+        ]
+        if require_real_visuals and missing_scenes:
+            raise RuntimeError(
+                f"Reel rejected by full-bleed gate: missing authorized real footage/photography for scene(s) {missing_scenes}. "
+                "Configure PEXELS_API_KEY, PIXABAY_API_KEY, or authorized workspace media."
+            )
 
-        # 2. Synthesize natural Tamil/English narration + auto-ducked royalty-free background music
+        # 2. Natural Tamil/English voiceover + auto-ducked authorized background music
         tts_info = synthesize_organic_narration(
             script=full_script,
             language=language,
@@ -972,7 +978,6 @@ def render_organic_reel_v2(
             provider=tts_provider,
         )
         narr_duration = float(tts_info["duration_seconds"])
-        # Keep target Reel comfortably inside 15-30s
         total_duration = max(15.0, min(30.0, narr_duration + 0.6))
 
         mix_info = mix_narration_with_background_music(
@@ -984,7 +989,7 @@ def render_organic_reel_v2(
             custom_music_path=custom_music_path,
         )
 
-        # 3. Compute synced per-scene durations (2-4s brisk cuts proportional to narration lines)
+        # 3. Synced per-scene durations (brisk 2-5s cuts)
         weights = [max(4, len(ln)) for ln in per_scene_lines]
         w_sum = float(sum(weights) or 1)
         trans_dur = 0.35
@@ -994,7 +999,6 @@ def render_organic_reel_v2(
             for w in weights
         ]
 
-        # Build caption cues strictly aligned to scene windows
         cues: list[tuple[float, float, str]] = []
         cursor = 0.0
         for idx, (line, d) in enumerate(zip(per_scene_lines, durations)):
@@ -1003,28 +1007,17 @@ def render_organic_reel_v2(
                 cues.append((round(cursor, 2), round(end_t, 2), line))
             cursor = max(0.0, cursor + d - trans_dur)
 
-        # 4. Render individual scene clips (real video OR Ken Burns photo OR animated vector diagram)
+        # 4. Build full-screen scene clips (zero borders, zero letterboxing, zero stretching)
         clip_paths: list[Path] = []
-        for idx, (slide, vis, dur) in enumerate(zip(clean_slides, visuals["scenes"], durations), start=1):
-            fb_frame = tmp / f"fb_{idx:02d}.jpg"
-            fb_meta = _render_reel_fallback_frame(
-                slide=slide,
-                output_path=fb_frame,
-                category=category,
-                style=style,
-                scene_index=idx,
-                total_scenes=len(clean_slides),
-                brand_name=brand_name,
-            )
-            clipping_warnings.extend(fb_meta.get("clipping_warnings") or [])
+        for idx, (vis, dur) in enumerate(zip(visuals["scenes"], durations), start=1):
             clip_mp4 = tmp / f"scene_{idx:02d}.mp4"
             _build_scene_clip(
                 ffmpeg_bin=ffmpeg,
                 visual=vis,
-                fallback_image=fb_frame,
                 output_mp4=clip_mp4,
                 duration=dur,
                 scene_index=idx,
+                tmp_dir=tmp,
             )
             clip_paths.append(clip_mp4)
 
@@ -1037,7 +1030,8 @@ def render_organic_reel_v2(
             transition_duration=trans_dur,
         )
 
-        # 5. Burn safe-zone ASS captions + ISMAA watermark + mux ducked AAC audio
+        # 5. Composite subtle dark gradient scrim + animated boxless safe-zone ASS captions + transparent watermark
+        scrim_png = _create_reel_gradient_scrim_png(tmp / "scrim.png", (1080, 1920))
         ass_path = tmp / "captions.ass"
         ass_path.write_text(
             _build_safe_zone_ass(cues, language=language, brand_name=brand_name),
@@ -1054,12 +1048,13 @@ def render_organic_reel_v2(
         mux_cmd = [
             ffmpeg, "-y",
             "-i", str(joined_mp4),
+            "-i", str(scrim_png),
             "-i", str(mix_info["output_path"]),
-            "-vf", sub_filter,
-            "-map", "0:v:0",
-            "-map", "1:a:0",
+            "-filter_complex", f"[0:v][1:v]overlay=0:0[scrimmed];[scrimmed]{sub_filter}[vout]",
+            "-map", "[vout]",
+            "-map", "2:a:0",
             "-t", f"{total_duration:.3f}",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-pix_fmt", "yuv420p", "-r", "30",
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart",
@@ -1069,16 +1064,17 @@ def render_organic_reel_v2(
         if proc.returncode != 0 or not out.exists():
             raise RuntimeError(f"FFmpeg final Reel V2 mux failed: {(proc.stderr or '')[-360:]}")
 
-    # 6. Real evidence-based quality validation (codec, silence, motion, rights, shaping)
+    # 6. Strict full-bleed quality gate
     quality = validate_rendered_reel_quality(
         out,
         language=language,
         visual_meta=visuals,
         recent_asset_ids=recent_asset_ids,
-        clipping_warnings=clipping_warnings,
+        clipping_warnings=[],
         raqm_enabled=raqm_ok,
         script_text=full_script,
         require_audible_audio=True,
+        require_full_bleed=require_real_visuals,
         layout_variety_count=min(len(clean_slides), 3),
     )
     return {

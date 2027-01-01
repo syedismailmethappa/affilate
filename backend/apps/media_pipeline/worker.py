@@ -1298,6 +1298,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
                     last_used_track_id=v2_ctx["last_used_track_id"],
+                    require_real_visuals=True,
                 )
                 v2_quality = dict(rendered.get("quality") or {})
                 v2_media_diag = dict(rendered.get("visuals") or {})
@@ -1329,6 +1330,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     instagram_handle=ig_handle,
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    require_real_visuals=True,
                 )
                 v2_quality = dict(rendered_car.get("quality") or {})
                 v2_media_diag = dict(rendered_car.get("visuals") or {})
@@ -1353,6 +1355,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     instagram_handle=ig_handle,
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    require_real_visuals=True,
                 )
                 v2_quality = dict(rendered_img.get("quality") or {})
                 v2_media_diag = dict(rendered_img.get("visuals") or {})

@@ -1,11 +1,15 @@
-"""Real media quality validator for Organic Content V2 (FFprobe + FFmpeg + typography/rights checks).
+"""Real full-bleed media quality validator for Organic Content V2 (FFprobe + FFmpeg + pixel checks).
 
-Replaces automatic 100/100 placeholder scores with real evidence-based checks:
-- Actual MP4 stream checks (H.264, yuv420p, 1080x1920, 30fps, 15-30s, AAC audio)
-- Actual audio loudness check via FFmpeg `volumedetect` (rejects silent/near-silent Reels)
-- Actual static/frozen frame detection via FFmpeg frame-difference (`tblend` + `signalstats` YAVG)
-- Visual relevance, licensing, attribution, and duplicate-footage checks
-- Text clipping, replacement glyph (U+FFFD), forbidden script, and Tamil RAQM shaping checks
+Rejects renders failing mandatory Instagram full-screen visual rules:
+- Empty borders, letterboxing, or decorative frames (FFmpeg `cropdetect` + JPEG edge-band variance)
+- Excessive blank space / plain solid-color backgrounds (luminance spread & stddev checks)
+- Stretched / distorted images or videos (SAR/DAR check + crop aspect-ratio drift check)
+- Unrelated photographs (keyword relevance threshold on stock metadata)
+- Text-only slides (`has_photo=False`)
+- Missing authorized visuals (`original_illustration` fallback rejected under strict full-bleed gate)
+- Duplicate images within the same Carousel or Reel
+- Silent/near-silent audio, static/frozen frames, bad codecs, U+FFFD, missing Tamil RAQM shaping
+- Overly long carousel headlines (> 8 words)
 """
 from __future__ import annotations
 
@@ -19,13 +23,34 @@ from typing import Any
 from .organic_audio import analyze_audio_loudness
 
 _YAVG_RE = re.compile(r"lavfi\.signalstats\.YAVG=(\d+(?:\.\d+)?)")
+_YMIN_RE = re.compile(r"lavfi\.signalstats\.YMIN=(\d+(?:\.\d+)?)")
+_YMAX_RE = re.compile(r"lavfi\.signalstats\.YMAX=(\d+(?:\.\d+)?)")
+_CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _REPLACEMENT_RE = re.compile(r"\uFFFD")
 
 MIN_REEL_DURATION = 14.5
 MAX_REEL_DURATION = 32.0
 MAX_STATIC_FRAME_RATIO = 0.65
-STATIC_DIFF_THRESHOLD = 0.45  # YAVG (0-255 scale) below this between consecutive sampled frames = static
+STATIC_DIFF_THRESHOLD = 0.45
+MIN_RELEVANCE_SCORE = 0.25
+MIN_IMAGE_GLOBAL_STDDEV = 14.0
+BORDER_UNIFORM_STDDEV = 3.5
+MIN_VIDEO_DYNAMIC_RANGE = 20.0
+MAX_BORDER_LOSS_RATIO = 0.06  # >6% cropped away by cropdetect => letterbox/border bars present
+
+
+def _parse_ratio(raw: str | None) -> float | None:
+    if not raw or ":" not in raw:
+        return None
+    try:
+        a, b = raw.split(":", 1)
+        fa, fb = float(a), float(b)
+        if fa > 0 and fb > 0:
+            return fa / fb
+    except Exception:
+        return None
+    return None
 
 
 def probe_video_streams(video_path: str | Path) -> dict[str, Any]:
@@ -56,13 +81,23 @@ def probe_video_streams(video_path: str | Path) -> dict[str, Any]:
     except Exception:
         fps = 0.0
 
+    width = int(vstream.get("width") or 0)
+    height = int(vstream.get("height") or 0)
+    sar_raw = str(vstream.get("sample_aspect_ratio") or "1:1")
+    dar_raw = str(vstream.get("display_aspect_ratio") or "")
+    sar_val = _parse_ratio(sar_raw) or 1.0
+    dar_val = _parse_ratio(dar_raw) or (width / max(1, height))
     duration = float(data.get("format", {}).get("duration") or vstream.get("duration") or 0.0)
     return {
         "ok": True,
         "video_codec": str(vstream.get("codec_name") or ""),
         "pix_fmt": str(vstream.get("pix_fmt") or ""),
-        "width": int(vstream.get("width") or 0),
-        "height": int(vstream.get("height") or 0),
+        "width": width,
+        "height": height,
+        "sar": sar_raw,
+        "sar_ratio": round(sar_val, 3),
+        "dar": dar_raw,
+        "dar_ratio": round(dar_val, 3),
         "fps": fps,
         "duration_seconds": round(duration, 2),
         "has_audio": astream is not None,
@@ -110,6 +145,164 @@ def detect_static_frames(video_path: str | Path, *, sample_fps: float = 2.0) -> 
     }
 
 
+def _edge_strip_spread(ffmpeg: str, video_path: str | Path, crop_expr: str, sample_fps: float) -> float | None:
+    """Measure average luminance range (YMAX - YMIN) inside an outer edge strip via FFmpeg signalstats."""
+    cmd = [
+        ffmpeg, "-i", str(video_path),
+        "-vf", f"fps={sample_fps:.2f},{crop_expr},format=gray,signalstats,metadata=mode=print",
+        "-f", "null", "-",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    ymins = [float(m.group(1)) for m in _YMIN_RE.finditer(raw)]
+    ymaxs = [float(m.group(1)) for m in _YMAX_RE.finditer(raw)]
+    if not ymins or not ymaxs:
+        return None
+    spreads = [hi - lo for lo, hi in zip(ymins, ymaxs)]
+    return round(sum(spreads) / len(spreads), 2)
+
+
+def detect_borders_and_blank_frames(
+    video_path: str | Path,
+    *,
+    width: int,
+    height: int,
+    sample_fps: float = 1.0,
+) -> dict[str, Any]:
+    """Detect black/white/colored letterboxing & empty borders plus flat solid-color blank frames."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return {"ok": False, "has_borders": False, "is_blank": False, "error": "ffmpeg not found."}
+
+    eff_fps = max(1.0, float(sample_fps))
+
+    # 1. Black-bar / letterbox detection via FFmpeg cropdetect (skip=0 so short clips aren't skipped)
+    crop_cmd = [
+        ffmpeg, "-i", str(video_path),
+        "-vf", f"fps={eff_fps:.2f},cropdetect=limit=24:round=2:skip=0:reset=0",
+        "-f", "null", "-",
+    ]
+    cproc = subprocess.run(crop_cmd, capture_output=True, text=True, timeout=60)
+    crops = _CROP_RE.findall((cproc.stderr or "") + "\n" + (cproc.stdout or ""))
+    has_borders = False
+    border_loss_x = 0.0
+    border_loss_y = 0.0
+    if crops and width > 0 and height > 0:
+        cw, ch, _, _ = (int(v) for v in crops[-1])
+        border_loss_x = max(0.0, (width - cw) / width)
+        border_loss_y = max(0.0, (height - ch) / height)
+        if border_loss_x > MAX_BORDER_LOSS_RATIO or border_loss_y > MAX_BORDER_LOSS_RATIO:
+            has_borders = True
+
+    # 2. Color-agnostic edge-band border/frame check (outer 4% top/bottom/left/right strips)
+    uniform_edges: list[str] = []
+    if width >= 100 and height >= 100:
+        bx = max(8, int(width * 0.04))
+        by = max(8, int(height * 0.04))
+        edge_specs = (
+            ("top", f"crop={width}:{by}:0:0"),
+            ("bottom", f"crop={width}:{by}:0:{height - by}"),
+            ("left", f"crop={bx}:{height}:0:0"),
+            ("right", f"crop={bx}:{height}:{width - bx}:0"),
+        )
+        for edge_name, expr in edge_specs:
+            spread = _edge_strip_spread(ffmpeg, video_path, expr, eff_fps)
+            if spread is not None and spread < 6.0:
+                uniform_edges.append(edge_name)
+        if (
+            ("top" in uniform_edges and "bottom" in uniform_edges)
+            or ("left" in uniform_edges and "right" in uniform_edges)
+            or len(uniform_edges) >= 3
+        ):
+            has_borders = True
+
+    # 3. Blank / flat solid-color background detection via signalstats YMIN/YMAX spread
+    stat_cmd = [
+        ffmpeg, "-i", str(video_path),
+        "-vf", f"fps={eff_fps:.2f},scale=180:320,format=gray,signalstats,metadata=mode=print",
+        "-f", "null", "-",
+    ]
+    sproc = subprocess.run(stat_cmd, capture_output=True, text=True, timeout=60)
+    sraw = (sproc.stderr or "") + "\n" + (sproc.stdout or "")
+    ymins = [float(m.group(1)) for m in _YMIN_RE.finditer(sraw)]
+    ymaxs = [float(m.group(1)) for m in _YMAX_RE.finditer(sraw)]
+    spreads = [hi - lo for lo, hi in zip(ymins, ymaxs)]
+    avg_spread = round(sum(spreads) / len(spreads), 2) if spreads else 0.0
+    is_blank = bool(spreads and avg_spread < MIN_VIDEO_DYNAMIC_RANGE)
+
+    issues: list[str] = []
+    if has_borders:
+        edge_note = f", uniform_edges={','.join(uniform_edges)}" if uniform_edges else ""
+        issues.append(
+            f"Empty borders or letterboxing detected (horizontal_loss={border_loss_x:.0%}, vertical_loss={border_loss_y:.0%}{edge_note})."
+        )
+    if is_blank:
+        issues.append(f"Excessive blank or solid-color frames detected (avg luminance range={avg_spread:.1f}).")
+
+    return {
+        "ok": not has_borders and not is_blank,
+        "has_borders": has_borders,
+        "is_blank": is_blank,
+        "border_loss_x": round(border_loss_x, 3),
+        "border_loss_y": round(border_loss_y, 3),
+        "uniform_edges": uniform_edges,
+        "avg_luminance_range": avg_spread,
+        "error": "; ".join(issues),
+    }
+
+
+def analyze_full_bleed_image(image_path: str | Path) -> dict[str, Any]:
+    """Inspect a rendered JPEG slide for empty borders, frames, or plain solid-color backgrounds."""
+    path = Path(image_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return {"ok": False, "has_borders": False, "is_blank": True, "error": "Slide image file missing or empty."}
+    try:
+        from PIL import Image, ImageStat  # type: ignore
+    except ImportError:
+        return {"ok": True, "skipped": True, "has_borders": False, "is_blank": False, "error": ""}
+
+    with Image.open(str(path)) as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        gray = rgb.convert("L")
+        global_std = float(ImageStat.Stat(gray).stddev[0])
+        is_blank = global_std < MIN_IMAGE_GLOBAL_STDDEV
+
+        # Check outer 4% edge strips for uniform empty borders / letterboxing / frames
+        bx = max(8, int(w * 0.04))
+        by = max(8, int(h * 0.04))
+        strips = {
+            "top": gray.crop((0, 0, w, by)),
+            "bottom": gray.crop((0, h - by, w, h)),
+            "left": gray.crop((0, 0, bx, h)),
+            "right": gray.crop((w - bx, 0, w, h)),
+        }
+        uniform_edges = [
+            name for name, strip in strips.items()
+            if float(ImageStat.Stat(strip).stddev[0]) < BORDER_UNIFORM_STDDEV
+        ]
+        # Require at least 2 opposite edges (letterbox/pillarbox) or 3+ edges (frame) to flag border
+        has_borders = (
+            ("top" in uniform_edges and "bottom" in uniform_edges)
+            or ("left" in uniform_edges and "right" in uniform_edges)
+            or len(uniform_edges) >= 3
+        )
+
+    issues: list[str] = []
+    if has_borders:
+        issues.append(f"Empty border/frame/letterbox detected on edge(s): {', '.join(uniform_edges)}.")
+    if is_blank:
+        issues.append(f"Excessive blank or plain solid-color slide detected (luminance stddev={global_std:.1f}).")
+    return {
+        "ok": not has_borders and not is_blank,
+        "has_borders": has_borders,
+        "is_blank": is_blank,
+        "uniform_edges": uniform_edges,
+        "global_stddev": round(global_std, 2),
+        "error": "; ".join(issues),
+    }
+
+
 def validate_rendered_reel_quality(
     video_path: str | Path,
     *,
@@ -120,9 +313,10 @@ def validate_rendered_reel_quality(
     raqm_enabled: bool | None = None,
     script_text: str = "",
     require_audible_audio: bool = True,
+    require_full_bleed: bool = True,
     layout_variety_count: int = 1,
 ) -> dict[str, Any]:
-    """Run real multi-dimensional quality validation on a rendered Instagram Reel MP4."""
+    """Run strict full-screen + audio + motion + rights validation on a rendered Instagram Reel MP4."""
     errors: list[str] = []
     warnings: list[str] = []
     breakdown: dict[str, int] = {
@@ -144,9 +338,10 @@ def validate_rendered_reel_quality(
             "probe": probe,
             "audio": {},
             "motion": {},
+            "full_bleed": {},
         }
 
-    # 1. Technical compliance (H.264 / yuv420p / 1080x1920 / ~30fps / 15-30s / AAC)
+    # 1. Technical compliance (H.264 / yuv420p / 1080x1920 / SAR 1:1 / ~30fps / 15-30s / AAC)
     if probe["video_codec"] != "h264":
         errors.append(f"Video codec must be h264 (got '{probe['video_codec']}').")
         breakdown["technical"] -= 8
@@ -156,13 +351,14 @@ def validate_rendered_reel_quality(
     if probe["width"] != 1080 or probe["height"] != 1920:
         errors.append(f"Reel resolution must be 1080x1920 (got {probe['width']}x{probe['height']}).")
         breakdown["technical"] -= 10
+    if abs(float(probe.get("sar_ratio") or 1.0) - 1.0) > 0.03:
+        errors.append(f"Stretched video aspect ratio detected (SAR={probe.get('sar')}).")
+        breakdown["technical"] -= 8
     if not (24.0 <= probe["fps"] <= 31.0):
         errors.append(f"Reel FPS must be ~30fps (got {probe['fps']}).")
         breakdown["technical"] -= 4
     if not (MIN_REEL_DURATION <= probe["duration_seconds"] <= MAX_REEL_DURATION):
-        warnings.append(
-            f"Reel duration {probe['duration_seconds']:.1f}s is outside target 15-30s window."
-        )
+        warnings.append(f"Reel duration {probe['duration_seconds']:.1f}s is outside target 15-30s window.")
         breakdown["technical"] -= 5
     if not probe["has_audio"] or probe["audio_codec"] != "aac":
         errors.append("Reel must contain an AAC audio stream.")
@@ -189,7 +385,17 @@ def validate_rendered_reel_quality(
         warnings.append(f"Moderate static frame ratio ({motion['static_ratio']:.0%}).")
         breakdown["motion"] -= 5
 
-    # 4. Visual sourcing, rights, relevance & duplicate footage check
+    # 4. Full-bleed edge-to-edge check (letterboxing, empty borders, solid blank frames)
+    full_bleed = detect_borders_and_blank_frames(
+        video_path,
+        width=int(probe["width"]),
+        height=int(probe["height"]),
+    )
+    if require_full_bleed and not full_bleed.get("ok"):
+        errors.append(full_bleed.get("error") or "Reel failed full-bleed edge-to-edge check.")
+        breakdown["visuals"] = max(0, breakdown["visuals"] - 16)
+
+    # 5. Visual sourcing, rights, relevance & duplicate footage check
     vm = visual_meta or {}
     counts = vm.get("counts") or {}
     attributions = vm.get("attributions") or []
@@ -208,15 +414,22 @@ def validate_rendered_reel_quality(
             if not att.get("license"):
                 warnings.append(f"Visual {att.get('asset_id')} missing license metadata.")
                 breakdown["visuals"] -= 2
-        if stock_or_ws == 0 and illustrations > 0:
-            # Original illustrations are permitted, but score reflects lack of real photography/footage
+            rel = att.get("relevance_score")
+            if rel is not None and float(rel) < MIN_RELEVANCE_SCORE:
+                errors.append(f"Unrelated visual rejected ({att.get('asset_id')}, relevance={float(rel):.2f}).")
+                breakdown["visuals"] -= 8
+        if require_full_bleed and (stock_or_ws == 0 or illustrations > 0):
+            errors.append(
+                f"Missing authorized real-world footage/photography ({illustrations}/{total_scenes} scenes lacked real visuals)."
+            )
+            breakdown["visuals"] = 0
+        elif stock_or_ws == 0 and illustrations > 0:
             warnings.append("Used original topic illustrations (no Pexels/Pixabay API photography sourced).")
             breakdown["visuals"] -= 6
         elif stock_or_ws < total_scenes:
             warnings.append(f"Mixed media: {stock_or_ws}/{total_scenes} stock/workspace scenes, {illustrations} illustrations.")
             breakdown["visuals"] -= 3
 
-        # Duplicate stock asset check against recent posts
         used_now = [str(a.get("asset_id") or "") for a in attributions if not str(a.get("asset_id") or "").startswith("illustration:")]
         if len(used_now) != len(set(used_now)):
             errors.append("Repeated stock footage detected within the same Reel.")
@@ -231,7 +444,7 @@ def validate_rendered_reel_quality(
         warnings.append("Low visual layout variety across scenes.")
         breakdown["visuals"] -= 4
 
-    # 5. Typography, clipping & Tamil shaping validation
+    # 6. Typography, clipping & Tamil shaping validation
     has_tamil = language in ("ta", "bilingual") or bool(_TAMIL_RE.search(script_text or ""))
     if has_tamil and raqm_enabled is False:
         errors.append("Tamil complex text shaping (libraqm/HarfBuzz) is unavailable; vowel signs may break.")
@@ -246,7 +459,6 @@ def validate_rendered_reel_quality(
     for k in breakdown:
         breakdown[k] = max(0, breakdown[k])
     score = max(0, min(99 if warnings else 100, sum(breakdown.values())))
-    # Never award a perfect 100 unless stock/workspace footage + audible voiceover + zero warnings all hold
     if (stock_or_ws == 0 or warnings) and score >= 100:
         score = 94
 
@@ -259,6 +471,7 @@ def validate_rendered_reel_quality(
         "probe": probe,
         "audio": audio,
         "motion": motion,
+        "full_bleed": full_bleed,
     }
 
 
@@ -270,8 +483,9 @@ def validate_rendered_carousel_quality(
     recent_asset_ids: set[str] | None = None,
     raqm_enabled: bool | None = None,
     combined_text: str = "",
+    require_full_bleed: bool = True,
 ) -> dict[str, Any]:
-    """Validate rendered 1080x1350 editorial Carousel JPEGs with realistic scoring."""
+    """Validate 1080x1350 full-bleed Carousel JPEGs against borders, blank space, distortion, rights & headlines."""
     errors: list[str] = []
     warnings: list[str] = []
     breakdown: dict[str, int] = {
@@ -280,10 +494,12 @@ def validate_rendered_carousel_quality(
         "variety": 20,
         "typography": 25,
     }
+    full_bleed_reports: list[dict[str, Any]] = []
 
     if not (2 <= len(slide_results) <= 10):
         errors.append(f"Carousel requires 2-10 JPEG slides (got {len(slide_results)}).")
         breakdown["technical"] = 0
+
     for idx, sr in enumerate(slide_results, start=1):
         if int(sr.get("width") or 0) != 1080 or int(sr.get("height") or 0) != 1350:
             errors.append(f"Slide {idx} must be 1080x1350 (got {sr.get('width')}x{sr.get('height')}).")
@@ -294,6 +510,33 @@ def validate_rendered_carousel_quality(
         if int(sr.get("bytes") or 0) < 12000:
             errors.append(f"Slide {idx} file size is suspiciously small ({sr.get('bytes')} bytes).")
             breakdown["technical"] -= 5
+
+        # Reject text-only slides
+        if require_full_bleed and sr.get("has_photo") is False:
+            errors.append(f"Slide {idx} rejected: text-only slide without full-bleed photograph.")
+            breakdown["visuals"] -= 15
+
+        # Reject stretched / distorted cover crops
+        crop_meta = sr.get("crop_meta") if isinstance(sr.get("crop_meta"), dict) else {}
+        if crop_meta.get("stretched") or float(crop_meta.get("ar_drift") or 0.0) > 0.03:
+            errors.append(f"Slide {idx} rejected: stretched or distorted image aspect ratio.")
+            breakdown["technical"] -= 8
+
+        # Pixel-level full-bleed border / blank background inspection
+        slide_path = sr.get("path")
+        if slide_path:
+            fb = analyze_full_bleed_image(slide_path)
+            full_bleed_reports.append({"slide": idx, **fb})
+            if require_full_bleed and not fb.get("ok"):
+                errors.append(f"Slide {idx}: {fb.get('error')}")
+                breakdown["visuals"] -= 12
+
+        # Magazine headline brevity (5-8 words max)
+        hl_words = int(sr.get("headline_word_count") or len(str(sr.get("headline") or "").split()))
+        if hl_words > 8:
+            warnings.append(f"Slide {idx} headline exceeds 8 words ({hl_words} words).")
+            breakdown["typography"] -= 3
+
         if sr.get("clipping_warnings"):
             warnings.extend([f"slide_{idx}: {w}" for w in sr["clipping_warnings"][:2]])
             breakdown["typography"] -= 3
@@ -306,15 +549,32 @@ def validate_rendered_carousel_quality(
     vm = visual_meta or {}
     counts = vm.get("counts") or {}
     attributions = vm.get("attributions") or []
+    total_slides = int(counts.get("total") or len(slide_results) or 0)
     stock_or_ws = int(counts.get("stock") or 0) + int(counts.get("workspace") or 0)
-    if stock_or_ws == 0:
+    illustrations = int(counts.get("illustration") or 0)
+
+    if require_full_bleed and (stock_or_ws == 0 or illustrations > 0):
+        errors.append(
+            f"Missing authorized real photography ({illustrations}/{max(1, total_slides)} slide(s) lacked real photos)."
+        )
+        breakdown["visuals"] = 0
+    elif stock_or_ws == 0:
         warnings.append("Carousel used original vector illustrations (no stock photography API key configured).")
         breakdown["visuals"] -= 8
+
     for att in attributions:
         if not att.get("commercial_use_allowed"):
             errors.append(f"Slide visual {att.get('asset_id')} lacks commercial rights.")
             breakdown["visuals"] -= 10
+        rel = att.get("relevance_score")
+        if rel is not None and float(rel) < MIN_RELEVANCE_SCORE:
+            errors.append(f"Unrelated slide photograph rejected ({att.get('asset_id')}, relevance={float(rel):.2f}).")
+            breakdown["visuals"] -= 10
+
     used_now = [str(a.get("asset_id") or "") for a in attributions if not str(a.get("asset_id") or "").startswith("illustration:")]
+    if len(used_now) != len(set(used_now)):
+        errors.append("Duplicate photograph used across multiple carousel slides (each slide requires a unique image).")
+        breakdown["visuals"] -= 12
     if recent_asset_ids:
         overlaps = set(used_now) & set(recent_asset_ids)
         if overlaps:
@@ -343,4 +603,5 @@ def validate_rendered_carousel_quality(
         "breakdown": breakdown,
         "layout_count": len(layouts),
         "layouts_used": list(sorted(layouts)),
+        "full_bleed_reports": full_bleed_reports,
     }

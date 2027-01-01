@@ -263,12 +263,18 @@ TOPIC_VISUAL_METADATA: dict[str, dict[str, Any]] = {
 }
 
 CAROUSEL_CONTENT_LAYOUTS: tuple[str, ...] = (
-    "full_photo_tip",
-    "split_editorial",
-    "comparison_card",
-    "diagram_visual",
-    "checklist_card",
+    "magazine_bottom_editorial",
+    "magazine_upper_editorial",
+    "magazine_side_accent",
 )
+
+
+def _shorten_magazine_text(text: str, *, max_words: int = 8) -> str:
+    """Keep magazine headlines punchy (5-8 words max) without breaking Unicode clusters."""
+    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
+    if len(words) <= max_words:
+        return " ".join(words)
+    return " ".join(words[:max_words]).rstrip(",.;:-—")
 
 # Original educational topic catalog — strictly fact-safe, zero invented prices/discounts/specs.
 ORGANIC_TOPIC_LIBRARY: tuple[dict[str, Any], ...] = (
@@ -726,20 +732,19 @@ def build_organic_post_draft(
             for i, (h, b) in enumerate(chosen["slides_en"])
         ]
 
-    # Attach scene-specific keywords, varied carousel layouts, and natural voiceover lines
+    # Attach scene-specific keywords, strictly full-bleed magazine layouts, short 5-8 word headlines, and voiceover lines
     enriched_tips: list[dict[str, Any]] = []
     for idx, s in enumerate(raw_slides):
         kw = scene_kw_list[min(idx + 1, len(scene_kw_list) - 1)] if scene_kw_list else [chosen["category"].replace("_", " ")]
         layout = CAROUSEL_CONTENT_LAYOUTS[(idx + variation_index) % len(CAROUSEL_CONTENT_LAYOUTS)]
-        # Guarantee at least one diagram slide and one comparison slide in every multi-tip carousel
-        if len(raw_slides) >= 3 and idx == 1:
-            layout = "comparison_card"
-        elif len(raw_slides) >= 3 and idx == len(raw_slides) - 1:
-            layout = "diagram_visual"
+        short_heading = _shorten_magazine_text(str(s.get("heading") or ""), max_words=8)
+        short_body = _shorten_magazine_text(str(s.get("body") or ""), max_words=16)
         voice_line = f"{s['heading']}. {s['body']}".strip()
         enriched_tips.append({
             "kind": "tip",
             **s,
+            "heading": short_heading,
+            "body": short_body,
             "layout": layout,
             "diagram_type": diagram_type,
             "comparison_avoid": comp_pair[0],
@@ -757,10 +762,10 @@ def build_organic_post_draft(
     else:
         cover_slide = {
             "kind": "cover",
-            "heading": display_title,
-            "body": hook,
+            "heading": _shorten_magazine_text(display_title, max_words=8),
+            "body": _shorten_magazine_text(hook, max_words=14),
             "subtitle_ta": chosen["title_ta"] if lang != "ta" else "",
-            "layout": "cover_hero_photo",
+            "layout": "magazine_cover_bleed",
             "diagram_type": diagram_type,
             "scene_keywords": list(cover_kws),
             "voiceover_text": f"{hook} {display_title}.",
@@ -769,9 +774,9 @@ def build_organic_post_draft(
         cta_slide = {
             "kind": "cta",
             "heading": f"Follow {clean_brand}",
-            "body": cta,
+            "body": _shorten_magazine_text(cta, max_words=14),
             "subtitle_ta": f"@{clean_handle}",
-            "layout": "summary_cta",
+            "layout": "magazine_cta_bleed",
             "diagram_type": diagram_type,
             "scene_keywords": list(cta_kws),
             "voiceover_text": cta,

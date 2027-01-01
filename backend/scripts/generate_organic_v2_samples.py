@@ -35,7 +35,9 @@ def main() -> int:
     parser.add_argument("--out", default="tmp/organic_v2_samples", help="Output directory")
     parser.add_argument("--brand", default="ISMAA", help="Watermark brand name")
     parser.add_argument("--handle", default="ismaa_products24l7", help="Instagram handle")
+    parser.add_argument("--allow-illustrations", action="store_true", help="Disable strict real-photo/video requirement")
     args = parser.parse_args()
+    strict_full_bleed = not bool(args.allow_illustrations)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +69,7 @@ def main() -> int:
         cta_text=draft_en["cta_text"],
         recent_asset_ids=used_assets,
         last_used_track_id=last_track_id,
+        require_real_visuals=strict_full_bleed,
     )
     used_assets.update(en_res["visuals"].get("used_asset_ids") or [])
     last_track_id = en_res["audio_mix"].get("music_track_id")
@@ -100,6 +103,7 @@ def main() -> int:
         cta_text=draft_ta["cta_text"],
         recent_asset_ids=used_assets,
         last_used_track_id=last_track_id,
+        require_real_visuals=strict_full_bleed,
     )
     used_assets.update(ta_res["visuals"].get("used_asset_ids") or [])
     ta_gate = evaluate_organic_quality_gate(
@@ -128,6 +132,7 @@ def main() -> int:
         brand_name=args.brand,
         instagram_handle=args.handle,
         recent_asset_ids=used_assets,
+        require_real_visuals=strict_full_bleed,
     )
     car_gate = evaluate_organic_quality_gate(
         {

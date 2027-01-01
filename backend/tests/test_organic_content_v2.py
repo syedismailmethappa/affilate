@@ -255,43 +255,84 @@ def test_quality_validator_rejects_bad_tamil_shaping_and_never_auto_100(tmp_path
     slide_path = tmp_path / "slide_01.jpg"
     slide_path.write_bytes(b"jpegdata")
     slides = [{"path": str(slide_path), "width": 1080, "height": 1350, "layout": "cover_hero_photo", "clipping_warnings": []}]
-    visuals = {
+    visuals_fb = {
+        "counts": {"total": 1, "stock": 1, "workspace": 0, "illustration": 0},
+        "used_asset_ids": ["pexels:photo:1"],
+        "attributions": [{"asset_id": "pexels:photo:1", "commercial_use_allowed": True, "license": "Pexels License", "relevance_score": 0.85}],
+        "scenes": [{"source": "pexels", "commercial_use_allowed": True}],
+    }
+    res_ta = validate_rendered_carousel_quality(
+        slides,
+        language="ta",
+        visual_meta=visuals_fb,
+        raqm_enabled=False,
+        combined_text="மொபைல் பேட்டரி டிப்ஸ்",
+        require_full_bleed=True,
+    )
+    assert res_ta["passed"] is False
+    assert any("RAQM" in e for e in res_ta["errors"])
+
+    visuals_illust = {
         "counts": {"total": 1, "stock": 0, "workspace": 0, "illustration": 1},
         "used_asset_ids": [],
         "attributions": [],
         "scenes": [{"source": "original_illustration", "commercial_use_allowed": True}],
     }
-    res_ta = validate_rendered_carousel_quality(
-        slides,
-        language="ta",
-        visual_meta=visuals,
-        raqm_enabled=False,
-        combined_text="மொபைல் பேட்டரி டிப்ஸ்",
-    )
-    assert res_ta["passed"] is False
-    assert any("RAQM" in e for e in res_ta["errors"])
-
-    res_en = validate_rendered_carousel_quality(
+    res_missing_real = validate_rendered_carousel_quality(
         slides,
         language="en",
-        visual_meta=visuals,
+        visual_meta=visuals_illust,
         raqm_enabled=True,
         combined_text="Smartphone battery tips",
+        require_full_bleed=True,
     )
-    assert res_en["score"] < 100
+    assert res_missing_real["passed"] is False
+    assert any("missing authorized real photography" in e.lower() for e in res_missing_real["errors"])
+
+    # Reject text-only slide, duplicate photos, unrelated photos, and stretched images
+    dup_slides = [
+        {"path": str(slide_path), "width": 1080, "height": 1350, "layout": "magazine_cover_bleed", "has_photo": False, "headline": "Too many words in this very long slide headline right now", "headline_word_count": 11, "crop_meta": {"stretched": True, "ar_drift": 0.12}, "bytes": 25000},
+        {"path": str(slide_path), "width": 1080, "height": 1350, "layout": "magazine_bottom_editorial", "has_photo": True, "headline": "Keep phone cool daily", "headline_word_count": 4, "bytes": 25000},
+    ]
+    dup_visuals = {
+        "counts": {"total": 2, "stock": 2, "workspace": 0, "illustration": 0},
+        "attributions": [
+            {"asset_id": "pexels:photo:9", "commercial_use_allowed": True, "license": "Pexels License", "relevance_score": 0.1},
+            {"asset_id": "pexels:photo:9", "commercial_use_allowed": True, "license": "Pexels License", "relevance_score": 0.8},
+        ],
+    }
+    res_strict = validate_rendered_carousel_quality(
+        dup_slides,
+        language="en",
+        visual_meta=dup_visuals,
+        raqm_enabled=True,
+        combined_text="Short slide test",
+        require_full_bleed=True,
+    )
+    assert res_strict["passed"] is False
+    joined_err = " ".join(res_strict["errors"]).lower()
+    assert "text-only" in joined_err
+    assert "stretched" in joined_err
+    assert "unrelated" in joined_err
+    assert "duplicate" in joined_err
+    assert any("exceeds 8 words" in w for w in res_strict["warnings"])
 
 
-def test_quality_validator_rejects_silent_or_static_reel(tmp_path: Path):
+def test_quality_validator_rejects_silent_static_or_stretched_reel(tmp_path: Path):
     fake_mp4 = tmp_path / "reel.mp4"
     fake_mp4.write_bytes(b"mp4")
     with patch("apps.media_pipeline.quality_validator.probe_video_streams", return_value={
         "ok": True, "width": 1080, "height": 1920, "video_codec": "h264", "pix_fmt": "yuv420p",
-        "fps": 30.0, "duration_seconds": 20.0, "audio_codec": "aac", "has_audio": True,
+        "sar": "2:1", "sar_ratio": 2.0, "fps": 30.0, "duration_seconds": 20.0,
+        "audio_codec": "aac", "has_audio": True,
     }), patch("apps.media_pipeline.quality_validator.analyze_audio_loudness", return_value={
         "ok": False, "is_silent": True, "mean_volume_db": -91.0, "max_volume_db": -91.0,
     }), patch("apps.media_pipeline.quality_validator.detect_static_frames", return_value={
         "ok": False, "samples": 20, "static_frames": 19, "static_ratio": 0.95, "avg_motion": 0.02,
         "error": "Excessive static frames detected (95% static, avg_motion=0.02).",
+    }), patch("apps.media_pipeline.quality_validator.detect_borders_and_blank_frames", return_value={
+        "ok": False, "has_borders": True, "is_blank": True,
+        "error": "Empty borders or letterboxing detected (horizontal_loss=0%, vertical_loss=24%).",
     }):
         q = validate_rendered_reel_quality(
             fake_mp4,
@@ -299,10 +340,15 @@ def test_quality_validator_rejects_silent_or_static_reel(tmp_path: Path):
             visual_meta={"counts": {"total": 4, "stock": 0, "workspace": 0, "illustration": 4}, "used_asset_ids": [], "scenes": []},
             raqm_enabled=True,
             script_text="Sample reel narration text here.",
+            require_full_bleed=True,
         )
     assert q["passed"] is False
-    assert any("silent" in e.lower() for e in q["errors"])
-    assert any("static" in e.lower() for e in q["errors"])
+    joined_err = " ".join(q["errors"]).lower()
+    assert "stretched" in joined_err
+    assert "silent" in joined_err
+    assert "static" in joined_err
+    assert "letterboxing" in joined_err
+    assert "missing authorized real-world footage" in joined_err
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +369,8 @@ def test_planner_v2_covers_all_topics_and_rotates_styles():
     assert d1["design_style"] != d2["design_style"]
     assert len({s["layout"] for s in d1["script_slides"]}) >= 3
     assert all(s.get("voiceover_text") for s in d1["script_slides"])
+    assert all(len(s["heading"].split()) <= 8 for s in d1["script_slides"])
+    assert all("magazine_" in s["layout"] for s in d1["script_slides"])
     assert d1["quality_score"] < 100
 
     gate = evaluate_organic_quality_gate(d1, require_media=False)
