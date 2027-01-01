@@ -1,8 +1,9 @@
 """Atomic persistent job queue with leases, backoff, stale recovery, quotas, render dispatch, and reconciliation."""
 from __future__ import annotations
 
-from datetime import time, timedelta
+from datetime import time, timedelta, timezone as dt_timezone
 import hashlib
+import logging
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -15,11 +16,21 @@ import requests
 from apps.core.security import sanitize_error_message
 from .models import AutomationJob, PublishingSlot, ScheduledPost
 
+logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 RENDER_JOB_TYPES = (AutomationJob.JobType.RENDER_IMAGE, AutomationJob.JobType.RENDER_VIDEO)
 PUBLISHING_JOB_TYPES = (AutomationJob.JobType.PREPARE_PUBLISHING, AutomationJob.JobType.PUBLISH_POST)
 DISPATCH_COOLDOWN_SECONDS = 300
 MAX_IDEMPOTENCY_KEY_LENGTH = 180
+
+
+def _apply_job_row_lock(qs):
+    """Apply row-level lock to AutomationJob rows only, avoiding PostgreSQL outer-join errors."""
+    if connection.features.has_select_for_update_skip_locked:
+        if getattr(connection.features, "has_select_for_update_of", False):
+            return qs.select_for_update(skip_locked=True, of=("self",))
+        return qs.select_for_update(skip_locked=True)
+    return qs.select_for_update()
 
 
 def build_bounded_idempotency_key(
@@ -153,21 +164,28 @@ def claim_next_job(
         else:
             qs = qs.filter(scheduled_for__lte=now)
 
-        qs = qs.filter(
+        visibility_q = (
             Q(workspace__global_pause=False)
             | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
-            | Q(
-                job_type__in=RENDER_JOB_TYPES,
-                payload__mode="organic",
-                workspace__organic_content_config__enabled=True,
-            )
             | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
-        ).order_by("scheduled_for", "created_at")
+        )
+        # Pre-fetch enabled organic workspace IDs separately so PostgreSQL never
+        # performs FOR UPDATE across a LEFT OUTER JOIN on OrganicContentConfig.
+        if not job_types or any(jt in RENDER_JOB_TYPES for jt in job_types):
+            from .models import OrganicContentConfig
 
-        if connection.features.has_select_for_update_skip_locked:
-            qs = qs.select_for_update(skip_locked=True)
-        else:
-            qs = qs.select_for_update()
+            enabled_organic_ws_ids = list(
+                OrganicContentConfig.objects.filter(enabled=True).values_list("workspace_id", flat=True)
+            )
+            if enabled_organic_ws_ids:
+                visibility_q |= Q(
+                    job_type__in=RENDER_JOB_TYPES,
+                    payload__mode="organic",
+                    workspace_id__in=enabled_organic_ws_ids,
+                )
+
+        qs = qs.filter(visibility_q).order_by("scheduled_for", "created_at")
+        qs = _apply_job_row_lock(qs)
 
         job = qs.first()
         if not job:
@@ -205,11 +223,7 @@ def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> Au
             id=job_id,
             status=AutomationJob.Status.QUEUED,
         )
-        if connection.features.has_select_for_update_skip_locked:
-            qs = qs.select_for_update(skip_locked=True)
-        else:
-            qs = qs.select_for_update()
-
+        qs = _apply_job_row_lock(qs)
         job = qs.select_related("workspace").first()
         if not job:
             return None
@@ -477,7 +491,10 @@ def _parse_iso_dt(raw: Any):
         return None
     from django.utils.dateparse import parse_datetime
 
-    return parse_datetime(raw)
+    dt = parse_datetime(raw.strip())
+    if dt is not None and timezone.is_naive(dt):
+        dt = timezone.make_aware(dt, dt_timezone.utc)
+    return dt
 
 
 def _check_daily_render_quota(workspace, job_type: str, *, is_organic: bool = False) -> bool:
@@ -550,93 +567,105 @@ def collect_render_dispatch_plan(
         if is_organic:
             organic_queued_count += 1
 
-        def _skip(reason: str) -> None:
-            skipped.append(
+        def _skip(reason: str, *, error_class: str = "", detail: str = "") -> None:
+            entry: dict[str, Any] = {
+                "job_id": str(job.id),
+                "workspace_id": ws_id,
+                "job_type": job.job_type,
+                "mode": mode,
+                "reason": reason,
+            }
+            if error_class:
+                entry["error_class"] = error_class[:80]
+            if detail:
+                entry["detail"] = sanitize_error_message(detail, max_length=200)
+            skipped.append(entry)
+
+        try:
+            # Eligibility gate (independent for Organic Content Mode)
+            if is_organic:
+                if not is_manual and ws_id not in enabled_organic_ws_ids:
+                    _skip("organic_mode_disabled")
+                    continue
+            elif not is_manual:
+                if job.workspace.global_pause:
+                    _skip("workspace_global_pause")
+                    continue
+                if not job.workspace.automation_enabled:
+                    _skip("workspace_automation_disabled")
+                    continue
+
+            # Backoff / scheduled_for gate
+            if job.scheduled_for and job.scheduled_for > now:
+                _skip("retry_backoff_or_future_schedule")
+                continue
+
+            # Bounded retry gate
+            if job.attempt_count >= job.max_retries:
+                _skip("max_retries_exceeded")
+                continue
+
+            # Free-tier quota gate (STRICT_FREE_MODE / ₹0 budget protection)
+            if ws_id not in quota_cache:
+                quota_cache[ws_id] = check_free_tier_quota_for_generation(
+                    job.workspace,
+                    resource_scope="render",
+                    record_alert=True,
+                )
+            if not quota_cache[ws_id]["allowed"]:
+                _skip("free_tier_quota_reached")
+                continue
+
+            # Separate daily render quota (never starves organic Reels behind affiliate Reels)
+            if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type, is_organic=is_organic):
+                _skip("daily_render_quota_reached")
+                continue
+
+            # Dispatch deduplication cooldown
+            last_dispatched = _parse_iso_dt(payload.get("dispatched_at"))
+            if last_dispatched and last_dispatched > cooldown_cutoff:
+                _skip("dispatch_cooldown_active")
+                continue
+            last_err_at = _parse_iso_dt(payload.get("last_dispatch_error_at"))
+            if last_err_at and last_err_at > cooldown_cutoff:
+                _skip("dispatch_error_cooldown_active")
+                continue
+
+            if len(candidates) >= max_dispatches:
+                _skip("max_dispatches_per_tick_reached")
+                continue
+
+            workflow = (
+                "image-render.yml"
+                if job.job_type == AutomationJob.JobType.RENDER_IMAGE
+                else "video-render.yml"
+            )
+            inputs: dict[str, str] = {"job_id": str(job.id)}
+            if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("project_id"):
+                inputs["project_id"] = str(payload["project_id"])
+
+            candidates.append(
                 {
                     "job_id": str(job.id),
                     "workspace_id": ws_id,
                     "job_type": job.job_type,
                     "mode": mode,
-                    "reason": reason,
+                    "organic_post_id": str(payload.get("organic_post_id") or "") if is_organic else "",
+                    "workflow": workflow,
+                    "inputs": inputs,
+                    "manual_render": is_manual,
+                    "attempt_count": int(job.attempt_count or 0),
+                    "max_retries": int(job.max_retries or 3),
                 }
             )
-
-        # Eligibility gate (independent for Organic Content Mode)
-        if is_organic:
-            if not is_manual and ws_id not in enabled_organic_ws_ids:
-                _skip("organic_mode_disabled")
-                continue
-        elif not is_manual:
-            if job.workspace.global_pause:
-                _skip("workspace_global_pause")
-                continue
-            if not job.workspace.automation_enabled:
-                _skip("workspace_automation_disabled")
-                continue
-
-        # Backoff / scheduled_for gate
-        if job.scheduled_for and job.scheduled_for > now:
-            _skip("retry_backoff_or_future_schedule")
-            continue
-
-        # Bounded retry gate
-        if job.attempt_count >= job.max_retries:
-            _skip("max_retries_exceeded")
-            continue
-
-        # Free-tier quota gate (STRICT_FREE_MODE / ₹0 budget protection)
-        if ws_id not in quota_cache:
-            quota_cache[ws_id] = check_free_tier_quota_for_generation(
-                job.workspace,
-                resource_scope="render",
-                record_alert=True,
+        except Exception as exc:
+            logger.exception(
+                "scheduler.dispatch_plan.job_error job_id=%s workspace_id=%s error_class=%s",
+                job.id,
+                ws_id,
+                type(exc).__name__,
             )
-        if not quota_cache[ws_id]["allowed"]:
-            _skip("free_tier_quota_reached")
-            continue
-
-        # Separate daily render quota (never starves organic Reels behind affiliate Reels)
-        if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type, is_organic=is_organic):
-            _skip("daily_render_quota_reached")
-            continue
-
-        # Dispatch deduplication cooldown
-        last_dispatched = _parse_iso_dt(payload.get("dispatched_at"))
-        if last_dispatched and last_dispatched > cooldown_cutoff:
-            _skip("dispatch_cooldown_active")
-            continue
-        last_err_at = _parse_iso_dt(payload.get("last_dispatch_error_at"))
-        if last_err_at and last_err_at > cooldown_cutoff:
-            _skip("dispatch_error_cooldown_active")
-            continue
-
-        if len(candidates) >= max_dispatches:
-            _skip("max_dispatches_per_tick_reached")
-            continue
-
-        workflow = (
-            "image-render.yml"
-            if job.job_type == AutomationJob.JobType.RENDER_IMAGE
-            else "video-render.yml"
-        )
-        inputs: dict[str, str] = {"job_id": str(job.id)}
-        if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("project_id"):
-            inputs["project_id"] = str(payload["project_id"])
-
-        candidates.append(
-            {
-                "job_id": str(job.id),
-                "workspace_id": ws_id,
-                "job_type": job.job_type,
-                "mode": mode,
-                "organic_post_id": str(payload.get("organic_post_id") or "") if is_organic else "",
-                "workflow": workflow,
-                "inputs": inputs,
-                "manual_render": is_manual,
-                "attempt_count": int(job.attempt_count or 0),
-                "max_retries": int(job.max_retries or 3),
-            }
-        )
+            _skip("evaluation_error", error_class=type(exc).__name__, detail=str(exc))
 
     return {
         "queued_render_jobs": len(queued_all),

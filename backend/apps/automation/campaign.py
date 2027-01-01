@@ -1366,7 +1366,19 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
 
         organic_results = run_organic_autopilot_tick(worker_id=worker_id)
     except Exception as exc:
-        organic_results = {"ok": False, "error": str(exc)[:240]}
+        import logging
+        from apps.core.security import sanitize_error_message
+
+        logging.getLogger(__name__).exception(
+            "daily_automation.organic_tick_failed worker_id=%s error_class=%s",
+            worker_id,
+            type(exc).__name__,
+        )
+        organic_results = {
+            "ok": False,
+            "error_class": type(exc).__name__,
+            "error": sanitize_error_message(str(exc), max_length=240),
+        }
 
     return {
         "discovery_v2_research": research_results,

@@ -1863,6 +1863,9 @@ def execute_publish_post_job(
 
 def execute_due_publishing_jobs(worker_id: str, max_jobs: int = 5) -> list[dict[str, Any]]:
     """Atomically claim and execute due PREPARE_PUBLISHING and PUBLISH_POST jobs."""
+    import logging
+
+    log = logging.getLogger(__name__)
     results: list[dict[str, Any]] = []
     for _ in range(max(1, min(int(max_jobs), 20))):
         job = claim_next_job(
@@ -1873,10 +1876,31 @@ def execute_due_publishing_jobs(worker_id: str, max_jobs: int = 5) -> list[dict[
         )
         if not job:
             break
-        if job.job_type == AutomationJob.JobType.PREPARE_PUBLISHING:
-            results.append(execute_prepare_publishing_job(job, worker_id=worker_id))
-        elif job.job_type == AutomationJob.JobType.PUBLISH_POST:
-            results.append(execute_publish_post_job(job, worker_id=worker_id))
+        try:
+            if job.job_type == AutomationJob.JobType.PREPARE_PUBLISHING:
+                results.append(execute_prepare_publishing_job(job, worker_id=worker_id))
+            elif job.job_type == AutomationJob.JobType.PUBLISH_POST:
+                results.append(execute_publish_post_job(job, worker_id=worker_id))
+        except Exception as exc:
+            err_cls = type(exc).__name__
+            safe_msg = sanitize_error_message(str(exc))
+            log.exception(
+                "scheduler.publishing.job_failed job_id=%s job_type=%s error_class=%s",
+                job.id,
+                job.job_type,
+                err_cls,
+            )
+            record_job_failure(job, err_cls, safe_msg)
+            results.append(
+                {
+                    "job_id": str(job.id),
+                    "job_type": job.job_type,
+                    "ok": False,
+                    "status": "failed",
+                    "error_class": err_cls,
+                    "error": safe_msg,
+                }
+            )
     return results
 
 

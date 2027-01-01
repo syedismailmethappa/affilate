@@ -7,6 +7,7 @@ owner-only live authorization, safe retries, Telegram notifications, and real an
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import logging
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -31,6 +32,7 @@ from .organic_planner import (
 from .publisher import fetch_organic_post_insights, publish_organic_post_to_instagram
 from .queue import enqueue_job
 
+logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 ADVANCE_PREP_HOUR_IST = 18
@@ -689,9 +691,16 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
             cfg.last_run_at = now
             cfg.save(update_fields=["last_error", "last_run_at", "updated_at"])
         except Exception as exc:
-            cfg.last_error = str(exc)[:400]
+            from apps.core.security import sanitize_error_message
+
+            cfg.last_error = sanitize_error_message(str(exc), max_length=400)
             cfg.save(update_fields=["last_error", "updated_at"])
             ws_res["error"] = cfg.last_error
+            logger.exception(
+                "organic.autopilot_tick.workspace_failed workspace_id=%s error_class=%s",
+                ws.id,
+                type(exc).__name__,
+            )
         results.append(ws_res)
 
     return {"ok": True, "processed": len(results), "results": results}

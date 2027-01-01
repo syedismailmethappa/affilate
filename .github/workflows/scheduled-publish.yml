@@ -24,8 +24,79 @@ jobs:
 
       - name: Trigger backend worker tick
         run: |
-          curl -fsS --max-time 90 \
+          RESP_FILE="$(mktemp)"
+          trap 'rm -f "$RESP_FILE"' EXIT
+          HTTP_CODE="$(curl -sS --max-time 90 \
+            -o "$RESP_FILE" \
+            -w "%{http_code}" \
             -X POST "${BACKEND_API_URL%/}/api/v1/automation/worker/tick/" \
             -H "Content-Type: application/json" \
             -H "X-Worker-Token: $WORKER_SERVICE_TOKEN" \
-            -d '{"worker_id":"github-actions-schedule"}'
+            -d '{"worker_id":"github-actions-schedule"}')" || {
+              echo "Worker tick request failed before receiving an HTTP response."
+              exit 22
+            }
+
+          echo "Worker tick HTTP status: $HTTP_CODE"
+          python3 - "$RESP_FILE" "$HTTP_CODE" <<'PY'
+          import json
+          import re
+          import sys
+
+          path, raw_code = sys.argv[1], sys.argv[2]
+          try:
+              status = int(raw_code)
+          except ValueError:
+              status = 0
+
+          secret_re = re.compile(
+              r"(bearer\s+[A-Za-z0-9._\-]+|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|"
+              r"access_token=[A-Za-z0-9._\-]+|token=[A-Za-z0-9._\-]+|secret=[A-Za-z0-9._\-]+|"
+              r"key=[A-Za-z0-9._\-]+)",
+              re.IGNORECASE,
+          )
+
+          def clean(val, max_len=240):
+              return secret_re.sub("[REDACTED]", str(val or ""))[:max_len]
+
+          try:
+              with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                  text = fh.read()
+              data = json.loads(text)
+              if not isinstance(data, dict):
+                  raise ValueError("Non-object JSON response")
+          except Exception:
+              print("Non-JSON response body omitted for safety.")
+              sys.exit(0 if 200 <= status < 300 else 22)
+
+          if 200 <= status < 300:
+              diag = data.get("scheduler_diagnostics") if isinstance(data.get("scheduler_diagnostics"), dict) else {}
+              hb = data.get("scheduler_heartbeat") if isinstance(data.get("scheduler_heartbeat"), dict) else {}
+              safe_summary = {
+                  "ok": data.get("ok", True),
+                  "request_id": clean(data.get("request_id") or diag.get("request_id"), 64),
+                  "recovered_stale_jobs": data.get("recovered_stale_jobs"),
+                  "queued_render_jobs": diag.get("queued_render_jobs"),
+                  "queued_organic_render_jobs": diag.get("queued_organic_render_jobs"),
+                  "dispatch_attempts": diag.get("dispatch_attempts"),
+                  "successful_dispatches": diag.get("successful_dispatches"),
+                  "failed_dispatches": diag.get("failed_dispatches"),
+                  "skipped_count": diag.get("skipped_count"),
+                  "github_dispatch_configured": diag.get("github_dispatch_configured"),
+                  "last_tick_ist": clean(hb.get("last_tick_ist"), 48),
+              }
+              print(json.dumps(safe_summary))
+              sys.exit(0)
+
+          safe_err = {
+              "ok": False,
+              "http_status": status,
+              "request_id": clean(data.get("request_id"), 64),
+              "failed_stage": clean(data.get("failed_stage"), 80),
+              "error_code": clean(data.get("error_code"), 80),
+              "error_class": clean(data.get("error_class"), 80),
+              "detail": clean(data.get("detail"), 240),
+          }
+          print(json.dumps(safe_err))
+          sys.exit(22)
+          PY

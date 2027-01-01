@@ -1,4 +1,7 @@
 from datetime import timedelta
+import json
+import logging
+import uuid
 from django.conf import settings
 from django.utils import timezone
 from rest_framework import permissions, status, viewsets
@@ -7,8 +10,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.permissions import IsWorkerOrAdmin, IsWorkspaceMember
+from apps.core.security import sanitize_error_message
 from .models import AutomationJob, PublishedPost, PublishingSlot, ScheduledPost
 from .publisher import execute_due_publishing_jobs, run_manual_dry_run_for_scheduled_post
+
+logger = logging.getLogger(__name__)
 from .queue import (
     claim_job_by_id,
     claim_next_job,
@@ -445,93 +451,194 @@ class WorkerTickView(APIView):
 
     permission_classes = [IsWorkerOrAdmin]
 
+    @staticmethod
+    def _safe_int(raw_value, default: int, min_val: int, max_val: int) -> int:
+        try:
+            parsed = int(raw_value) if raw_value not in (None, "") else default
+        except (TypeError, ValueError):
+            parsed = default
+        return max(min_val, min(parsed, max_val))
+
+    def _error_response(self, *, request_id: str, stage: str, exc: Exception, http_status: int = 500) -> Response:
+        error_class = type(exc).__name__
+        safe_detail = sanitize_error_message(str(exc), max_length=280)
+        logger.exception(
+            "worker_tick.failed request_id=%s stage=%s error_class=%s detail=%s",
+            request_id,
+            stage,
+            error_class,
+            safe_detail,
+        )
+        return Response(
+            {
+                "ok": False,
+                "request_id": request_id,
+                "failed_stage": stage,
+                "error_code": error_class,
+                "error_class": error_class,
+                "detail": safe_detail or f"Scheduler tick failed at stage '{stage}'.",
+            },
+            status=http_status,
+        )
+
     def post(self, request):
         from .campaign import run_due_daily_automation_ticks
 
-        recovered = recover_stale_jobs()
-        worker_id = str(request.data.get("worker_id", "cloudflare-cron"))[:120]
-        auto_dispatch = bool(request.data.get("dispatch_render_jobs", True))
-        execute_publishing = bool(request.data.get("execute_publishing_jobs", True))
-        run_daily = bool(request.data.get("run_daily_automation", True))
-        max_publishing = max(1, min(int(request.data.get("max_publishing_jobs", 5) or 5), 20))
-
-        daily_automation = (
-            run_due_daily_automation_ticks(worker_id=worker_id)
-            if run_daily
-            else {"prepared_campaigns": [], "approval_reminders": [], "daily_reports": []}
+        request_id = (
+            str(request.headers.get("X-Request-Id") or "").strip()[:64]
+            or uuid.uuid4().hex[:12]
         )
+        stage = "init"
+        stage_errors: list[dict[str, str]] = []
 
-        executed_publishing = (
-            execute_due_publishing_jobs(worker_id=worker_id, max_jobs=max_publishing)
-            if execute_publishing
-            else []
-        )
+        try:
+            data = request.data if isinstance(request.data, dict) else {}
+            worker_id = str(data.get("worker_id", "cloudflare-cron"))[:120]
+            auto_dispatch = bool(data.get("dispatch_render_jobs", True))
+            execute_publishing = bool(data.get("execute_publishing_jobs", True))
+            run_daily = bool(data.get("run_daily_automation", True))
+            max_publishing = self._safe_int(data.get("max_publishing_jobs"), 5, 1, 20)
+            max_dispatches = self._safe_int(data.get("max_render_dispatches"), 5, 1, 10)
 
-        claimed = claim_next_job(worker_id=worker_id) if request.data.get("claim_inline", False) else None
+            logger.info("worker_tick.started request_id=%s worker_id=%s", request_id, worker_id)
 
-        max_dispatches = max(1, min(int(request.data.get("max_render_dispatches", 5) or 5), 10))
-        dispatch_plan = (
-            collect_render_dispatch_plan(max_dispatches=max_dispatches)
-            if auto_dispatch
-            else {"queued_render_jobs": 0, "queued_organic_render_jobs": 0, "candidates": [], "skipped": []}
-        )
-        candidates = dispatch_plan["candidates"]
-        dispatched: list[dict] = []
-        deferred_candidates: list[dict] = []
-        failed_dispatches: list[dict] = []
+            stage = "recover_stale_jobs"
+            recovered = recover_stale_jobs()
 
-        for cand in candidates:
-            ok, reason = dispatch_github_workflow(cand["workflow"], cand["inputs"])
-            if ok:
-                mark_job_dispatched(cand["job_id"], dispatcher=worker_id)
-                dispatched.append({**cand, "dispatch_status": "dispatched"})
-                if cand.get("mode") == "organic" and cand.get("organic_post_id"):
+            stage = "daily_automation"
+            daily_automation = (
+                run_due_daily_automation_ticks(worker_id=worker_id)
+                if run_daily
+                else {"prepared_campaigns": [], "approval_reminders": [], "daily_reports": []}
+            )
+
+            stage = "execute_publishing_jobs"
+            executed_publishing = (
+                execute_due_publishing_jobs(worker_id=worker_id, max_jobs=max_publishing)
+                if execute_publishing
+                else []
+            )
+
+            stage = "claim_inline"
+            claimed = claim_next_job(worker_id=worker_id) if data.get("claim_inline", False) else None
+
+            stage = "collect_render_dispatch_plan"
+            dispatch_plan = (
+                collect_render_dispatch_plan(max_dispatches=max_dispatches)
+                if auto_dispatch
+                else {"queued_render_jobs": 0, "queued_organic_render_jobs": 0, "candidates": [], "skipped": []}
+            )
+            candidates = dispatch_plan["candidates"]
+            dispatched: list[dict] = []
+            deferred_candidates: list[dict] = []
+            failed_dispatches: list[dict] = []
+
+            stage = "dispatch_render_jobs"
+            for cand in candidates:
+                try:
+                    ok, reason = dispatch_github_workflow(cand["workflow"], cand["inputs"])
+                    if ok:
+                        mark_job_dispatched(cand["job_id"], dispatcher=worker_id)
+                        dispatched.append({**cand, "dispatch_status": "dispatched"})
+                        if cand.get("mode") == "organic" and cand.get("organic_post_id"):
+                            try:
+                                from .organic_service import notify_organic_render_started
+
+                                notify_organic_render_started(
+                                    cand["workspace_id"],
+                                    cand["organic_post_id"],
+                                    cand["job_id"],
+                                    cand["workflow"],
+                                )
+                            except Exception as notif_exc:
+                                logger.exception(
+                                    "worker_tick.organic_notify_failed request_id=%s job_id=%s error_class=%s",
+                                    request_id,
+                                    cand.get("job_id"),
+                                    type(notif_exc).__name__,
+                                )
+                    else:
+                        mark_job_dispatched(cand["job_id"], dispatcher=worker_id, error=reason)
+                        entry = {
+                            **cand,
+                            "reason": sanitize_error_message(reason, max_length=240),
+                            "dispatch_status": "failed",
+                        }
+                        deferred_candidates.append(entry)
+                        failed_dispatches.append(entry)
+                except Exception as cand_exc:
+                    safe_cand_err = sanitize_error_message(str(cand_exc), max_length=240)
+                    logger.exception(
+                        "worker_tick.dispatch_candidate_failed request_id=%s job_id=%s error_class=%s detail=%s",
+                        request_id,
+                        cand.get("job_id"),
+                        type(cand_exc).__name__,
+                        safe_cand_err,
+                    )
                     try:
-                        from .organic_service import notify_organic_render_started
-
-                        notify_organic_render_started(
-                            cand["workspace_id"],
-                            cand["organic_post_id"],
-                            cand["job_id"],
-                            cand["workflow"],
-                        )
+                        mark_job_dispatched(cand["job_id"], dispatcher=worker_id, error=safe_cand_err)
                     except Exception:
                         pass
-            else:
-                mark_job_dispatched(cand["job_id"], dispatcher=worker_id, error=reason)
-                entry = {**cand, "reason": reason, "dispatch_status": "failed"}
-                deferred_candidates.append(entry)
-                failed_dispatches.append(entry)
+                    entry = {
+                        **cand,
+                        "error_class": type(cand_exc).__name__,
+                        "reason": safe_cand_err,
+                        "dispatch_status": "failed",
+                    }
+                    deferred_candidates.append(entry)
+                    failed_dispatches.append(entry)
 
-        scheduler_diagnostics = {
-            "queued_render_jobs": dispatch_plan["queued_render_jobs"],
-            "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
-            "dispatch_attempts": len(candidates),
-            "successful_dispatches": len(dispatched),
-            "skipped_count": len(dispatch_plan["skipped"]),
-            "skipped_jobs": dispatch_plan["skipped"],
-            "failed_dispatches": len(failed_dispatches),
-            "github_dispatch_configured": bool(
-                (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
-                and (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()
-            ),
-        }
+            scheduler_diagnostics = {
+                "request_id": request_id,
+                "queued_render_jobs": dispatch_plan["queued_render_jobs"],
+                "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
+                "dispatch_attempts": len(candidates),
+                "successful_dispatches": len(dispatched),
+                "skipped_count": len(dispatch_plan["skipped"]),
+                "skipped_jobs": dispatch_plan["skipped"],
+                "failed_dispatches": len(failed_dispatches),
+                "github_dispatch_configured": bool(
+                    (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
+                    and (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()
+                ),
+                "stage_errors": stage_errors,
+            }
 
-        from .autopilot_v6 import record_scheduler_heartbeat
+            stage = "record_scheduler_heartbeat"
+            heartbeat_info: dict = {}
+            try:
+                from .autopilot_v6 import record_scheduler_heartbeat
 
-        heartbeat_summary = {
-            "recovered_stale_jobs": recovered,
-            "research_runs": len(daily_automation.get("discovery_v2_research") or []),
-            "autopilot_v6_recoveries": len(daily_automation.get("autopilot_v6_recovery") or []),
-            "prepared_campaigns": len(daily_automation.get("prepared_campaigns") or []),
-            "executed_publishing_jobs": len(executed_publishing),
-            "dispatched_render_jobs": len(dispatched),
-            "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
-        }
-        heartbeat_info = record_scheduler_heartbeat(worker_id=worker_id, summary=heartbeat_summary)
+                heartbeat_summary = {
+                    "recovered_stale_jobs": recovered,
+                    "research_runs": len(daily_automation.get("discovery_v2_research") or []),
+                    "autopilot_v6_recoveries": len(daily_automation.get("autopilot_v6_recovery") or []),
+                    "prepared_campaigns": len(daily_automation.get("prepared_campaigns") or []),
+                    "executed_publishing_jobs": len(executed_publishing),
+                    "dispatched_render_jobs": len(dispatched),
+                    "queued_organic_render_jobs": dispatch_plan["queued_organic_render_jobs"],
+                }
+                heartbeat_info = record_scheduler_heartbeat(worker_id=worker_id, summary=heartbeat_summary)
+            except Exception as hb_exc:
+                safe_hb_err = sanitize_error_message(str(hb_exc), max_length=200)
+                logger.exception(
+                    "worker_tick.heartbeat_failed request_id=%s error_class=%s detail=%s",
+                    request_id,
+                    type(hb_exc).__name__,
+                    safe_hb_err,
+                )
+                stage_errors.append(
+                    {
+                        "stage": "record_scheduler_heartbeat",
+                        "error_class": type(hb_exc).__name__,
+                        "detail": safe_hb_err,
+                    }
+                )
 
-        return Response(
-            {
+            stage = "serialize_response"
+            response_body = {
+                "ok": True,
+                "request_id": request_id,
                 "recovered_stale_jobs": recovered,
                 "daily_automation": daily_automation,
                 "executed_publishing_jobs": executed_publishing,
@@ -541,7 +648,21 @@ class WorkerTickView(APIView):
                 "scheduler_diagnostics": scheduler_diagnostics,
                 "scheduler_heartbeat": heartbeat_info,
             }
-        )
+            # Validate strict JSON serializability before returning so UUID/datetime bugs
+            # emit structured stage diagnostics instead of an opaque HTML 500.
+            json.dumps(response_body)
+
+            logger.info(
+                "worker_tick.completed request_id=%s recovered=%s queued_organic=%s dispatched=%s failed_dispatches=%s",
+                request_id,
+                recovered,
+                dispatch_plan["queued_organic_render_jobs"],
+                len(dispatched),
+                len(failed_dispatches),
+            )
+            return Response(response_body)
+        except Exception as exc:
+            return self._error_response(request_id=request_id, stage=stage, exc=exc)
 
 
 class DailyCampaignStatusView(APIView):

@@ -459,3 +459,209 @@ def test_delayed_scheduler_skips_expired_live_organic_post(mock_tg):
     assert "expired" in post.last_error.lower()
     assert len(res["results"][0]["expired_skipped"]) == 1
 
+
+@pytest.mark.django_db
+@override_settings(
+    WORKER_SERVICE_TOKEN="test-worker-token-500-fix",
+    GITHUB_ACTIONS_TOKEN="test-only-gh-token-500-fix",
+    GITHUB_REPOSITORY="owner/affiliatepilot",
+    DRY_RUN=True,
+    ALLOW_LIVE_PUBLISHING=False,
+    ENABLE_SCHEDULED_LIVE_PUBLISHING=False,
+    AUTOMATION_ENABLED=False,
+)
+@patch("apps.automation.queue.requests.post")
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_worker_tick_dispatches_three_organic_jobs_dedupes_and_avoids_outer_join_lock(mock_tg, mock_gh_post):
+    import json
+    import uuid
+    from rest_framework.test import APIClient
+    from apps.automation.models import AutomationJob
+    from apps.automation.queue import PUBLISHING_JOB_TYPES, claim_next_job
+
+    mock_gh_post.return_value = MagicMock(status_code=204)
+    ws, owner = _make_workspace_with_owner("org-3jobs", chat_id="444333222")
+    ws.global_pause = True
+    ws.automation_enabled = False
+    ws.save(update_fields=["global_pause", "automation_enabled"])
+
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+    plan = ensure_daily_organic_plan(ws, target_date_ist=date(2027, 1, 20), enqueue_render=True)
+    assert plan["planned_count"] == 3
+
+    jobs = list(AutomationJob.objects.filter(workspace=ws, payload__mode="organic"))
+    assert len(jobs) == 3
+    assert sum(1 for j in jobs if j.job_type == AutomationJob.JobType.RENDER_IMAGE) == 1
+    assert sum(1 for j in jobs if j.job_type == AutomationJob.JobType.RENDER_VIDEO) == 2
+    assert all(j.attempt_count == 0 and not j.payload.get("project_id") for j in jobs)
+
+    # Claiming publishing jobs must succeed cleanly without joining OrganicContentConfig
+    assert claim_next_job("test-pub-worker", job_types=PUBLISHING_JOB_TYPES, include_future_manual_dry_run=True) is None
+
+    # First authenticated tick dispatches all 3 organic jobs (1 image + 2 video without project_id)
+    client = APIClient()
+    resp1 = client.post(
+        "/api/v1/automation/worker/tick/",
+        {"worker_id": "github-actions-schedule", "run_daily_automation": False},
+        format="json",
+        HTTP_X_WORKER_TOKEN="test-worker-token-500-fix",
+        HTTP_X_REQUEST_ID="req-3jobs-01",
+    )
+    assert resp1.status_code == 200
+    body1 = resp1.json()
+    json.dumps(body1)  # strictly JSON serializable
+    assert body1["ok"] is True
+    assert body1["request_id"] == "req-3jobs-01"
+    diag1 = body1["scheduler_diagnostics"]
+    assert diag1["queued_organic_render_jobs"] == 3
+    assert diag1["successful_dispatches"] == 3
+    assert diag1["failed_dispatches"] == 0
+    for d in body1["dispatched_render_jobs"]:
+        uuid.UUID(d["inputs"]["job_id"])
+        assert "project_id" not in d["inputs"]
+
+    # Immediate second tick prevents duplicate dispatches via cooldown
+    resp2 = client.post(
+        "/api/v1/automation/worker/tick/",
+        {"worker_id": "github-actions-schedule", "run_daily_automation": False},
+        format="json",
+        HTTP_X_WORKER_TOKEN="test-worker-token-500-fix",
+    )
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["scheduler_diagnostics"]["successful_dispatches"] == 0
+    assert body2["scheduler_diagnostics"]["skipped_count"] >= 3
+    assert any(s["reason"] == "dispatch_cooldown_active" for s in body2["scheduler_diagnostics"]["skipped_jobs"])
+
+
+@pytest.mark.django_db
+@override_settings(
+    WORKER_SERVICE_TOKEN="test-worker-token-err",
+    GITHUB_ACTIONS_TOKEN="test-only-gh-token-err",
+    GITHUB_REPOSITORY="owner/affiliatepilot",
+    DRY_RUN=True,
+    STRICT_FREE_MODE=True,
+)
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_worker_tick_isolates_single_dispatch_failure_and_reports_fatal_stage_errors(mock_tg):
+    from rest_framework.test import APIClient
+    from apps.automation.models import AutomationJob
+
+    ws, owner = _make_workspace_with_owner("org-err", chat_id="222111000")
+    ws.global_pause = True
+    ws.automation_enabled = False
+    ws.save(update_fields=["global_pause", "automation_enabled"])
+
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+    ensure_daily_organic_plan(ws, target_date_ist=date(2027, 1, 21), enqueue_render=True)
+
+    client = APIClient()
+    # 1. Single failing dispatch candidate must not block remaining eligible jobs
+    call_count = {"n": 0}
+
+    def _flaky_dispatch(workflow, inputs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("Transient timeout token=super_secret_val")
+        return True, "dispatched"
+
+    with patch("apps.automation.views.dispatch_github_workflow", side_effect=_flaky_dispatch):
+        resp_partial = client.post(
+            "/api/v1/automation/worker/tick/",
+            {"worker_id": "github-actions-schedule", "run_daily_automation": False},
+            format="json",
+            HTTP_X_WORKER_TOKEN="test-worker-token-err",
+        )
+    assert resp_partial.status_code == 200
+    body_partial = resp_partial.json()
+    assert body_partial["scheduler_diagnostics"]["successful_dispatches"] == 2
+    assert body_partial["scheduler_diagnostics"]["failed_dispatches"] == 1
+    failed_entry = body_partial["dispatch_candidates"][0]
+    assert "super_secret_val" not in failed_entry["reason"]
+    assert "[REDACTED]" in failed_entry["reason"]
+
+    # 2. Fatal scheduler stage exception returns HTTP 500 with safe redacted JSON diagnostics
+    with patch(
+        "apps.automation.views.collect_render_dispatch_plan",
+        side_effect=RuntimeError("db error access_token=leak_attempt"),
+    ):
+        resp_500 = client.post(
+            "/api/v1/automation/worker/tick/",
+            {"worker_id": "github-actions-schedule", "run_daily_automation": False},
+            format="json",
+            HTTP_X_WORKER_TOKEN="test-worker-token-err",
+            HTTP_X_REQUEST_ID="req-fatal-01",
+        )
+    assert resp_500.status_code == 500
+    err_body = resp_500.json()
+    assert err_body["ok"] is False
+    assert err_body["request_id"] == "req-fatal-01"
+    assert err_body["failed_stage"] == "collect_render_dispatch_plan"
+    assert err_body["error_code"] == "RuntimeError"
+    assert "leak_attempt" not in err_body["detail"]
+    assert "[REDACTED]" in err_body["detail"]
+
+    # 3. Non-serializable object in response payload fails loudly with serialize_response stage
+    with patch(
+        "apps.automation.campaign.run_due_daily_automation_ticks",
+        return_value={"bad": object()},
+    ):
+        resp_ser = client.post(
+            "/api/v1/automation/worker/tick/",
+            {"worker_id": "github-actions-schedule", "execute_publishing_jobs": False, "dispatch_render_jobs": False},
+            format="json",
+            HTTP_X_WORKER_TOKEN="test-worker-token-err",
+        )
+    assert resp_ser.status_code == 500
+    assert resp_ser.json()["failed_stage"] == "serialize_response"
+    assert resp_ser.json()["error_code"] == "TypeError"
+
+    # Existing jobs remain preserved safely in DB
+    assert AutomationJob.objects.filter(workspace=ws, payload__mode="organic").count() == 3
+
+
+@pytest.mark.django_db
+def test_claim_next_job_uses_separate_organic_query_instead_of_outer_join():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from apps.automation.queue import claim_next_job
+
+    ws, owner = _make_workspace_with_owner("org-nojoin", chat_id="123456789")
+    ws.global_pause = True
+    ws.save(update_fields=["global_pause"])
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+    generate_organic_post(ws, content_format="reel", language="en", enqueue_render=True)
+
+    with CaptureQueriesContext(connection) as ctx:
+        claimed = claim_next_job("test-nojoin-worker")
+
+    assert claimed is not None
+    # Verify no SQL query locks or outer-joins organiccontentconfig alongside automationjob
+    for q in ctx.captured_queries:
+        sql_low = q["sql"].lower()
+        if "automation_automationjob" in sql_low and "for update" in sql_low:
+            assert "outer join" not in sql_low
+            assert "organiccontentconfig" not in sql_low
+
+
+def test_secret_sanitizing_log_filter_redacts_tokens():
+    import logging
+    from apps.core.logging_utils import SecretSanitizingFilter
+
+    filt = SecretSanitizingFilter()
+    rec = logging.LogRecord(
+        name="apps.automation.views",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="Failed bearer eyJhbGciOiJIUzI1NiJ9 token=abc123 api_key=xyz987",
+        args=(),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is True
+    assert "eyJhbGciOiJIUzI1NiJ9" not in rec.msg
+    assert "abc123" not in rec.msg
+    assert "xyz987" not in rec.msg
+    assert "[REDACTED]" in rec.msg
+
+
