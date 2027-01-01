@@ -322,19 +322,30 @@ class AffiliateAccountViewSet(viewsets.ModelViewSet):
     def cuelinks_campaigns(self, request, pk=None):
         account = self.get_object()
         page = self._safe_int(request.query_params.get("page"), 1, min_val=1, max_val=1000)
-        per_page = self._safe_int(request.query_params.get("per_page"), 20, min_val=1, max_val=100)
-        return self._run_cuelinks_op(
-            request,
-            account,
-            "campaigns",
-            lambda client: client.get_campaigns(
-                search=str(request.query_params.get("search") or ""),
-                access_status=str(request.query_params.get("access_status") or ""),
+        per_page = self._safe_int(request.query_params.get("per_page"), 50, min_val=1, max_val=100)
+        q_val = str(request.query_params.get("q") or request.query_params.get("search") or "").strip()
+        eligible_only = str(request.query_params.get("eligible_only") or "").strip().lower() in ("1", "true", "yes")
+        access_status = str(request.query_params.get("access_status") or "").strip()
+
+        def _fetch(client):
+            res = client.get_campaigns(
+                q=q_val,
+                access_status=access_status,
                 sort=str(request.query_params.get("sort") or ""),
                 page=page,
                 per_page=per_page,
-            ),
-        )
+            )
+            if eligible_only and res.get("ok"):
+                eligible = [
+                    c
+                    for c in (res.get("campaigns") or [])
+                    if isinstance(c, dict)
+                    and str(c.get("access_status") or c.get("status") or "open").strip().lower() in ("open", "approved")
+                ]
+                return {**res, "campaigns": eligible, "eligible_only": True, "campaign_count": len(eligible)}
+            return res
+
+        return self._run_cuelinks_op(request, account, "campaigns", _fetch)
 
     @action(detail=True, methods=["get"], url_path="cuelinks/offers")
     def cuelinks_offers(self, request, pk=None):

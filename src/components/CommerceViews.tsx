@@ -33,6 +33,8 @@ import {
 import {
   approveWorkspaceProduct,
   createWorkspaceProduct,
+  type CuelinksCampaign,
+  type CuelinksCampaignsResponse,
   deleteProductMedia,
   deleteWorkspaceProduct,
   fetchWorkspaceProducts,
@@ -1776,6 +1778,10 @@ interface NetworksViewProps {
   networks: AffiliateNetworkAccount[];
   onTestNetwork: (id: string) => Promise<void> | void;
   onSaveTag: (id: string, partnerTag: string) => Promise<void> | void;
+  onFetchCuelinksCampaigns?: (
+    netId: string,
+    opts?: { q?: string; eligibleOnly?: boolean }
+  ) => Promise<CuelinksCampaignsResponse>;
 }
 
 const NETWORK_DETAIL_LABELS: Record<string, string> = {
@@ -1788,6 +1794,10 @@ const NETWORK_DETAIL_LABELS: Record<string, string> = {
   pricing_unverified: 'Pricing unverified',
   product_feed_unavailable: 'Product feed unavailable',
   campaign_approval_required: 'Campaign approval required',
+  no_eligible_campaign: 'No eligible campaign',
+  deeplink_not_supported: 'Deep link not supported',
+  channel_unverified: 'Channel unverified',
+  malformed_response: 'Malformed API response',
   rate_limit_exceeded: 'Rate limit exceeded',
   unsupported_api_version: 'Unsupported API version',
   connection_failure: 'Connection failure',
@@ -1797,12 +1807,69 @@ const NETWORK_DETAIL_LABELS: Record<string, string> = {
   manual_only: 'Manual only',
 };
 
-export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: NetworksViewProps) {
+export function AffiliateNetworksView({
+  networks,
+  onTestNetwork,
+  onSaveTag,
+  onFetchCuelinksCampaigns,
+}: NetworksViewProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState('');
   const [tagError, setTagError] = useState('');
   const [testingId, setTestingId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [campaignsOpenForId, setCampaignsOpenForId] = useState<string | null>(null);
+  const [campaignQuery, setCampaignQuery] = useState('');
+  const [eligibleOnly, setEligibleOnly] = useState(true);
+  const [campaignsLoading, setCampaignsLoading] = useState(false);
+  const [campaignsError, setCampaignsError] = useState('');
+  const [campaignsList, setCampaignsList] = useState<CuelinksCampaign[]>([]);
+  const [campaignsMeta, setCampaignsMeta] = useState<{
+    total?: number;
+    page?: number;
+    totalPages?: number;
+    httpStatus?: number | null;
+    remaining?: number | null;
+  } | null>(null);
+
+  const loadCampaigns = async (
+    netId: string,
+    opts?: { q?: string; eligibleOnly?: boolean }
+  ) => {
+    if (!onFetchCuelinksCampaigns) return;
+    setCampaignsOpenForId(netId);
+    setCampaignsLoading(true);
+    setCampaignsError('');
+    try {
+      const res = await onFetchCuelinksCampaigns(netId, {
+        q: opts?.q ?? campaignQuery,
+        eligibleOnly: opts?.eligibleOnly ?? eligibleOnly,
+      });
+      if (!res.ok) {
+        setCampaignsList([]);
+        setCampaignsMeta({
+          httpStatus: res.http_status,
+          remaining: res.rate_limit_remaining,
+        });
+        setCampaignsError(res.message || `Failed to load campaigns (${res.detail_status || 'error'}).`);
+      } else {
+        setCampaignsList(Array.isArray(res.campaigns) ? res.campaigns : []);
+        setCampaignsMeta({
+          total: res.meta?.total ?? res.campaign_count ?? res.campaigns.length,
+          page: res.meta?.page ?? 1,
+          totalPages: res.meta?.total_pages,
+          httpStatus: res.http_status,
+          remaining: res.rate_limit_remaining,
+        });
+      }
+    } catch (err) {
+      setCampaignsList([]);
+      setCampaignsMeta(null);
+      setCampaignsError(err instanceof Error ? err.message : 'Unable to fetch Cuelinks campaigns.');
+    } finally {
+      setCampaignsLoading(false);
+    }
+  };
 
   const monogramColor = (slug: string) => {
     if (slug.includes('amazon')) return 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
@@ -2041,7 +2108,28 @@ export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: Ne
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {net.slug === 'cuelinks' && onFetchCuelinksCampaigns && (
+                      <button
+                        type="button"
+                        disabled={campaignsLoading && campaignsOpenForId === net.id}
+                        onClick={() => {
+                          if (campaignsOpenForId === net.id) {
+                            setCampaignsOpenForId(null);
+                          } else {
+                            void loadCampaigns(net.id);
+                          }
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium rounded-lg border border-violet-300 dark:border-violet-700/70 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10 disabled:opacity-60 inline-flex items-center gap-1.5"
+                      >
+                        {campaignsLoading && campaignsOpenForId === net.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        {campaignsOpenForId === net.id ? 'Hide Campaigns' : 'View Campaigns'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={isTesting || isSaving}
@@ -2064,6 +2152,107 @@ export function AffiliateNetworksView({ networks, onTestNetwork, onSaveTag }: Ne
                       {isTesting ? 'Testing...' : 'Test Health'}
                     </button>
                   </div>
+                </div>
+              )}
+
+              {net.slug === 'cuelinks' && campaignsOpenForId === net.id && (
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-800/80 space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={campaignQuery}
+                      onChange={(e) => setCampaignQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void loadCampaigns(net.id, { q: campaignQuery });
+                      }}
+                      placeholder="Search campaigns (e.g. Agaro)"
+                      className="flex-1 min-w-[160px] px-3 py-1.5 text-xs rounded-lg bg-slate-50 dark:bg-[#060D1A] border border-slate-300 dark:border-slate-700"
+                    />
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={eligibleOnly}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setEligibleOnly(next);
+                          void loadCampaigns(net.id, { eligibleOnly: next });
+                        }}
+                        className="rounded border-slate-300 dark:border-slate-700"
+                      />
+                      Eligible only
+                    </label>
+                    <button
+                      type="button"
+                      disabled={campaignsLoading}
+                      onClick={() => void loadCampaigns(net.id, { q: campaignQuery, eligibleOnly })}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${campaignsLoading ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                  </div>
+
+                  {campaignsMeta && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Showing {campaignsList.length} campaign(s)
+                      {campaignsMeta.total != null ? ` of ${campaignsMeta.total}` : ''}
+                      {campaignsMeta.httpStatus != null ? ` · HTTP ${campaignsMeta.httpStatus}` : ''}
+                      {campaignsMeta.remaining != null ? ` · Rate limit remaining ${campaignsMeta.remaining}` : ''}
+                    </p>
+                  )}
+
+                  {campaignsLoading ? (
+                    <div className="flex items-center gap-2 text-xs text-slate-500 py-3">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Fetching live campaigns from Cuelinks API v3...
+                    </div>
+                  ) : campaignsError ? (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-400 bg-rose-500/5 border border-rose-500/20 rounded-lg px-3 py-2">
+                      {campaignsError}
+                    </p>
+                  ) : campaignsList.length === 0 ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#060D1A] border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2.5">
+                      No matching Cuelinks campaigns returned{campaignQuery.trim() ? ` for "${campaignQuery.trim()}"` : ''}.
+                      Try toggling off "Eligible only" to inspect pending or unapproved campaigns.
+                    </p>
+                  ) : (
+                    <div className="max-h-64 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#060D1A]">
+                      {campaignsList.map((camp, idx) => {
+                        const statusVal = String(camp.access_status || camp.status || 'unknown').toLowerCase();
+                        const deeplinkVal =
+                          camp.deeplink ?? camp.deeplink_supported ?? camp.deep_link_allowed;
+                        const payoutVal = camp.payout ?? camp.commission;
+                        const siteVal = camp.website || camp.url || camp.domain || '';
+                        return (
+                          <div key={String(camp.id ?? idx)} className="px-3 py-2 text-[11px] flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {camp.name || 'Unnamed campaign'}
+                                {camp.id != null ? <span className="font-mono font-normal text-slate-400 ml-1.5">#{camp.id}</span> : null}
+                              </p>
+                              {siteVal && (
+                                <p className="text-slate-500 dark:text-slate-400 truncate">{siteVal}</p>
+                              )}
+                            </div>
+                            <div className="text-right shrink-0 space-y-0.5">
+                              <span
+                                className={`block font-medium ${
+                                  statusVal === 'open' || statusVal === 'approved'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {statusVal}
+                              </span>
+                              <span className="block text-slate-500 dark:text-slate-400">
+                                {payoutVal != null && payoutVal !== '' ? `${payoutVal}` : 'Payout N/A'}
+                                {deeplinkVal !== undefined ? ` · DL: ${deeplinkVal ? 'Yes' : 'No'}` : ''}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

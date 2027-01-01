@@ -43,6 +43,7 @@ import {
   createOrUpdateAffiliateAccount,
   fetchAffiliateAccounts,
   fetchAffiliateNetworks,
+  fetchCuelinksCampaigns,
   fetchWorkspaceDetail,
   setAccessToken,
   testAffiliateAccountConnection,
@@ -844,6 +845,27 @@ function AffiliatePilotShell() {
                 } catch (err) {
                   notify(err instanceof Error ? err.message : 'Failed to save tracking tag in Neon.', 'error');
                 }
+              }}
+              onFetchCuelinksCampaigns={async (netId, opts) => {
+                const net = networks.find((n) => n.id === netId);
+                if (!net) {
+                  throw new Error('Cuelinks network record not found.');
+                }
+                if (!isLive || !liveWorkspaceId) {
+                  throw new Error('Connect to the Django backend to fetch live Cuelinks campaigns.');
+                }
+                const accRecords = await fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId);
+                const acc = accRecords.find(
+                  (a) => a.id === net.accountId || a.network === net.id || a.network_slug === net.slug
+                );
+                if (!acc) {
+                  throw new Error('No persisted Cuelinks account found in Neon. Save your Publisher ID first.');
+                }
+                return fetchCuelinksCampaigns(workspace.apiBaseUrl, acc.id, {
+                  q: opts?.q,
+                  perPage: 50,
+                  eligibleOnly: opts?.eligibleOnly,
+                });
               }}
             />
           )}

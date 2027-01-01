@@ -2677,3 +2677,57 @@ export function fetchCuelinksCapabilities(
     method: 'GET',
   });
 }
+
+export interface CuelinksCampaign {
+  id?: string | number;
+  name?: string;
+  url?: string;
+  website?: string;
+  domain?: string;
+  access_status?: string;
+  status?: string;
+  payout?: string | number;
+  commission?: string | number;
+  deeplink?: boolean;
+  deeplink_supported?: boolean;
+  deep_link_allowed?: boolean;
+  tracking_url?: string;
+  epc_7d?: string | number;
+}
+
+export interface CuelinksCampaignsResponse {
+  ok: boolean;
+  detail_status?: string;
+  message?: string;
+  campaigns: CuelinksCampaign[];
+  meta?: {
+    page?: number;
+    per_page?: number;
+    total?: number;
+    total_pages?: number;
+    next_page?: number | null;
+    prev_page?: number | null;
+  };
+  http_status?: number | null;
+  campaign_count?: number;
+  rate_limit_remaining?: number | null;
+}
+
+export function fetchCuelinksCampaigns(
+  baseUrl: string,
+  accountId: string,
+  opts?: { q?: string; page?: number; perPage?: number; eligibleOnly?: boolean }
+): Promise<CuelinksCampaignsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.q?.trim()) qs.set('q', opts.q.trim());
+  if (opts?.page) qs.set('page', String(opts.page));
+  if (opts?.perPage) qs.set('per_page', String(opts.perPage));
+  if (opts?.eligibleOnly !== undefined) qs.set('eligible_only', opts.eligibleOnly ? 'true' : 'false');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return apiRequest<CuelinksCampaignsResponse>(
+    baseUrl,
+    `/commerce/accounts/${accountId}/cuelinks/campaigns/${suffix}`,
+    { method: 'GET' }
+  );
+}
+

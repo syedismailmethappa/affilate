@@ -467,8 +467,9 @@ def test_telegram_agaro_direct_url_bare_addproduct_and_wrapped_formatting(mock_p
     agaro_url = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
 
     def _get_side_effect(url, params=None, **kwargs):
-        # Return campaign named "AGARO" only when stem search "agaro" is queried
-        q = (params or {}).get("search", "")
+        # Return campaign named "AGARO" only when documented v3 query param q matches "agaro"
+        q = str((params or {}).get("q", "")).strip().lower()
+        assert "search" not in (params or {})
         if q == "agaro":
             return _MockResp(
                 200,
@@ -574,14 +575,15 @@ def test_telegram_agaro_campaign_errors_are_merchant_specific(mock_post, mock_ge
     assert "AGARO" in pend_res["reply"]
     assert "Amazon link" not in pend_res["reply"]
 
-    # No matching campaign -> no_eligible_campaign
-    mock_get.return_value = _MockResp(200, {"campaigns": []})
+    # No matching campaign -> direct convert fallback returns affiliated=false, still no_eligible_campaign
+    mock_get.return_value = _MockResp(200, {"data": [], "meta": {"page": 1, "per_page": 50, "total": 0, "total_pages": 1}})
+    mock_post.return_value = _MockResp(200, {"data": {"affiliated": False}})
     none_res = handle_telegram_v4_command("555002", agaro_url, actor_user=user, resolve_dns=False)
     assert none_res["ok"] is False
     assert none_res["detail_status"] == "no_eligible_campaign"
     assert "agarolifestyle.com" in none_res["reply"]
     assert "Amazon link" not in none_res["reply"]
-    assert mock_post.call_count == 0
+    assert mock_post.call_count == 1
 
 
 @override_settings(
@@ -854,7 +856,7 @@ def test_agaro_collections_and_direct_products_paths_convert_dedupe_and_resolve_
                 {"channels": [{"id": 77, "name": "AffiliatePilot Telegram", "status": "verified"}]},
             )
         if url.endswith("/campaigns"):
-            q = (params or {}).get("search", "")
+            q = str((params or {}).get("q", "")).strip().lower()
             if q == "agaro":
                 return _MockResp(
                     200,
@@ -1072,7 +1074,7 @@ def test_reprocess_existing_agaro_product_4029e6e0_in_place_without_duplicates(m
         if url.endswith("/channels"):
             return _MockResp(200, {"channels": [{"id": 77, "name": "Main", "status": "active"}]})
         if url.endswith("/campaigns"):
-            if (params or {}).get("search") == "agaro":
+            if str((params or {}).get("q", "")).strip().lower() == "agaro":
                 return _MockResp(
                     200,
                     {"campaigns": [{"id": 901, "name": "AGARO", "url": "https://agarolifestyle.com", "access_status": "open", "deeplink": True}]},
@@ -1109,5 +1111,185 @@ def test_reprocess_existing_agaro_product_4029e6e0_in_place_without_duplicates(m
     assert legacy.affiliate_url != legacy.source_url
     assert legacy.status == Product.Status.DRAFT
     assert ProductMedia.objects.filter(product=legacy).count() == 0
+
+
+@patch("requests.get")
+def test_cuelinks_v3_campaigns_q_param_pagination_and_safe_diagnostics(mock_get, caplog):
+    import logging
+
+    secret_token = "super-secret-cuelinks-token-999"
+    cfg = CuelinksConfig(api_token=secret_token, tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+
+    def _paged_get(url, params=None, headers=None, **kwargs):
+        assert headers and headers.get("Authorization") == f"Token {secret_token}"
+        assert "search" not in (params or {})
+        q = (params or {}).get("q")
+        page = (params or {}).get("page", 1)
+        if q == "Agaro" and page == 1:
+            return _MockResp(
+                200,
+                {
+                    "data": [{"id": 100, "name": "Other Brand", "website": "https://other.example"}],
+                    "meta": {"page": 1, "per_page": 50, "total": 2, "total_pages": 2, "next_page": 2},
+                },
+                headers={"X-RateLimit-Remaining": "35"},
+            )
+        if q == "Agaro" and page == 2:
+            return _MockResp(
+                200,
+                {
+                    "data": [
+                        {
+                            "id": 901,
+                            "name": "Agaro",
+                            "website": "https://www.agarolifestyle.com/",
+                            "access_status": "open",
+                            "deep_link_allowed": True,
+                            "payout": "Up to 5.25%",
+                        }
+                    ],
+                    "meta": {"page": 2, "per_page": 50, "total": 2, "total_pages": 2, "next_page": None},
+                },
+                headers={"X-RateLimit-Remaining": "34"},
+            )
+        return _MockResp(200, {"data": [], "meta": {"page": 1, "total": 0, "total_pages": 1}})
+
+    mock_get.side_effect = _paged_get
+    with caplog.at_level(logging.INFO, logger="apps.commerce.connectors.cuelinks"):
+        res = client.find_matching_campaign("https://agarolifestyle.com/products/agaro-air-fryer")
+
+    assert res["ok"] is True
+    assert res["campaign"]["id"] == 901
+    assert res["deeplink_supported"] is True
+    assert res["diagnostics"]["pages_checked"] == 2
+    assert res["diagnostics"]["campaigns_checked"] == 2
+    assert "Agaro" in res["diagnostics"]["matching_names"]
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "status=200" in joined_logs
+    assert "Agaro" in joined_logs
+    assert secret_token not in joined_logs
+
+
+@patch("requests.get")
+def test_cuelinks_v3_channel_unverified_malformed_403_and_rate_limit_guard(mock_get):
+    cfg = CuelinksConfig(api_token="live-test-key", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+
+    # 1. Channels exist but none verified -> channel_unverified (never returns unverified channel_id)
+    mock_get.return_value = _MockResp(
+        200, {"channels": [{"id": 88, "name": "Pending Site", "status": "pending"}]}
+    )
+    ch_res = client.resolve_verified_channel()
+    assert ch_res["ok"] is False
+    assert ch_res["detail_status"] == "channel_unverified"
+    assert ch_res["channel_id"] is None
+
+    # 2. Malformed campaign envelope -> malformed_response
+    mock_get.return_value = _MockResp(200, {"unexpected": "shape"})
+    mal_res = client.get_campaigns(q="Agaro")
+    assert mal_res["ok"] is False
+    assert mal_res["detail_status"] == "malformed_response"
+
+    # 3. 403 insufficient_permissions stops immediately without retrying alternate terms
+    mock_get.reset_mock()
+    mock_get.return_value = _MockResp(403, {"message": "Missing read:campaigns scope"})
+    perm_res = client.find_matching_campaign("https://agarolifestyle.com/products/x")
+    assert perm_res["ok"] is False
+    assert perm_res["detail_status"] == "insufficient_permissions"
+    assert mock_get.call_count == 1
+
+    # 4. Rate limit guard stops pagination when X-RateLimit-Remaining <= 1
+    mock_get.reset_mock()
+    mock_get.return_value = _MockResp(
+        200,
+        {
+            "data": [{"id": 1, "name": "Unrelated", "website": "https://other.in"}],
+            "meta": {"page": 1, "per_page": 50, "total": 100, "total_pages": 2, "next_page": 2},
+        },
+        headers={"X-RateLimit-Remaining": "1"},
+    )
+    rl_res = client.find_matching_campaign("https://agarolifestyle.com/products/x")
+    assert rl_res["ok"] is False
+    assert rl_res["detail_status"] == "rate_limit_exceeded"
+    assert rl_res["diagnostics"]["pages_checked"] == 1
+    assert rl_res["diagnostics"]["rejection_reason"] == "rate_limit_guard"
+
+
+@patch("requests.post")
+def test_cuelinks_v3_convert_link_unwraps_data_affiliated_and_422_errors(mock_post):
+    cfg = CuelinksConfig(api_token="live-test-key", tracking_tag="293452")
+    client = CuelinksApiClient(cfg)
+    raw = "https://www.agarolifestyle.com/products/agaro-grand-coffee-maker"
+
+    # v3 {"data": {...}} success envelope
+    mock_post.return_value = _MockResp(
+        200,
+        {
+            "data": {
+                "url": raw,
+                "tracking_url": "https://links.cuelinks.com/click?c=901&u=abc",
+                "campaign": {"id": 901, "name": "Agaro"},
+                "payout": "5.25%",
+                "affiliated": True,
+            }
+        },
+    )
+    ok_res = client.convert_link(raw)
+    assert ok_res["ok"] is True
+    assert ok_res["affiliate_url"] == "https://links.cuelinks.com/click?c=901&u=abc"
+    assert ok_res["campaign"]["name"] == "Agaro"
+
+    # affiliated: false rejected even with HTTP 200
+    mock_post.return_value = _MockResp(200, {"data": {"url": raw, "affiliated": False}})
+    unaff = client.convert_link(raw)
+    assert unaff["ok"] is False
+    assert unaff["detail_status"] == "no_eligible_campaign"
+
+    # HTTP 422 mapping for channel, approval, deeplink
+    mock_post.return_value = _MockResp(422, {"message": "Channel is not verified"})
+    assert client.convert_link(raw)["detail_status"] == "channel_unverified"
+    mock_post.return_value = _MockResp(422, {"message": "Campaign requires approval"})
+    assert client.convert_link(raw)["detail_status"] == "campaign_approval_required"
+    mock_post.return_value = _MockResp(422, {"message": "Deeplink not allowed for campaign"})
+    assert client.convert_link(raw)["detail_status"] == "deeplink_not_supported"
+
+
+@override_settings(
+    STRICT_FREE_MODE=True,
+    MONTHLY_PAID_API_BUDGET_INR=0,
+    CUELINKS_API_KEY="live-test-key",
+    CUELINKS_TRACKING_TAG="293452",
+)
+@patch("requests.get")
+@patch("requests.post")
+def test_direct_v3_convert_fallback_succeeds_only_on_no_eligible_campaign(mock_post, mock_get):
+    user, ws, _, cl_net, aff = _seed_telegram_cuelinks_workspace("agaro-direct-fb", chat_id="555099")
+    agaro_url = "https://agarolifestyle.com/products/agaro-elite-blender"
+
+    def _get_side_effect(url, params=None, **kwargs):
+        if url.endswith("/channels"):
+            return _MockResp(200, {"channels": [{"id": 77, "name": "Main", "status": "verified"}]})
+        return _MockResp(200, {"data": [], "meta": {"page": 1, "total": 0, "total_pages": 1}})
+
+    mock_get.side_effect = _get_side_effect
+    mock_post.return_value = _MockResp(
+        200,
+        {
+            "data": {
+                "tracking_url": "https://clnk.in/agaro-direct-77",
+                "campaign": {"id": 901, "name": "Agaro"},
+                "affiliated": True,
+            }
+        },
+    )
+    res = handle_telegram_v4_command("555099", agaro_url, actor_user=user, resolve_dns=False)
+    assert res["ok"] is True
+    assert res["affiliate_url"] == "https://clnk.in/agaro-direct-77"
+    assert res["merchant"] == "Agaro"
+    assert mock_post.call_count == 1
+    assert Product.objects.get(id=res["product_id"]).network == cl_net
+    assert Product.objects.get(id=res["product_id"]).account == aff
+
 
 

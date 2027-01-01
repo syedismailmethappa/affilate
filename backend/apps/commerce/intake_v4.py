@@ -2447,17 +2447,34 @@ def _format_merchant_failure_reply(res: dict[str, Any], domain: str = "") -> str
         action = f"Use an approved campaign homepage link or another merchant that supports Cuelinks deep linking."
     elif detail_status == "no_eligible_campaign":
         action = f"Confirm '{domain or merchant}' has an active campaign in Cuelinks, or add the product manually."
+    elif detail_status == "channel_unverified":
+        action = "Verify/approve your publisher channel in the Cuelinks dashboard and retry."
+    elif detail_status == "malformed_response":
+        action = "Cuelinks returned an unexpected response format; retry later or inspect server diagnostics."
+    elif detail_status == "conversion_unchanged_url":
+        action = f"Verify '{domain or merchant}' supports deep linking on your approved Cuelinks channel."
     elif detail_status == "rate_limit_exceeded":
         action = "Wait for the Cuelinks rate limit window to reset and retry."
     elif detail_status in ("missing_api_key", "invalid_credentials", "insufficient_permissions"):
         action = "Check CUELINKS_API_KEY and required scopes on the Django server."
     else:
         action = f"Check the {merchant} HTTPS URL and retry."
+    diag = res.get("diagnostics") if isinstance(res.get("diagnostics"), dict) else {}
+    diag_parts = []
+    if diag.get("http_status") is not None:
+        diag_parts.append(f"HTTP {diag['http_status']}")
+    if diag.get("campaigns_checked") is not None:
+        diag_parts.append(f"checked {diag['campaigns_checked']} campaign(s)")
+    if diag.get("pages_checked"):
+        diag_parts.append(f"{diag['pages_checked']} page(s)")
+    if diag.get("matching_names"):
+        diag_parts.append(f"matches: {', '.join(str(n) for n in diag['matching_names'][:3])}")
+    diag_line = f"\nDiagnostics: {'; '.join(diag_parts)}" if diag_parts else ""
     return (
         f"Link rejected [Stage: {stage_label}]\n"
         f"Merchant: {merchant}\n"
         f"Status: {detail_status}\n"
-        f"Reason: {reason}\n"
+        f"Reason: {reason}{diag_line}\n"
         f"Action: {action}"
     )
 
@@ -2641,75 +2658,208 @@ def intake_merchant_via_cuelinks_v4(
 
         client = CuelinksApiClient(cfg)
 
+        preferred_channel = creds_dict.get("channel_id")
+
+        def _resolve_channel() -> tuple[str | int | None, str, dict[str, Any] | None]:
+            ch_res = client.resolve_verified_channel(preferred_channel_id=preferred_channel)
+            if ch_res.get("ok") and ch_res.get("channel_id") not in (None, ""):
+                ch_obj = ch_res.get("channel") or {}
+                cid = ch_res["channel_id"]
+                return cid, str(ch_obj.get("name") or cid), None
+            if ch_res.get("detail_status") == "channel_unverified":
+                return None, "", ch_res
+            if ch_res.get("detail_status") in ("insufficient_permissions", "unsupported_api_version"):
+                return (preferred_channel or None), "", None
+            return None, "", None
+
         # Stage 2: Campaign matching & deep-link eligibility
         camp_res = client.find_matching_campaign(safe_url)
+        camp_diagnostics: dict[str, Any] = (
+            dict(camp_res.get("diagnostics")) if isinstance(camp_res.get("diagnostics"), dict) else {}
+        )
+        direct_convert_used = False
+        conv_res: dict[str, Any] | None = None
+
         if not camp_res.get("ok"):
             if aff_account and camp_res.get("rate_limit_remaining") is not None:
                 aff_account.rate_limit_remaining = camp_res["rate_limit_remaining"]
                 aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
-            camp_detail = camp_res.get("message") or f"No eligible Cuelinks campaign found for '{domain}'."
-            stages["campaign_matching"] = {"status": camp_res.get("detail_status") or "blocked", "detail": camp_detail}
-            err_payload = {
-                "ok": False,
-                "detail_status": camp_res.get("detail_status") or "no_eligible_campaign",
-                "status": "blocked",
-                "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
-                "domain": domain,
-                "merchant_label": merchant_label,
-                "deeplink_supported": camp_res.get("deeplink_supported"),
-                "stages": stages,
-                "error": camp_detail,
+            camp_status = str(camp_res.get("detail_status") or "no_eligible_campaign")
+
+            # Per official Cuelinks v3 docs, POST /links/convert validates campaign eligibility
+            # and channel approval server-side (HTTP 422 / affiliated=false if ineligible).
+            # Only attempt it when discovery strictly returned no_eligible_campaign — never to
+            # bypass campaign_approval_required, deeplink_not_supported, auth, permission,
+            # malformed, or rate-limit errors.
+            if camp_status == "no_eligible_campaign":
+                resolved_channel_id, resolved_channel_name, ch_err = _resolve_channel()
+                if ch_err is not None:
+                    ch_detail = ch_err.get("message") or "Configured Cuelinks channel is not verified/approved."
+                    stages["campaign_matching"] = {"status": "no_eligible_campaign", "detail": camp_res.get("message") or ""}
+                    stages["affiliate_conversion"] = {"status": "channel_unverified", "detail": ch_detail}
+                    err_payload = {
+                        "ok": False,
+                        "detail_status": "channel_unverified",
+                        "status": "blocked",
+                        "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                        "domain": domain,
+                        "merchant_label": merchant_label,
+                        "diagnostics": camp_diagnostics,
+                        "stages": stages,
+                        "error": ch_detail,
+                    }
+                    err_payload["reply"] = (
+                        f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                        f"Stages:\n{_format_merchant_stage_report(stages)}"
+                    )
+                    return err_payload
+
+                direct_conv = client.convert_link(
+                    safe_url,
+                    subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag),
+                    channel_id=resolved_channel_id,
+                )
+                if aff_account and direct_conv.get("rate_limit_remaining") is not None:
+                    aff_account.rate_limit_remaining = direct_conv["rate_limit_remaining"]
+                    aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
+                if direct_conv.get("ok") and direct_conv.get("affiliated") is not False:
+                    direct_convert_used = True
+                    conv_res = direct_conv
+                    camp_diagnostics["direct_convert_fallback"] = True
+                    camp_diagnostics["convert_http_status"] = direct_conv.get("http_status")
+                    raw_camp = direct_conv.get("campaign")
+                    campaign = raw_camp if isinstance(raw_camp, dict) else {}
+                    access_status = "verified_via_convert"
+                    deeplink_supported = True
+                    merchant_name = str(campaign.get("name") or merchant_label or domain)[:120]
+                    stages["campaign_matching"] = {
+                        "status": "ok",
+                        "detail": (
+                            f"Campaign list missed '{domain}'; verified eligible via Cuelinks server-side "
+                            f"link conversion ({merchant_name})"
+                        ),
+                    }
+                else:
+                    direct_status = str(direct_conv.get("detail_status") or "")
+                    camp_diagnostics["direct_convert_attempted"] = True
+                    camp_diagnostics["direct_convert_status"] = direct_status or "failed"
+                    camp_diagnostics["convert_http_status"] = direct_conv.get("http_status")
+                    final_status = (
+                        direct_status
+                        if direct_status in (
+                            "channel_unverified",
+                            "campaign_approval_required",
+                            "deeplink_not_supported",
+                            "insufficient_permissions",
+                            "invalid_credentials",
+                            "rate_limit_exceeded",
+                        )
+                        else camp_status
+                    )
+                    camp_detail = (
+                        direct_conv.get("message")
+                        if final_status != camp_status and direct_conv.get("message")
+                        else (camp_res.get("message") or f"No eligible Cuelinks campaign found for '{domain}'.")
+                    )
+                    stages["campaign_matching"] = {"status": camp_status, "detail": camp_res.get("message") or camp_detail}
+                    stages["affiliate_conversion"] = {
+                        "status": direct_status or "blocked",
+                        "detail": direct_conv.get("message") or "Direct conversion ineligible",
+                    }
+                    err_payload = {
+                        "ok": False,
+                        "detail_status": final_status,
+                        "status": "blocked",
+                        "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                        "domain": domain,
+                        "merchant_label": merchant_label,
+                        "deeplink_supported": camp_res.get("deeplink_supported"),
+                        "diagnostics": camp_diagnostics,
+                        "stages": stages,
+                        "error": camp_detail,
+                    }
+                    err_payload["reply"] = (
+                        f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                        f"Stages:\n{_format_merchant_stage_report(stages)}"
+                    )
+                    return err_payload
+            else:
+                camp_detail = camp_res.get("message") or f"No eligible Cuelinks campaign found for '{domain}'."
+                stages["campaign_matching"] = {"status": camp_status, "detail": camp_detail}
+                err_payload = {
+                    "ok": False,
+                    "detail_status": camp_status,
+                    "status": "blocked",
+                    "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                    "domain": domain,
+                    "merchant_label": merchant_label,
+                    "deeplink_supported": camp_res.get("deeplink_supported"),
+                    "diagnostics": camp_diagnostics,
+                    "stages": stages,
+                    "error": camp_detail,
+                }
+                err_payload["reply"] = (
+                    f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                    f"Stages:\n{_format_merchant_stage_report(stages)}"
+                )
+                return err_payload
+        else:
+            campaign = camp_res.get("campaign") or {}
+            access_status = str(camp_res.get("access_status") or "open")
+            deeplink_supported = camp_res.get("deeplink_supported")
+            merchant_name = str(campaign.get("name") or merchant_label or domain)[:120]
+            stages["campaign_matching"] = {
+                "status": "ok",
+                "detail": f"Matched '{merchant_name}' (access={access_status}, deeplink={deeplink_supported})",
             }
-            err_payload["reply"] = (
-                f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
-                f"Stages:\n{_format_merchant_stage_report(stages)}"
+
+            # Stage 3a: Resolve verified channel (never passes an unverified channel_id)
+            resolved_channel_id, resolved_channel_name, ch_err = _resolve_channel()
+            if ch_err is not None:
+                ch_detail = ch_err.get("message") or "Configured Cuelinks channel is not verified/approved."
+                stages["affiliate_conversion"] = {"status": "channel_unverified", "detail": ch_detail}
+                err_payload = {
+                    "ok": False,
+                    "detail_status": "channel_unverified",
+                    "status": "blocked",
+                    "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
+                    "domain": domain,
+                    "merchant_label": merchant_label,
+                    "diagnostics": camp_diagnostics,
+                    "stages": stages,
+                    "error": ch_detail,
+                }
+                err_payload["reply"] = (
+                    f"{_format_merchant_failure_reply(err_payload, domain)}\n\n"
+                    f"Stages:\n{_format_merchant_stage_report(stages)}"
+                )
+                return err_payload
+
+            # Stage 3b: Real Cuelinks API v3 affiliate URL conversion (rejects unchanged merchant URL)
+            conv_res = client.convert_link(
+                safe_url,
+                subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag),
+                channel_id=resolved_channel_id,
             )
-            return err_payload
 
-        campaign = camp_res.get("campaign") or {}
-        access_status = str(camp_res.get("access_status") or "open")
-        deeplink_supported = camp_res.get("deeplink_supported")
-        merchant_name = str(campaign.get("name") or merchant_label or domain)[:120]
-        stages["campaign_matching"] = {
-            "status": "ok",
-            "detail": f"Matched '{merchant_name}' (access={access_status}, deeplink={deeplink_supported})",
-        }
-
-        # Stage 3a: Resolve verified channel (optional; degrades gracefully if read:channels scope unavailable)
-        preferred_channel = creds_dict.get("channel_id")
-        ch_res = client.resolve_verified_channel(preferred_channel_id=preferred_channel)
-        if ch_res.get("ok") and ch_res.get("channel_id") not in (None, ""):
-            resolved_channel_id = ch_res["channel_id"]
-            ch_obj = ch_res.get("channel") or {}
-            resolved_channel_name = str(ch_obj.get("name") or resolved_channel_id)
-        elif ch_res.get("detail_status") in ("insufficient_permissions", "unsupported_api_version"):
-            resolved_channel_id = preferred_channel or None
-        elif ch_res.get("detail_status") == "channel_not_found":
-            resolved_channel_id = None
-
-        # Stage 3b: Real Cuelinks API v3 affiliate URL conversion (rejects unchanged merchant URL)
-        conv_res = client.convert_link(
-            safe_url,
-            subid=(aff_account.partner_tag if aff_account else cfg.tracking_tag),
-            channel_id=resolved_channel_id,
-        )
-        if not conv_res.get("ok"):
-            if aff_account and conv_res.get("rate_limit_remaining") is not None:
+        if not conv_res or not conv_res.get("ok"):
+            if aff_account and conv_res and conv_res.get("rate_limit_remaining") is not None:
                 aff_account.rate_limit_remaining = conv_res["rate_limit_remaining"]
                 aff_account.save(update_fields=["rate_limit_remaining", "updated_at"])
-            conv_detail = conv_res.get("message") or f"Cuelinks link conversion failed for '{domain}'."
+            conv_detail = (conv_res or {}).get("message") or f"Cuelinks link conversion failed for '{domain}'."
             stages["affiliate_conversion"] = {
-                "status": conv_res.get("detail_status") or "error",
+                "status": (conv_res or {}).get("detail_status") or "error",
                 "detail": conv_detail,
             }
             err_payload = {
                 "ok": False,
-                "detail_status": conv_res.get("detail_status") or "api_error",
+                "detail_status": (conv_res or {}).get("detail_status") or "api_error",
                 "status": "error",
                 "failure_stage": FAILURE_STAGE_LINK_RESOLUTION,
                 "domain": domain,
                 "merchant_label": merchant_label,
                 "channel_id": resolved_channel_id,
+                "diagnostics": camp_diagnostics,
                 "stages": stages,
                 "error": conv_detail,
             }
@@ -2722,9 +2872,10 @@ def intake_merchant_via_cuelinks_v4(
         monetized_url = str(conv_res["affiliate_url"])
         conv_rate_remaining = conv_res.get("rate_limit_remaining")
         ch_note = f", channel={resolved_channel_name}" if resolved_channel_name else ""
+        via_note = " (direct v3 convert)" if direct_convert_used else ""
         stages["affiliate_conversion"] = {
             "status": "ok",
-            "detail": f"Monetized URL generated{ch_note}",
+            "detail": f"Monetized URL generated{via_note}{ch_note}",
         }
 
     # Stage 4: Separate permission-respecting merchant product enrichment
@@ -2990,6 +3141,7 @@ def intake_merchant_via_cuelinks_v4(
                 "product_feed_available": False,
                 "product_images_available": bool(auth_img_url),
                 "pending_enrichment": not bool(enrich_res.get("ok")),
+                "diagnostics": locals().get("camp_diagnostics", {}),
                 "stages": stages,
             },
         )
