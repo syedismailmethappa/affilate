@@ -2,22 +2,42 @@ name: Product Sync Worker
 
 on:
   schedule:
-    # 06:00 IST, 12:00 IST, 18:00 IST (UTC = IST - 05:30)
+    # 06:00 AM, 12:00 PM, 06:00 PM IST
     - cron: "30 0,6,12 * * *"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: product-sync-worker
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+
+    env:
+      BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+      WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+
     steps:
-      - name: Notify backend product sync tick
-        if: ${{ secrets.BACKEND_API_URL != '' && secrets.WORKER_SERVICE_TOKEN != '' }}
-        env:
-          BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
-          WORKER_SERVICE_TOKEN: ${{ secrets.WORKER_SERVICE_TOKEN }}
+      - name: Validate configuration
         run: |
-          curl -fsSL -X POST "$BACKEND_API_URL/api/v1/automation/worker/tick/" \
+          if [ -z "$BACKEND_API_URL" ] || [ -z "$WORKER_SERVICE_TOKEN" ]; then
+            echo "::error::Required backend configuration is missing."
+            exit 1
+          fi
+          echo "Configuration validated successfully."
+
+      - name: Notify backend product sync tick
+        run: |
+          curl -fsS --max-time 120 \
+            --proto '=https' \
+            -X POST "${BACKEND_API_URL%/}/api/v1/automation/worker/tick/" \
             -H "Content-Type: application/json" \
             -H "X-Worker-Token: $WORKER_SERVICE_TOKEN" \
-            -d '{"worker_id":"github-actions-product-sync"}'
+            -d '{"worker_id":"github-actions-product-sync"}' \
+            -o /dev/null \
+            -w 'HTTP Status: %{http_code}\n'
