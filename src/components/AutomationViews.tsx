@@ -94,6 +94,7 @@ import {
   StatCard,
 } from './ui';
 import { SchedulePostModal } from './SchedulePostModal';
+import { OrganicContentPanel } from './OrganicContentPanel';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -1443,6 +1444,17 @@ export function AutomationCenterView({
             Dismiss
           </button>
         </div>
+      )}
+
+      {/* Independent Instagram Organic Content Mode */}
+      {isLive && liveWorkspaceId && (
+        <OrganicContentPanel
+          apiBaseUrl={workspace.apiBaseUrl}
+          workspaceId={liveWorkspaceId}
+          isOwner={isOwner}
+          isAdminOrOwner={isAdminOrOwner}
+          onNotify={onNotify}
+        />
       )}
 
       {/* Full Autopilot V6 — Affiliate Link Only Control Center */}

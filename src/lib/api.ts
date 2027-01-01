@@ -2731,3 +2731,228 @@ export function fetchCuelinksCampaigns(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Independent Instagram Organic Content Mode
+// ---------------------------------------------------------------------------
+
+export interface OrganicScheduleSlot {
+  time_ist: string;
+  content_format: 'image' | 'carousel' | 'reel';
+  language: 'en' | 'ta' | 'bilingual';
+  label: string;
+  enabled: boolean;
+}
+
+export interface OrganicContentConfig {
+  id: string;
+  workspace_id: string;
+  enabled: boolean;
+  live_publishing_enabled: boolean;
+  live_authorized_by: string;
+  live_authorized_at: string | null;
+  confirmation_phrase_required: string;
+  effective_mode: 'LIVE' | 'DRY_RUN';
+  timezone: string;
+  brand_name: string;
+  instagram_handle: string;
+  schedule_slots: OrganicScheduleSlot[];
+  languages: string[];
+  max_posts_per_day: number;
+  max_reels_per_day: number;
+  last_planned_date_ist: string | null;
+  last_run_at: string | null;
+  last_error: string;
+  server_gates: {
+    strict_free_mode: boolean;
+    monthly_paid_api_budget_inr: number;
+    server_dry_run: boolean;
+    allow_live_publishing: boolean;
+    enable_scheduled_live_publishing: boolean;
+    automation_enabled: boolean;
+    server_live_ready: boolean;
+  };
+}
+
+export interface OrganicSlide {
+  kind?: string;
+  heading: string;
+  body: string;
+  subtitle_ta?: string;
+  subtitle_en?: string;
+}
+
+export interface OrganicContentPost {
+  id: string;
+  short_id: string;
+  topic_key: string;
+  topic_title: string;
+  category: string;
+  language: 'en' | 'ta' | 'bilingual';
+  content_format: 'image' | 'carousel' | 'reel';
+  hook: string;
+  script_slides: OrganicSlide[];
+  caption: string;
+  hashtags: string[];
+  cta_text: string;
+  media_urls: string[];
+  media_format: string;
+  media_width: number | null;
+  media_height: number | null;
+  duration_seconds: number | null;
+  quality_passed: boolean;
+  quality_errors: string[];
+  quality_score: number;
+  scheduled_for: string | null;
+  slot_time_ist: string;
+  status: string;
+  is_dry_run: boolean;
+  retry_count: number;
+  meta_creation_id: string;
+  meta_container_status: string;
+  platform_post_id: string;
+  published_url: string;
+  published_at: string | null;
+  last_error: string;
+  impressions: number | null;
+  reach: number | null;
+  likes: number | null;
+  comments: number | null;
+  saves: number | null;
+  shares: number | null;
+  metrics_updated_at: string | null;
+  created_at: string;
+}
+
+export interface OrganicStatusResponse {
+  config: OrganicContentConfig;
+  counts: {
+    total: number;
+    today: number;
+    preview: number;
+    ready: number;
+    published: number;
+    failed: number;
+    reconciling: number;
+  };
+  today_posts: OrganicContentPost[];
+}
+
+export interface OrganicAnalyticsResponse {
+  live_published_count: number;
+  impressions: number | null;
+  reach: number | null;
+  likes: number | null;
+  comments: number | null;
+  saves: number | null;
+  shares: number | null;
+  recent_posts: Array<{
+    id: string;
+    short_id: string;
+    topic_title: string;
+    content_format: string;
+    platform_post_id: string;
+    published_url: string;
+    published_at: string | null;
+    impressions: number | null;
+    reach: number | null;
+    likes: number | null;
+    comments: number | null;
+    saves: number | null;
+    shares: number | null;
+  }>;
+}
+
+export function fetchOrganicStatus(baseUrl: string, workspaceId: string): Promise<OrganicStatusResponse> {
+  return apiRequest<OrganicStatusResponse>(
+    baseUrl,
+    `/automation/organic/status/?workspace=${encodeURIComponent(workspaceId)}`,
+    { method: 'GET' }
+  );
+}
+
+export function fetchOrganicQueue(baseUrl: string, workspaceId: string): Promise<{ results: OrganicContentPost[] }> {
+  return apiRequest<{ results: OrganicContentPost[] }>(
+    baseUrl,
+    `/automation/organic/queue/?workspace=${encodeURIComponent(workspaceId)}`,
+    { method: 'GET' }
+  );
+}
+
+export function fetchOrganicAnalytics(baseUrl: string, workspaceId: string): Promise<OrganicAnalyticsResponse> {
+  return apiRequest<OrganicAnalyticsResponse>(
+    baseUrl,
+    `/automation/organic/analytics/?workspace=${encodeURIComponent(workspaceId)}`,
+    { method: 'GET' }
+  );
+}
+
+export function configureOrganicMode(
+  baseUrl: string,
+  workspaceId: string,
+  payload: Partial<{
+    enabled: boolean;
+    live_publishing_enabled: boolean;
+    confirmation_phrase: string;
+    schedule_slots: OrganicScheduleSlot[];
+    max_posts_per_day: number;
+    max_reels_per_day: number;
+  }>
+): Promise<{ ok: boolean; config: OrganicContentConfig; error?: string }> {
+  return apiRequest(baseUrl, '/automation/organic/configure/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, ...payload }),
+  });
+}
+
+export function generateOrganicPost(
+  baseUrl: string,
+  workspaceId: string,
+  payload: { content_format: 'image' | 'carousel' | 'reel'; language: 'en' | 'ta' | 'bilingual'; enqueue_render?: boolean }
+): Promise<{ ok: boolean; created: boolean; post: OrganicContentPost; render_job_id?: string | null }> {
+  return apiRequest(baseUrl, '/automation/organic/generate/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, ...payload }),
+  });
+}
+
+export function runOrganicCycle(baseUrl: string, workspaceId: string): Promise<{ ok: boolean; processed: number }> {
+  return apiRequest(baseUrl, '/automation/organic/run-cycle/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function dryRunOrganicPost(
+  baseUrl: string,
+  workspaceId: string,
+  postId: string
+): Promise<{ ok: boolean; dry_run: boolean; errors?: string[]; post: OrganicContentPost }> {
+  return apiRequest(baseUrl, `/automation/organic/posts/${encodeURIComponent(postId)}/dry-run/`, {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function retryOrganicPost(
+  baseUrl: string,
+  workspaceId: string,
+  postId: string
+): Promise<{ ok: boolean; action?: string; error?: string }> {
+  return apiRequest(baseUrl, `/automation/organic/posts/${encodeURIComponent(postId)}/retry/`, {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+export function skipOrganicPost(
+  baseUrl: string,
+  workspaceId: string,
+  postId: string
+): Promise<{ ok: boolean; post: OrganicContentPost }> {
+  return apiRequest(baseUrl, `/automation/organic/posts/${encodeURIComponent(postId)}/skip/`, {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
+

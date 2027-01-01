@@ -1359,12 +1359,22 @@ def run_due_daily_automation_ticks(*, worker_id: str = "scheduler") -> dict[str,
         except Exception:
             pass
 
+    # Independent Organic Content Mode runs even without affiliate products/approvals
+    organic_results: dict[str, Any] = {}
+    try:
+        from .organic_service import run_organic_autopilot_tick
+
+        organic_results = run_organic_autopilot_tick(worker_id=worker_id)
+    except Exception as exc:
+        organic_results = {"ok": False, "error": str(exc)[:240]}
+
     return {
         "discovery_v2_research": research_results,
         "autopilot_v6_recovery": recovery_results,
         "prepared_campaigns": prep_results,
         "approval_reminders": reminder_results,
         "daily_reports": report_results,
+        "organic_content": organic_results,
     }
 
 

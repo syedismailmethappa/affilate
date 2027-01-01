@@ -113,3 +113,162 @@ class PublishedPost(TimeStampedUUIDModel):
     impressions = models.PositiveIntegerField(null=True, blank=True)
     reach = models.PositiveIntegerField(null=True, blank=True)
     is_dry_run = models.BooleanField(default=True)
+
+
+def _default_organic_schedule_slots() -> list[dict]:
+    return [
+        {
+            "time_ist": "09:00",
+            "content_format": "carousel",
+            "language": "en",
+            "label": "Morning Educational Carousel",
+            "enabled": True,
+        },
+        {
+            "time_ist": "13:00",
+            "content_format": "reel",
+            "language": "ta",
+            "label": "Afternoon Shopping Tips Reel",
+            "enabled": True,
+        },
+        {
+            "time_ist": "19:00",
+            "content_format": "reel",
+            "language": "en",
+            "label": "Evening Tech & Gadget Reel",
+            "enabled": True,
+        },
+    ]
+
+
+def _default_organic_languages() -> list[str]:
+    return ["en", "ta"]
+
+
+class OrganicContentConfig(TimeStampedUUIDModel):
+    """Per-workspace configuration for independent Instagram Organic Content Mode.
+
+    Operates independently of Amazon API approval, Cuelinks verification, or affiliate products.
+    Live publishing remains strictly disabled until explicitly authorized by the workspace owner.
+    """
+
+    LIVE_CONFIRMATION_PHRASE = "ENABLE LIVE ORGANIC"
+
+    workspace = models.OneToOneField(
+        Workspace, on_delete=models.CASCADE, related_name="organic_content_config"
+    )
+    enabled = models.BooleanField(default=False)
+    live_publishing_enabled = models.BooleanField(default=False)
+    live_authorized_by = models.CharField(max_length=160, blank=True)
+    live_authorized_at = models.DateTimeField(null=True, blank=True)
+    timezone = models.CharField(max_length=64, default="Asia/Kolkata")
+    brand_name = models.CharField(max_length=60, default="ISMAA")
+    instagram_handle = models.CharField(max_length=80, default="ismaa_products24l7")
+    schedule_slots = models.JSONField(default=_default_organic_schedule_slots)
+    languages = models.JSONField(default=_default_organic_languages)
+    max_posts_per_day = models.PositiveSmallIntegerField(default=3)
+    max_reels_per_day = models.PositiveSmallIntegerField(default=2)
+    last_planned_date_ist = models.DateField(null=True, blank=True)
+    last_run_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=400, blank=True)
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self) -> str:
+        mode = "LIVE" if self.live_publishing_enabled else "DRY_RUN"
+        return f"OrganicContentConfig({self.workspace_id}, enabled={self.enabled}, {mode})"
+
+
+class OrganicContentPost(TimeStampedUUIDModel):
+    """Standalone educational Instagram post completely decoupled from Product/AffiliateLink."""
+
+    class Category(models.TextChoices):
+        SMARTPHONE_TIPS = "smartphone_tips", "Smartphone Tips"
+        GADGET_BUYING_GUIDES = "gadget_buying_guides", "Gadget Buying Guides"
+        HOME_KITCHEN_TIPS = "home_kitchen_tips", "Home & Kitchen Tips"
+        SHOPPING_MISTAKES = "shopping_mistakes", "Shopping Mistakes"
+        MONEY_SAVING_TIPS = "money_saving_tips", "Money-Saving Tips"
+        TECH_FACTS = "tech_facts", "Useful Tech Facts"
+        PRODUCT_SELECTION = "product_selection_guides", "Product Selection Guides"
+        TAMIL_ENGLISH_EDU = "tamil_english_education", "Tamil & English Educational"
+
+    class Format(models.TextChoices):
+        IMAGE = "image", "Image (1080x1350 JPEG)"
+        CAROUSEL = "carousel", "Carousel (1080x1350 JPEG slides)"
+        REEL = "reel", "Reel (1080x1920 MP4)"
+
+    class Language(models.TextChoices):
+        EN = "en", "English"
+        TA = "ta", "Tamil"
+        BILINGUAL = "bilingual", "Tamil + English"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PREVIEW = "preview", "Preview"
+        RENDERING = "rendering", "Rendering"
+        READY = "ready", "Ready"
+        PUBLISHING = "publishing", "Publishing"
+        RECONCILING = "reconciling", "Needs Reconciliation"
+        PUBLISHED = "published", "Published"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
+    workspace = models.ForeignKey(
+        Workspace, on_delete=models.CASCADE, related_name="organic_posts"
+    )
+    topic_key = models.CharField(max_length=140, db_index=True)
+    topic_title = models.CharField(max_length=200)
+    category = models.CharField(max_length=40, choices=Category.choices, db_index=True)
+    language = models.CharField(max_length=16, choices=Language.choices, default=Language.EN)
+    content_format = models.CharField(max_length=16, choices=Format.choices, default=Format.CAROUSEL)
+    hook = models.CharField(max_length=240)
+    script_slides = models.JSONField(default=list, blank=True)
+    caption = models.TextField(blank=True)
+    caption_hash = models.CharField(max_length=64, db_index=True, blank=True)
+    hashtags = models.JSONField(default=list, blank=True)
+    cta_text = models.CharField(max_length=240, blank=True)
+    media_urls = models.JSONField(default=list, blank=True)
+    media_format = models.CharField(max_length=16, blank=True)
+    media_width = models.PositiveIntegerField(null=True, blank=True)
+    media_height = models.PositiveIntegerField(null=True, blank=True)
+    duration_seconds = models.FloatField(null=True, blank=True)
+    quality_passed = models.BooleanField(default=False)
+    quality_errors = models.JSONField(default=list, blank=True)
+    quality_score = models.PositiveSmallIntegerField(default=0)
+    scheduled_for = models.DateTimeField(null=True, blank=True, db_index=True)
+    slot_time_ist = models.CharField(max_length=8, blank=True)
+    idempotency_key = models.CharField(max_length=180, unique=True)
+    status = models.CharField(
+        max_length=24, choices=Status.choices, default=Status.DRAFT, db_index=True
+    )
+    is_dry_run = models.BooleanField(default=True)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+    max_retries = models.PositiveSmallIntegerField(default=3)
+    meta_creation_id = models.CharField(max_length=160, blank=True)
+    meta_child_ids = models.JSONField(default=list, blank=True)
+    meta_container_status = models.CharField(max_length=40, blank=True)
+    platform_post_id = models.CharField(max_length=160, blank=True, db_index=True)
+    published_url = models.URLField(max_length=1000, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    last_error = models.CharField(max_length=400, blank=True)
+    diagnostics = models.JSONField(default=dict, blank=True)
+    impressions = models.PositiveIntegerField(null=True, blank=True)
+    reach = models.PositiveIntegerField(null=True, blank=True)
+    likes = models.PositiveIntegerField(null=True, blank=True)
+    comments = models.PositiveIntegerField(null=True, blank=True)
+    saves = models.PositiveIntegerField(null=True, blank=True)
+    shares = models.PositiveIntegerField(null=True, blank=True)
+    metrics_updated_at = models.DateTimeField(null=True, blank=True)
+    telegram_notified = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-scheduled_for", "-created_at"]
+        indexes = [
+            models.Index(fields=["workspace", "status", "scheduled_for"]),
+            models.Index(fields=["workspace", "topic_key"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"OrganicContentPost({str(self.id)[:8]}, {self.content_format}, {self.status})"
+

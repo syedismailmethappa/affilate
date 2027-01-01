@@ -1134,6 +1134,133 @@ def execute_video_render(
         raise
 
 
+def _execute_organic_render_job(job, worker_id: str) -> dict:
+    """Render an independent OrganicContentPost (JPEG image/carousel or H.264/AAC Reel) and upload to Cloudinary."""
+    import tempfile
+    from pathlib import Path
+    from apps.automation.models import OrganicContentConfig, OrganicContentPost
+    from apps.automation.organic_planner import evaluate_organic_quality_gate
+    from apps.media_pipeline.cloudinary_storage import upload_media_asset
+    from apps.media_pipeline.organic_renderer import (
+        render_organic_carousel_jpegs,
+        render_organic_reel_mp4,
+        render_organic_slide_jpeg,
+    )
+
+    payload = job.payload or {}
+    post_id = payload.get("organic_post_id")
+    if not post_id:
+        raise ValueError("Organic render job missing payload.organic_post_id.")
+    post = OrganicContentPost.objects.filter(id=post_id, workspace=job.workspace).first()
+    if not post:
+        raise ValueError(f"OrganicContentPost {post_id} not found.")
+
+    cfg = OrganicContentConfig.objects.filter(workspace=job.workspace).first()
+    brand_name = cfg.brand_name if cfg else "ISMAA"
+    ig_handle = cfg.instagram_handle if cfg else "ismaa_products24l7"
+
+    post.status = OrganicContentPost.Status.RENDERING
+    post.save(update_fields=["status", "updated_at"])
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="organic_render_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        urls: list[str] = []
+        media_format = "jpeg"
+        width, height = 1080, 1350
+        duration_seconds = None
+
+        if post.content_format == OrganicContentPost.Format.REEL:
+            out_file = tmp / "organic_reel.mp4"
+            rendered = render_organic_reel_mp4(
+                slides=list(post.script_slides or []),
+                output_path=out_file,
+                category=post.category,
+                brand_name=brand_name,
+                instagram_handle=ig_handle,
+            )
+            uploaded = upload_media_asset(
+                rendered["path"],
+                resource_type="video",
+                folder="affiliatepilot/organic",
+            )
+            urls = [uploaded["secure_url"]]
+            media_format = "mp4"
+            width, height = 1080, 1920
+            duration_seconds = rendered["duration_seconds"]
+        elif post.content_format == OrganicContentPost.Format.CAROUSEL:
+            rendered_list = render_organic_carousel_jpegs(
+                slides=list(post.script_slides or []),
+                output_dir=tmp / "slides",
+                category=post.category,
+                brand_name=brand_name,
+                instagram_handle=ig_handle,
+            )
+            for item in rendered_list:
+                uploaded = upload_media_asset(
+                    item["path"],
+                    resource_type="image",
+                    folder="affiliatepilot/organic",
+                )
+                urls.append(uploaded["secure_url"])
+        else:
+            slide0 = (post.script_slides or [{"heading": post.topic_title, "body": post.hook}])[0]
+            out_file = tmp / "organic_image.jpg"
+            rendered = render_organic_slide_jpeg(
+                slide=slide0,
+                output_path=out_file,
+                size=(1080, 1350),
+                category=post.category,
+                brand_name=brand_name,
+                instagram_handle=ig_handle,
+                slide_index=1,
+                total_slides=1,
+            )
+            uploaded = upload_media_asset(
+                rendered["path"],
+                resource_type="image",
+                folder="affiliatepilot/organic",
+            )
+            urls = [uploaded["secure_url"]]
+
+    post.media_urls = urls
+    post.media_format = media_format
+    post.media_width = width
+    post.media_height = height
+    post.duration_seconds = duration_seconds
+    gate = evaluate_organic_quality_gate(post, require_media=True)
+    post.quality_passed = gate["passed"]
+    post.quality_errors = gate["errors"]
+    post.quality_score = gate["score"]
+    post.status = OrganicContentPost.Status.READY if gate["passed"] else OrganicContentPost.Status.FAILED
+    post.last_error = "" if gate["passed"] else "; ".join(gate["errors"])[:400]
+    post.save(
+        update_fields=[
+            "media_urls",
+            "media_format",
+            "media_width",
+            "media_height",
+            "duration_seconds",
+            "quality_passed",
+            "quality_errors",
+            "quality_score",
+            "status",
+            "last_error",
+            "updated_at",
+        ]
+    )
+    elapsed = round(time.monotonic() - started, 2)
+    return {
+        "organic_post_id": str(post.id),
+        "media_urls": urls,
+        "media_format": media_format,
+        "quality_passed": gate["passed"],
+        "duration_seconds": duration_seconds,
+        "renderer_version": "organic-v1",
+        "execution_seconds": elapsed,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     parser = argparse.ArgumentParser(description="AffiliatePilot AI media render worker")
@@ -1177,7 +1304,9 @@ def main(argv: list[str] | None = None) -> int:
     hb = _LeaseHeartbeat(str(job.id) if job else None, worker_id)
     hb.start()
     try:
-        if args.mode == "image":
+        if job and isinstance(job.payload, dict) and job.payload.get("mode") == "organic":
+            result = _execute_organic_render_job(job, worker_id)
+        elif args.mode == "image":
             result = execute_image_render_job(job, worker_id)
         else:
             result = execute_video_render(project_id=project_id, job=job, worker_id=worker_id)

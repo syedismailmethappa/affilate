@@ -3544,6 +3544,18 @@ def handle_telegram_v4_command(
             f"Scheduled: {counts['scheduled']} | Published: {counts['published']}\n"
             f"Today Quota — Images: {q['images']['used']}/{q['images']['limit']}, Reels: {q['reels']['used']}/{q['reels']['limit']}"
         )
+        try:
+            from apps.automation.organic_service import get_organic_status_summary
+
+            org = get_organic_status_summary(workspace)
+            oc = org["config"]
+            ocnt = org["counts"]
+            summary += (
+                f"\n\nOrganic Content Mode: {'ON' if oc['enabled'] else 'OFF'} ({oc['effective_mode']})\n"
+                f"Today: {ocnt['today']} | Preview: {ocnt['preview']} | Ready: {ocnt['ready']} | Published: {ocnt['published']} | Failed: {ocnt['failed']}"
+            )
+        except Exception:
+            pass
         return {"handled": True, "ok": True, "command": "/status", "reply": summary}
 
     if cmd in ("/addproduct", "/link"):
@@ -3731,5 +3743,148 @@ def handle_telegram_v4_command(
             http_get=http_get,
         )
         return {"handled": True, "command": cmd, **rep}
+
+    # --- Independent Instagram Organic Content Mode Telegram controls ---
+    if cmd == "/autopilot_on":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        from apps.automation.organic_service import configure_organic_mode
+
+        mode_arg = tokens[1].lower() if len(tokens) >= 2 else "dry_run"
+        payload = {"enabled": True}
+        if mode_arg == "live":
+            phrase = " ".join(tokens[2:]).strip()
+            payload["live_publishing_enabled"] = True
+            payload["confirmation_phrase"] = phrase
+        else:
+            payload["live_publishing_enabled"] = False
+        res = configure_organic_mode(workspace, payload, actor_user=actor_user, actor_role=str(role))
+        if not res.get("ok"):
+            return {"handled": True, "ok": False, "command": cmd, "reply": f"Blocked: {res.get('error', 'Unable to enable.')}"}
+        cfg = res["config"]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "config": cfg,
+            "reply": (
+                f"Organic Content Autopilot ENABLED ({cfg['effective_mode']}).\n"
+                f"Handle: @{cfg['instagram_handle']} | Timezone: {cfg['timezone']}\n"
+                f"Slots: {', '.join(s['time_ist'] + ' ' + s['content_format'] for s in cfg['schedule_slots'] if s.get('enabled', True))}"
+            ),
+        }
+
+    if cmd == "/autopilot_off":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        from apps.automation.organic_service import configure_organic_mode
+
+        res = configure_organic_mode(
+            workspace,
+            {"enabled": False, "live_publishing_enabled": False},
+            actor_user=actor_user,
+            actor_role=str(role),
+        )
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "reply": "Organic Content Autopilot PAUSED (live publishing disabled).",
+        }
+
+    if cmd == "/today":
+        from apps.automation.organic_service import get_organic_status_summary
+
+        org = get_organic_status_summary(workspace)
+        today_posts = org["today_posts"]
+        if not today_posts:
+            return {"handled": True, "ok": True, "command": cmd, "reply": "No Organic Content posts planned for today (IST) yet. Use /generate or /autopilot_on."}
+        lines = [
+            f"- {p['slot_time_ist'] or 'any'} | {p['content_format']} ({p['language']}) | {p['status']} | {p['topic_title'][:42]} [{p['short_id']}]"
+            for p in today_posts
+        ]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "count": len(today_posts),
+            "reply": "Today's Organic Content Plan (IST):\n" + "\n".join(lines),
+        }
+
+    if cmd == "/generate":
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        from apps.automation.organic_service import generate_organic_post
+
+        fmt_arg = tokens[1].lower() if len(tokens) >= 2 and tokens[1].lower() in ("image", "carousel", "reel") else "carousel"
+        lang_arg = tokens[2].lower() if len(tokens) >= 3 and tokens[2].lower() in ("en", "ta", "bilingual") else "en"
+        res = generate_organic_post(workspace, content_format=fmt_arg, language=lang_arg, enqueue_render=True)
+        post = res["post"]
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "post_id": str(post.id),
+            "reply": (
+                f"Generated Organic {post.content_format} ({post.language}) [{str(post.id)[:8]}]\n"
+                f"Title: {post.topic_title[:70]}\n"
+                f"Quality: {'PASS' if post.quality_passed else 'FAIL'} ({post.quality_score}/100)\n"
+                f"Status: {post.status} | DRY_RUN={post.is_dry_run}"
+            ),
+        }
+
+    if cmd == "/queue":
+        from apps.automation.organic_service import get_organic_queue
+
+        items = get_organic_queue(workspace, limit=10)
+        if not items:
+            return {"handled": True, "ok": True, "command": cmd, "reply": "Organic Content queue is empty."}
+        lines = [
+            f"- {p['short_id']} | {p['content_format']} | {p['status']} | {p['topic_title'][:44]}"
+            for p in items
+        ]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "count": len(items),
+            "reply": "Organic Content Queue:\n" + "\n".join(lines),
+        }
+
+    if cmd == "/analytics":
+        from apps.automation.organic_service import get_organic_analytics
+
+        an = get_organic_analytics(workspace)
+        def _fmt(v):
+            return str(v) if v is not None else "Unavailable"
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "analytics": an,
+            "reply": (
+                f"Organic Instagram Analytics (Live Posts: {an['live_published_count']})\n"
+                f"Reach: {_fmt(an['reach'])} | Views: {_fmt(an['impressions'])}\n"
+                f"Likes: {_fmt(an['likes'])} | Comments: {_fmt(an['comments'])} | Saves: {_fmt(an['saves'])} | Shares: {_fmt(an['shares'])}"
+            ),
+        }
+
+    if cmd == "/retry":
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        if len(tokens) < 2:
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /retry <organic-post-id-prefix>"}
+        from apps.automation.organic_service import retry_organic_post
+
+        res = retry_organic_post(workspace, tokens[1])
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "reply": (
+                f"Retry ({res.get('action', 'attempt')}) for {tokens[1]}: "
+                f"{'OK' if res.get('ok') else res.get('error', 'failed')}"
+            ),
+        }
 
     return {"handled": False, "ok": False, "reply": ""}

@@ -28,7 +28,7 @@ from apps.analytics.services import send_workspace_telegram_message
 from apps.content.models import ContentDraft, MediaAsset
 from apps.core.security import sanitize_error_message, validate_safe_external_url
 from apps.publishing.models import SocialAccountConnection
-from .models import AutomationJob, PublishedPost, ScheduledPost
+from .models import AutomationJob, OrganicContentConfig, OrganicContentPost, PublishedPost, ScheduledPost
 from .queue import (
     PUBLISHING_JOB_TYPES,
     claim_job_by_id,
@@ -412,7 +412,7 @@ def _resolve_candidate_media_asset(post: ScheduledPost) -> MediaAsset | None:
 def _validate_media_asset(asset: MediaAsset | None, post: ScheduledPost) -> list[str]:
     errors: list[str] = []
     if not asset:
-        label = "video (MP4)" if post.content_kind == "reel" else "image (PNG)"
+        label = "video (MP4)" if post.content_kind == "reel" else "image (JPEG)"
         return [f"No completed {label} media asset is attached to this scheduled post."]
     if asset.workspace_id != post.workspace_id:
         errors.append("Media asset does not belong to this workspace.")
@@ -791,8 +791,9 @@ def _publish_to_meta(
         if post.content_kind == "reel":
             create_payload["media_type"] = "REELS"
             create_payload["video_url"] = media_url
+            create_payload["share_to_feed"] = "true"
         else:
-            create_payload["image_url"] = media_url
+            create_payload["image_url"] = normalize_instagram_image_url(media_url)
 
         if job and worker_id:
             heartbeat_job(
@@ -1073,7 +1074,31 @@ def _publish_to_meta(
 
     if pub_resp.status_code >= 400:
         diag = parse_meta_error_response(pub_resp, "media_publish", access_token=token)
+        classification = classify_meta_error(diag)
+        diag["category"] = classification["category"]
+        diag["action"] = classification["action"]
         _persist_job_payload(job, {"meta_error": diag})
+        # Meta 9007 / subcode 2207027 means the container is not ready for publish yet.
+        if classification["category"] == "container_not_ready":
+            try:
+                status_info = _check_meta_container_status(graph_base, creation_id, token)
+                sc = status_info.get("status_code") or "IN_PROGRESS"
+                if sc not in ("ERROR", "EXPIRED", "PUBLISHED") and (defer_count + 1) <= CONTAINER_MAX_DEFER_ATTEMPTS:
+                    raise ContainerProcessingDeferred(
+                        creation_id=creation_id,
+                        status_code=sc,
+                        status_detail=status_info.get("status", ""),
+                        payload_updates={
+                            "meta_creation_id": creation_id,
+                            "meta_container_status": sc,
+                            "meta_container_defer_count": defer_count + 1,
+                            "meta_error": diag,
+                        },
+                    )
+            except ContainerProcessingDeferred:
+                raise
+            except Exception:
+                pass
         raise MetaGraphError("media_publish", diag, uncertain=True, retryable=False)
 
     pub_body = pub_resp.json() if getattr(pub_resp, "content", None) else {}
@@ -1990,3 +2015,691 @@ def run_manual_dry_run_for_scheduled_post(
         "global_pause_unchanged": post.workspace.global_pause,
         "status_code": 200,
     }
+
+
+# ---------------------------------------------------------------------------
+# Instagram HTTP 400 hardening & Organic Content Mode Publishing
+# ---------------------------------------------------------------------------
+
+MAX_IG_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IG_VIDEO_BYTES = 300 * 1024 * 1024
+_CLOUDINARY_UPLOAD_RE = re.compile(
+    r"^(https://res\.cloudinary\.com/[^/]+/image/upload/)(.+)$",
+    re.IGNORECASE,
+)
+
+
+def normalize_instagram_image_url(url: str) -> str:
+    """Convert Cloudinary PNG/WebP/image URLs to JPEG (f_jpg,q_90) required by Instagram Graph API."""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() != "https":
+        return clean
+    m = _CLOUDINARY_UPLOAD_RE.match(clean)
+    if m:
+        prefix, rest = m.group(1), m.group(2)
+        if not rest.startswith("f_jpg") and "/f_jpg" not in rest:
+            # Strip trailing .png/.webp/.gif extension if present when adding f_jpg transform
+            rest_jpg = re.sub(r"\.(png|webp|gif)(\?.*)?$", r".jpg\2", rest, flags=re.IGNORECASE)
+            return f"{prefix}f_jpg,q_90/{rest_jpg}"
+        return clean
+    return clean
+
+
+def classify_meta_error(diag: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify Meta Graph API errors into actionable recovery categories."""
+    d = diag or {}
+    code = _validated_meta_numeric_code(d.get("code"))
+    subcode = _validated_meta_numeric_code(d.get("error_subcode"))
+    msg = str(d.get("message") or "").lower()
+
+    if code == 9007 or subcode == 2207027 or "not ready" in msg or "media id is not available" in msg:
+        return {
+            "category": "container_not_ready",
+            "retryable": True,
+            "action": "Re-poll container status_code and retry media_publish once FINISHED.",
+        }
+    if code == 190 or "access token" in msg or "session has expired" in msg:
+        return {
+            "category": "token_invalid",
+            "retryable": False,
+            "action": "Reconnect the Instagram account via Meta OAuth to refresh the access token.",
+        }
+    if code in (10, 200, 294) or "permission" in msg:
+        return {
+            "category": "permission_missing",
+            "retryable": False,
+            "action": "Grant instagram_basic, instagram_content_publish, and pages_show_list permissions.",
+        }
+    if code in (4, 9, 17, 32, 613) or subcode in (2207042, 2207051) or "limit" in msg:
+        return {
+            "category": "rate_limit",
+            "retryable": True,
+            "action": "Wait for the Instagram publishing rate limit or 24-hour quota window to reset.",
+        }
+    if code in (36000, 36003) or subcode in (2207009, 2207052) or "aspect ratio" in msg or "image format" in msg or "could not be fetched" in msg:
+        return {
+            "category": "media_invalid",
+            "retryable": False,
+            "action": "Verify the public HTTPS URL serves a valid RGB JPEG (1080x1350) or H.264/AAC MP4 (1080x1920) accessible to Meta.",
+        }
+    return {
+        "category": "unknown",
+        "retryable": False,
+        "action": "Inspect Meta error code, subcode, and fbtrace_id in diagnostics before retrying.",
+    }
+
+
+def check_media_url_accessibility(
+    url: str,
+    *,
+    expected_kind: str = "image",
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Verify Meta's crawler can fetch a public HTTPS media URL with valid MIME type and size."""
+    clean = (url or "").strip()
+    url_errors = _validate_public_cloudinary_https_url(clean, require_cloudinary=False)
+    if url_errors:
+        return {"ok": False, "url": clean, "error": "; ".join(url_errors)}
+
+    kind = (expected_kind or "image").strip().lower()
+    allowed_types = ("video/mp4", "application/octet-stream") if kind == "reel" else ("image/jpeg", "image/jpg")
+    max_bytes = MAX_IG_VIDEO_BYTES if kind == "reel" else MAX_IG_IMAGE_BYTES
+
+    def _inspect(resp) -> dict[str, Any]:
+        status = int(getattr(resp, "status_code", 0) or 0)
+        headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", None) or {}).items()}
+        ct = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        cl_raw = headers.get("content-length", "")
+        cr_raw = headers.get("content-range", "")
+        size_bytes: int | None = None
+        if cr_raw and "/" in cr_raw:
+            total_part = cr_raw.rsplit("/", 1)[-1].strip()
+            if total_part.isdigit():
+                size_bytes = int(total_part)
+        if size_bytes is None and cl_raw.isdigit():
+            size_bytes = int(cl_raw)
+
+        if status not in (200, 206):
+            return {"ok": False, "url": clean, "status_code": status, "content_type": ct, "error": f"Media URL returned HTTP {status}."}
+        if ct and ct not in allowed_types:
+            return {
+                "ok": False,
+                "url": clean,
+                "status_code": status,
+                "content_type": ct,
+                "error": f"Unsupported Content-Type '{ct}' for Instagram {kind}. Expected one of: {', '.join(allowed_types)}.",
+            }
+        if size_bytes is not None:
+            if size_bytes <= 0:
+                return {"ok": False, "url": clean, "status_code": status, "size_bytes": 0, "error": "Media file size is 0 bytes."}
+            if size_bytes > max_bytes:
+                return {
+                    "ok": False,
+                    "url": clean,
+                    "status_code": status,
+                    "size_bytes": size_bytes,
+                    "error": f"Media file exceeds Instagram limit ({size_bytes} > {max_bytes} bytes).",
+                }
+        return {"ok": True, "url": clean, "status_code": status, "content_type": ct, "size_bytes": size_bytes}
+
+    try:
+        head_resp = requests.head(clean, allow_redirects=True, timeout=timeout)
+        if getattr(head_resp, "status_code", 0) in (403, 405, 501):
+            get_resp = requests.get(clean, headers={"Range": "bytes=0-1023"}, stream=True, timeout=timeout)
+            try:
+                return _inspect(get_resp)
+            finally:
+                try:
+                    get_resp.close()
+                except Exception:
+                    pass
+        return _inspect(head_resp)
+    except requests.RequestException as exc:
+        return {"ok": False, "url": clean, "error": sanitize_error_message(f"Media URL check failed: {exc}")}
+
+
+def validate_meta_token_live(connection: SocialAccountConnection, *, timeout: int = 15) -> dict[str, Any]:
+    """Perform live Instagram account + publishing quota preflight check via Meta Graph API."""
+    compat_errors = _validate_meta_connection_compatibility(connection)
+    if compat_errors:
+        return {"ok": False, "category": "connection_invalid", "error": "; ".join(compat_errors)}
+    token = connection.get_access_token()
+    if not token:
+        return {"ok": False, "category": "token_invalid", "error": "Missing decrypted access token."}
+
+    graph_base = _get_meta_graph_base()
+    ig_id = str(connection.external_account_id).strip()
+    try:
+        acct_resp = requests.get(
+            f"{graph_base}/{ig_id}",
+            params={"fields": "id,username", "access_token": token},
+            timeout=timeout,
+        )
+        if acct_resp.status_code >= 400:
+            diag = parse_meta_error_response(acct_resp, "token_preflight", access_token=token)
+            cls = classify_meta_error(diag)
+            return {
+                "ok": False,
+                "category": cls["category"],
+                "error": format_meta_diagnostic_summary(diag),
+                "action": cls["action"],
+                "diagnostics": diag,
+            }
+        acct_data = acct_resp.json() if getattr(acct_resp, "content", None) else {}
+    except requests.RequestException as exc:
+        return {"ok": False, "category": "network", "error": sanitize_error_message(f"Meta token preflight failed: {exc}")}
+
+    quota_usage = None
+    quota_total = None
+    try:
+        lim_resp = requests.get(
+            f"{graph_base}/{ig_id}/content_publishing_limit",
+            params={"fields": "config,quota_usage", "access_token": token},
+            timeout=timeout,
+        )
+        if lim_resp.status_code == 200:
+            lim_body = lim_resp.json() if getattr(lim_resp, "content", None) else {}
+            items = lim_body.get("data") if isinstance(lim_body, dict) else None
+            first = items[0] if isinstance(items, list) and items else {}
+            if isinstance(first, dict):
+                quota_usage = first.get("quota_usage")
+                cfg = first.get("config") if isinstance(first.get("config"), dict) else {}
+                quota_total = cfg.get("quota_total")
+    except Exception:
+        pass
+
+    quota_exhausted = (
+        isinstance(quota_usage, int) and isinstance(quota_total, int) and quota_total > 0 and quota_usage >= quota_total
+    )
+    return {
+        "ok": not quota_exhausted,
+        "category": "rate_limit" if quota_exhausted else "ok",
+        "account_id": str(acct_data.get("id") or ig_id),
+        "username": str(acct_data.get("username") or connection.external_username or ""),
+        "quota_usage": quota_usage,
+        "quota_total": quota_total,
+        "error": (
+            f"Instagram 24-hour publishing limit reached ({quota_usage}/{quota_total})."
+            if quota_exhausted
+            else ""
+        ),
+    }
+
+
+def reconcile_uncertain_meta_publish(
+    connection: SocialAccountConnection,
+    creation_id: str,
+    caption: str,
+    *,
+    published_after: datetime | None = None,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """Reconcile an uncertain media_publish response by inspecting container status and recent IG media."""
+    token = connection.get_access_token()
+    if not token:
+        return {"reconciled": False, "status": "missing_token"}
+    graph_base = _get_meta_graph_base()
+    ig_id = str(connection.external_account_id).strip()
+
+    if creation_id:
+        try:
+            st = _check_meta_container_status(graph_base, creation_id, token)
+            if st.get("status_code") in ("ERROR", "EXPIRED"):
+                return {"reconciled": True, "published": False, "container_status": st["status_code"], "detail": st.get("status", "")}
+        except Exception:
+            pass
+
+    target_head = (caption or "").strip()[:120].lower()
+    if not target_head:
+        return {"reconciled": False, "status": "no_caption_to_match"}
+
+    try:
+        resp = requests.get(
+            f"{graph_base}/{ig_id}/media",
+            params={"fields": "id,caption,permalink,timestamp", "limit": 10, "access_token": token},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return {"reconciled": False, "status": f"http_{resp.status_code}"}
+        items = (resp.json() or {}).get("data") or []
+        for item in items:
+            item_cap = str(item.get("caption") or "").strip().lower()
+            item_ts_raw = item.get("timestamp")
+            if published_after and isinstance(item_ts_raw, str):
+                item_dt = parse_datetime(item_ts_raw)
+                if item_dt and item_dt < (published_after - timedelta(minutes=10)):
+                    continue
+            if target_head and item_cap.startswith(target_head[:60]):
+                return {
+                    "reconciled": True,
+                    "published": True,
+                    "platform_post_id": str(item.get("id") or ""),
+                    "published_url": str(item.get("permalink") or ""),
+                    "timestamp": item_ts_raw,
+                }
+    except Exception as exc:
+        return {"reconciled": False, "status": "error", "error": sanitize_error_message(str(exc))}
+
+    return {"reconciled": False, "published": False, "status": "not_found_yet"}
+
+
+def _compose_organic_caption(post: OrganicContentPost) -> str:
+    parts = [p for p in [(post.caption or "").strip()] if p]
+    tags = " ".join(
+        h if str(h).startswith("#") else f"#{h}"
+        for h in (post.hashtags or [])
+        if str(h).strip()
+    )
+    if tags:
+        parts.append(tags)
+    return "\n\n".join(parts).strip()
+
+
+def _is_organic_live_allowed(post: OrganicContentPost) -> tuple[bool, str]:
+    ws = post.workspace
+    cfg = OrganicContentConfig.objects.filter(workspace=ws).first()
+    if not cfg or not cfg.live_publishing_enabled or not cfg.live_authorized_at:
+        return False, "Organic live publishing is disabled; owner authorization ('ENABLE LIVE ORGANIC') is required."
+    if post.is_dry_run:
+        return False, "Post is marked DRY_RUN."
+    if ws.global_pause:
+        return False, "Workspace global pause is active."
+    if getattr(settings, "DRY_RUN", True):
+        return False, "Server DRY_RUN=true blocks live publishing."
+    if not getattr(settings, "ALLOW_LIVE_PUBLISHING", False):
+        return False, "Server ALLOW_LIVE_PUBLISHING=false blocks live publishing."
+    if not getattr(settings, "ENABLE_SCHEDULED_LIVE_PUBLISHING", False):
+        return False, "Server ENABLE_SCHEDULED_LIVE_PUBLISHING=false blocks live publishing."
+    if not getattr(settings, "AUTOMATION_ENABLED", False):
+        return False, "Server AUTOMATION_ENABLED=false blocks live publishing."
+    return True, "Live organic publishing gates open."
+
+
+def _poll_container_until_ready(
+    graph_base: str,
+    creation_id: str,
+    token: str,
+    *,
+    poll_interval_seconds: float = CONTAINER_POLL_INTERVAL_SECONDS,
+    max_poll_attempts: int = CONTAINER_MAX_POLL_ATTEMPTS,
+) -> tuple[str, str]:
+    last_code = ""
+    last_detail = ""
+    for idx in range(max(1, max_poll_attempts)):
+        info = _check_meta_container_status(graph_base, creation_id, token)
+        last_code = info["status_code"]
+        last_detail = info["status"]
+        if last_code in ("FINISHED", "PUBLISHED", "ERROR", "EXPIRED"):
+            return last_code, last_detail
+        if idx < max_poll_attempts - 1 and poll_interval_seconds > 0:
+            time.sleep(poll_interval_seconds)
+    return last_code or "IN_PROGRESS", last_detail
+
+
+def publish_organic_post_to_instagram(
+    post: OrganicContentPost,
+    *,
+    dry_run_override: bool | None = None,
+    poll_interval_seconds: float = CONTAINER_POLL_INTERVAL_SECONDS,
+    max_poll_attempts: int = CONTAINER_MAX_POLL_ATTEMPTS,
+) -> dict[str, Any]:
+    """Publish or dry-run validate an independent OrganicContentPost (image, carousel, or reel).
+
+    - NEVER marks a simulated/dry-run execution as 'published'.
+    - Runs media URL accessibility, live token, and quota preflight before live container creation.
+    - Supports Meta CAROUSEL (child containers with is_carousel_item=true), JPEG feed image, and MP4 Reel.
+    """
+    if post.status == OrganicContentPost.Status.PUBLISHED and post.platform_post_id:
+        return {
+            "ok": True,
+            "already_published": True,
+            "dry_run": False,
+            "platform_post_id": post.platform_post_id,
+            "published_url": post.published_url,
+        }
+
+    live_ok, live_reason = _is_organic_live_allowed(post)
+    effective_dry_run = True if dry_run_override is True else (not live_ok if dry_run_override is None else (dry_run_override or not live_ok))
+
+    caption = _compose_organic_caption(post)
+    conn = (
+        SocialAccountConnection.objects.filter(
+            workspace=post.workspace,
+            provider=SocialAccountConnection.Provider.INSTAGRAM,
+        )
+        .order_by("-is_default", "-updated_at")
+        .first()
+    )
+    if not conn:
+        return {"ok": False, "dry_run": effective_dry_run, "error": "No Instagram account connected."}
+    if not post.quality_passed:
+        return {
+            "ok": False,
+            "dry_run": effective_dry_run,
+            "error": f"Quality gate failed: {'; '.join(post.quality_errors or ['missing validation'])}",
+        }
+
+    raw_urls = [str(u).strip() for u in (post.media_urls or []) if str(u).strip()]
+    if not raw_urls:
+        return {"ok": False, "dry_run": effective_dry_run, "error": "No rendered media URLs attached to post."}
+
+    normalized_urls = (
+        raw_urls
+        if post.content_format == OrganicContentPost.Format.REEL
+        else [normalize_instagram_image_url(u) for u in raw_urls]
+    )
+
+    if effective_dry_run:
+        url_checks = [
+            _validate_public_cloudinary_https_url(u, require_cloudinary=False)
+            for u in normalized_urls
+        ]
+        flat_errors = [err for grp in url_checks for err in grp]
+        if post.content_format == OrganicContentPost.Format.CAROUSEL and not (2 <= len(normalized_urls) <= 10):
+            flat_errors.append(f"Instagram carousel requires 2-10 slides (got {len(normalized_urls)}).")
+        diag = {
+            "mode": "dry_run",
+            "live_allowed": live_ok,
+            "live_gate_reason": live_reason,
+            "normalized_urls": normalized_urls,
+            "url_errors": flat_errors,
+            "checked_at": timezone.now().isoformat(),
+        }
+        post.diagnostics = diag
+        if not flat_errors:
+            post.status = OrganicContentPost.Status.PREVIEW if post.status == OrganicContentPost.Status.DRAFT else post.status
+        post.save(update_fields=["diagnostics", "status", "updated_at"])
+        return {
+            "ok": len(flat_errors) == 0,
+            "dry_run": True,
+            "simulated": True,
+            "published_to_meta": False,
+            "live_allowed": live_ok,
+            "live_gate_reason": live_reason,
+            "normalized_urls": normalized_urls,
+            "errors": flat_errors,
+            "caption_preview": caption[:240],
+        }
+
+    # --- LIVE PUBLISHING BOUNDARY ---
+    preflight = validate_meta_token_live(conn)
+    if not preflight.get("ok"):
+        err = preflight.get("error") or "Instagram token/quota preflight failed."
+        post.last_error = sanitize_error_message(err, max_len=400)
+        post.diagnostics = {"preflight": preflight, "recorded_at": timezone.now().isoformat()}
+        post.status = OrganicContentPost.Status.FAILED
+        post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
+        return {"ok": False, "dry_run": False, "error": post.last_error, "diagnostics": post.diagnostics}
+
+    expected_kind = "reel" if post.content_format == OrganicContentPost.Format.REEL else "image"
+    for u in normalized_urls:
+        acc = check_media_url_accessibility(u, expected_kind=expected_kind)
+        if not acc.get("ok"):
+            err = acc.get("error") or "Media URL inaccessible to Meta."
+            post.last_error = sanitize_error_message(err, max_len=400)
+            post.diagnostics = {"media_check": acc, "recorded_at": timezone.now().isoformat()}
+            post.status = OrganicContentPost.Status.FAILED
+            post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
+            return {"ok": False, "dry_run": False, "error": post.last_error, "diagnostics": post.diagnostics}
+
+    token = conn.get_access_token()
+    graph_base = _get_meta_graph_base()
+    account_base = f"{graph_base}/{conn.external_account_id}"
+    post.status = OrganicContentPost.Status.PUBLISHING
+    post.save(update_fields=["status", "updated_at"])
+
+    creation_id = (post.meta_creation_id or "").strip()
+    child_ids = list(post.meta_child_ids or [])
+
+    try:
+        if not creation_id:
+            if post.content_format == OrganicContentPost.Format.CAROUSEL:
+                if not (2 <= len(normalized_urls) <= 10):
+                    raise ValueError(f"Carousel requires 2-10 JPEG slides (got {len(normalized_urls)}).")
+                if not child_ids:
+                    for idx, slide_url in enumerate(normalized_urls):
+                        c_resp = requests.post(
+                            f"{account_base}/media",
+                            data={"image_url": slide_url, "is_carousel_item": "true", "access_token": token},
+                            timeout=45,
+                        )
+                        if c_resp.status_code >= 400:
+                            diag = parse_meta_error_response(c_resp, f"carousel_child_{idx}", access_token=token)
+                            raise MetaGraphError(f"carousel_child_{idx}", diag)
+                        cid = str((c_resp.json() or {}).get("id") or "").strip()
+                        if not cid:
+                            raise ValueError(f"Carousel child {idx} returned empty creation_id.")
+                        child_ids.append(cid)
+                    post.meta_child_ids = child_ids
+                    post.save(update_fields=["meta_child_ids", "updated_at"])
+                p_resp = requests.post(
+                    f"{account_base}/media",
+                    data={
+                        "media_type": "CAROUSEL",
+                        "children": ",".join(child_ids),
+                        "caption": caption,
+                        "access_token": token,
+                    },
+                    timeout=45,
+                )
+            elif post.content_format == OrganicContentPost.Format.REEL:
+                p_resp = requests.post(
+                    f"{account_base}/media",
+                    data={
+                        "media_type": "REELS",
+                        "video_url": normalized_urls[0],
+                        "caption": caption,
+                        "share_to_feed": "true",
+                        "access_token": token,
+                    },
+                    timeout=45,
+                )
+            else:
+                p_resp = requests.post(
+                    f"{account_base}/media",
+                    data={"image_url": normalized_urls[0], "caption": caption, "access_token": token},
+                    timeout=45,
+                )
+
+            if p_resp.status_code >= 400:
+                diag = parse_meta_error_response(p_resp, "create_container", access_token=token)
+                diag.update(classify_meta_error(diag))
+                raise MetaGraphError("create_container", diag)
+            creation_id = str((p_resp.json() or {}).get("id") or "").strip()
+            if not creation_id:
+                raise ValueError("Meta container creation returned empty creation_id.")
+            post.meta_creation_id = creation_id
+            post.meta_container_status = "CREATED"
+            post.save(update_fields=["meta_creation_id", "meta_container_status", "updated_at"])
+
+        sc, detail = _poll_container_until_ready(
+            graph_base,
+            creation_id,
+            token,
+            poll_interval_seconds=poll_interval_seconds,
+            max_poll_attempts=max_poll_attempts,
+        )
+        post.meta_container_status = sc
+        post.save(update_fields=["meta_container_status", "updated_at"])
+
+        if sc in ("ERROR", "EXPIRED"):
+            post.status = OrganicContentPost.Status.FAILED
+            post.last_error = sanitize_error_message(f"Container {creation_id} returned {sc}: {detail}", max_len=400)
+            post.save(update_fields=["status", "last_error", "updated_at"])
+            return {"ok": False, "dry_run": False, "error": post.last_error}
+
+        if sc == "PUBLISHED":
+            rec = reconcile_uncertain_meta_publish(conn, creation_id, caption, published_after=post.created_at)
+            if rec.get("published") and rec.get("platform_post_id"):
+                post.status = OrganicContentPost.Status.PUBLISHED
+                post.platform_post_id = rec["platform_post_id"]
+                post.published_url = rec.get("published_url", "")
+                post.published_at = timezone.now()
+                post.last_error = ""
+                post.save(update_fields=["status", "platform_post_id", "published_url", "published_at", "last_error", "updated_at"])
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "reconciled": True,
+                    "platform_post_id": post.platform_post_id,
+                    "published_url": post.published_url,
+                }
+            post.status = OrganicContentPost.Status.RECONCILING
+            post.save(update_fields=["status", "updated_at"])
+            return {"ok": False, "dry_run": False, "reconciling": True, "error": "Container already PUBLISHED; awaiting reconciliation."}
+
+        if sc != "FINISHED":
+            post.status = OrganicContentPost.Status.READY
+            post.last_error = f"Container still processing ({sc}); will retry automatically."
+            post.save(update_fields=["status", "last_error", "updated_at"])
+            return {"ok": False, "dry_run": False, "deferred": True, "container_status": sc, "error": post.last_error}
+
+        pub_resp = requests.post(
+            f"{account_base}/media_publish",
+            data={"creation_id": creation_id, "access_token": token},
+            timeout=45,
+        )
+        if pub_resp.status_code >= 400:
+            diag = parse_meta_error_response(pub_resp, "media_publish", access_token=token)
+            cls = classify_meta_error(diag)
+            diag.update(cls)
+            if cls["category"] == "container_not_ready":
+                post.status = OrganicContentPost.Status.READY
+                post.last_error = format_meta_diagnostic_summary(diag)
+                post.diagnostics = {"meta_error": diag}
+                post.save(update_fields=["status", "last_error", "diagnostics", "updated_at"])
+                return {"ok": False, "dry_run": False, "deferred": True, "error": post.last_error, "diagnostics": diag}
+            post.status = OrganicContentPost.Status.RECONCILING
+            post.last_error = format_meta_diagnostic_summary(diag)
+            post.diagnostics = {"meta_error": diag}
+            post.save(update_fields=["status", "last_error", "diagnostics", "updated_at"])
+            return {"ok": False, "dry_run": False, "reconciling": True, "error": post.last_error, "diagnostics": diag}
+
+        platform_post_id = str((pub_resp.json() or {}).get("id") or "").strip()
+        if not platform_post_id:
+            post.status = OrganicContentPost.Status.RECONCILING
+            post.last_error = "Meta media_publish returned empty post id."
+            post.save(update_fields=["status", "last_error", "updated_at"])
+            return {"ok": False, "dry_run": False, "reconciling": True, "error": post.last_error}
+
+        permalink = ""
+        try:
+            meta_resp = requests.get(
+                f"{graph_base}/{platform_post_id}",
+                params={"fields": "permalink", "access_token": token},
+                timeout=20,
+            )
+            if meta_resp.status_code == 200:
+                permalink = str((meta_resp.json() or {}).get("permalink") or "").strip()
+        except Exception:
+            permalink = ""
+
+        post.status = OrganicContentPost.Status.PUBLISHED
+        post.is_dry_run = False
+        post.platform_post_id = platform_post_id
+        post.published_url = permalink
+        post.published_at = timezone.now()
+        post.last_error = ""
+        post.diagnostics = {"creation_id": creation_id, "container_status": sc, "published_at": post.published_at.isoformat()}
+        post.save(
+            update_fields=[
+                "status",
+                "is_dry_run",
+                "platform_post_id",
+                "published_url",
+                "published_at",
+                "last_error",
+                "diagnostics",
+                "updated_at",
+            ]
+        )
+        return {
+            "ok": True,
+            "dry_run": False,
+            "platform_post_id": platform_post_id,
+            "published_url": permalink,
+        }
+    except Exception as exc:
+        safe = sanitize_error_message(str(exc), max_len=400)
+        post.status = OrganicContentPost.Status.FAILED
+        post.retry_count = int(post.retry_count or 0) + 1
+        post.last_error = safe
+        if isinstance(exc, MetaGraphError):
+            post.diagnostics = {"meta_error": exc.diagnostics}
+        post.save(update_fields=["status", "retry_count", "last_error", "diagnostics", "updated_at"])
+        return {"ok": False, "dry_run": False, "error": safe}
+
+
+def fetch_organic_post_insights(post: OrganicContentPost, *, timeout: int = 20) -> dict[str, Any]:
+    """Fetch real Instagram insights for a published OrganicContentPost. Returns None fields if unavailable."""
+    if not post.platform_post_id or post.is_dry_run:
+        return {"ok": False, "error": "Post is not live-published."}
+    conn = (
+        SocialAccountConnection.objects.filter(
+            workspace=post.workspace,
+            provider=SocialAccountConnection.Provider.INSTAGRAM,
+        )
+        .order_by("-is_default", "-updated_at")
+        .first()
+    )
+    if not conn:
+        return {"ok": False, "error": "No Instagram account connected."}
+    token = conn.get_access_token()
+    if not token:
+        return {"ok": False, "error": "Missing access token."}
+
+    graph_base = _get_meta_graph_base()
+    metrics: dict[str, int | None] = {
+        "impressions": None,
+        "reach": None,
+        "likes": None,
+        "comments": None,
+        "saves": None,
+        "shares": None,
+    }
+    try:
+        m_resp = requests.get(
+            f"{graph_base}/{post.platform_post_id}",
+            params={"fields": "like_count,comments_count", "access_token": token},
+            timeout=timeout,
+        )
+        if m_resp.status_code == 200:
+            body = m_resp.json() or {}
+            if isinstance(body.get("like_count"), int):
+                metrics["likes"] = body["like_count"]
+            if isinstance(body.get("comments_count"), int):
+                metrics["comments"] = body["comments_count"]
+
+        i_resp = requests.get(
+            f"{graph_base}/{post.platform_post_id}/insights",
+            params={"metric": "reach,saved,shares,views", "access_token": token},
+            timeout=timeout,
+        )
+        if i_resp.status_code == 200:
+            for entry in (i_resp.json() or {}).get("data") or []:
+                name = str(entry.get("name") or "")
+                vals = entry.get("values") or []
+                v = vals[0].get("value") if vals and isinstance(vals[0], dict) else None
+                if not isinstance(v, int):
+                    continue
+                if name == "reach":
+                    metrics["reach"] = v
+                elif name == "saved":
+                    metrics["saves"] = v
+                elif name == "shares":
+                    metrics["shares"] = v
+                elif name == "views":
+                    metrics["impressions"] = v
+    except Exception as exc:
+        return {"ok": False, "error": sanitize_error_message(str(exc))}
+
+    for field, val in metrics.items():
+        if val is not None:
+            setattr(post, field, val)
+    post.metrics_updated_at = timezone.now()
+    post.save(update_fields=["impressions", "reach", "likes", "comments", "saves", "shares", "metrics_updated_at", "updated_at"])
+    return {"ok": True, "metrics": metrics, "updated_at": post.metrics_updated_at.isoformat()}
+

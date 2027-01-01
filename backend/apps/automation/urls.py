@@ -21,6 +21,19 @@ from .views import (
     WorkerTickView,
 )
 
+from .organic_views import (
+    OrganicAnalyticsView,
+    OrganicConfigureView,
+    OrganicGenerateView,
+    OrganicPostDetailView,
+    OrganicPostDryRunView,
+    OrganicPostRetryView,
+    OrganicPostSkipView,
+    OrganicQueueView,
+    OrganicRunCycleView,
+    OrganicStatusView,
+)
+
 router = DefaultRouter()
 router.register("slots", PublishingSlotViewSet, basename="publishing-slot")
 router.register("jobs", AutomationJobViewSet, basename="automation-job")
@@ -33,6 +46,16 @@ urlpatterns = [
     path("autopilot-v6/configure/", AutopilotV6ConfigureView.as_view(), name="autopilot-v6-configure"),
     path("autopilot-v6/authorize-live/", AutopilotV6AuthorizeLiveView.as_view(), name="autopilot-v6-authorize-live"),
     path("autopilot-v6/run-cycle/", AutopilotV6RunCycleView.as_view(), name="autopilot-v6-run-cycle"),
+    path("organic/status/", OrganicStatusView.as_view(), name="organic-status"),
+    path("organic/configure/", OrganicConfigureView.as_view(), name="organic-configure"),
+    path("organic/generate/", OrganicGenerateView.as_view(), name="organic-generate"),
+    path("organic/run-cycle/", OrganicRunCycleView.as_view(), name="organic-run-cycle"),
+    path("organic/queue/", OrganicQueueView.as_view(), name="organic-queue"),
+    path("organic/analytics/", OrganicAnalyticsView.as_view(), name="organic-analytics"),
+    path("organic/posts/<str:post_id>/preview/", OrganicPostDetailView.as_view(), name="organic-post-preview"),
+    path("organic/posts/<str:post_id>/dry-run/", OrganicPostDryRunView.as_view(), name="organic-post-dry-run"),
+    path("organic/posts/<str:post_id>/retry/", OrganicPostRetryView.as_view(), name="organic-post-retry"),
+    path("organic/posts/<str:post_id>/skip/", OrganicPostSkipView.as_view(), name="organic-post-skip"),
     path("campaign/", DailyCampaignStatusView.as_view(), name="daily-campaign-status"),
     path("campaign/prepare/", RunDailyPreparationView.as_view(), name="daily-campaign-prepare"),
     path("campaign/daily-report/", SendDailyReportView.as_view(), name="daily-campaign-report"),
