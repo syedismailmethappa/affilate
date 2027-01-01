@@ -11,7 +11,7 @@ import requests
 from django.test import override_settings
 from rest_framework.test import APIClient
 
-from apps.accounts.models import User, Workspace, WorkspaceMember
+from apps.accounts.models import BrandKit, User, Workspace, WorkspaceMember
 from apps.automation.free_tier import check_connector_operation_free_mode
 from apps.commerce.connectors.cuelinks import (
     CUELINKS_API_V3_BASE,
@@ -42,12 +42,23 @@ class _MockResp:
 
 
 def _make_workspace_with_owner(slug: str = "alpha"):
-    user = User.objects.create_user(email=f"owner-{slug}@example.com", password="StrongPassword!123")
-    ws = Workspace.objects.create(name=f"Workspace {slug}", slug=f"ws-{slug}")
-    WorkspaceMember.objects.create(workspace=ws, user=user, role=WorkspaceMember.Role.OWNER)
+    owner = User.objects.create_user(email=f"owner-{slug}@example.com", password="StrongPassword!123")
+    ws = Workspace.objects.create(
+        name=f"Workspace {slug}",
+        slug=f"ws-{slug}",
+        owner=owner,
+        global_pause=False,
+    )
+    WorkspaceMember.objects.create(
+        workspace=ws,
+        user=owner,
+        role=WorkspaceMember.Role.OWNER,
+        is_active=True,
+    )
+    BrandKit.objects.create(workspace=ws, store_name=f"Workspace {slug}")
     client = APIClient()
-    client.force_authenticate(user=user)
-    return user, ws, client
+    client.force_authenticate(user=owner)
+    return owner, ws, client
 
 
 def test_cuelinks_config_missing_token_and_no_hardcoded_tag():
@@ -347,7 +358,7 @@ def test_telegram_bare_merchant_link_intake_honest_pending_enrichment_and_no_dup
     NotificationChannel.objects.create(
         workspace=ws,
         channel_type=NotificationChannel.ChannelType.TELEGRAM,
-        destination_ref="999888777",
+        destination_id="999888777",
         is_enabled=True,
     )
     cl_net = AffiliateNetwork.objects.create(slug="cuelinks", name="Cuelinks", supports_api=True)
