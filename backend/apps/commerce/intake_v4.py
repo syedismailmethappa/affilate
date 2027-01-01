@@ -3887,4 +3887,60 @@ def handle_telegram_v4_command(
             ),
         }
 
+    if cmd == "/notifications_off":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        from apps.automation.organic_service import set_organic_notifications_enabled
+
+        res = set_organic_notifications_enabled(workspace, False, actor=actor_user)
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "notifications_enabled": False,
+            "reply": (
+                "Organic Content Telegram notifications MUTED.\n"
+                "Planning, rendering, and scheduling continue automatically.\n"
+                "Use /notifications_on to resume or /notifications_summary to inspect counts."
+            ),
+        }
+
+    if cmd == "/notifications_on":
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        from apps.automation.organic_service import set_organic_notifications_enabled
+
+        res = set_organic_notifications_enabled(workspace, True, actor=actor_user)
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "notifications_enabled": True,
+            "reply": (
+                "Organic Content Telegram notifications ENABLED.\n"
+                "Deduplicated alerts will be sent once per event (planning, render start, combined preview, failure, publish)."
+            ),
+        }
+
+    if cmd == "/notifications_summary":
+        from apps.automation.organic_service import get_organic_notification_summary
+
+        summary = get_organic_notification_summary(workspace)
+        state = "ON" if summary["notifications_enabled"] else "OFF (MUTED)"
+        by_ev = summary.get("by_event") or {}
+        ev_lines = [f"- {k}: {v}" for k, v in sorted(by_ev.items())] or ["- none recorded yet"]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "summary": summary,
+            "reply": (
+                f"Organic Notifications Summary ({summary['date_ist']} IST)\n"
+                f"Alerts: {state}\n"
+                f"Today: delivered={summary['today_delivered']}, suppressed={summary['today_suppressed']}\n"
+                f"Total: delivered={summary['total_delivered']}, suppressed={summary['total_suppressed']}\n"
+                "Delivered by event:\n" + "\n".join(ev_lines)
+            ),
+        }
+
     return {"handled": False, "ok": False, "reply": ""}

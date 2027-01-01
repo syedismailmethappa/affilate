@@ -665,3 +665,237 @@ def test_secret_sanitizing_log_filter_redacts_tokens():
     assert "[REDACTED]" in rec.msg
 
 
+@pytest.mark.django_db
+@override_settings(
+    DRY_RUN=True,
+    ALLOW_LIVE_PUBLISHING=False,
+    ENABLE_SCHEDULED_LIVE_PUBLISHING=False,
+    AUTOMATION_ENABLED=False,
+)
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_twenty_consecutive_scheduler_ticks_send_only_one_combined_preview_per_post(mock_tg):
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.analytics.models import Notification
+    from apps.automation.models import OrganicNotificationDelivery
+    from apps.automation.organic_service import run_organic_autopilot_tick
+
+    ws, owner = _make_workspace_with_owner("org-20ticks", chat_id="888777666")
+    _make_ig_connection(ws)
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+
+    # Pre-plan today's slots so planning notifications are isolated from our two READY posts
+    ensure_daily_organic_plan(ws, target_date_ist=timezone.now().date(), enqueue_render=False)
+    mock_tg.reset_mock()
+
+    reel = generate_organic_post(
+        ws,
+        content_format="reel",
+        language="ta",
+        scheduled_for=timezone.now() - timedelta(minutes=10),
+        enqueue_render=False,
+    )["post"]
+    reel.status = OrganicContentPost.Status.READY
+    reel.media_urls = ["https://res.cloudinary.com/demo/video/upload/v1/reel_ta.mp4"]
+    reel.save(update_fields=["status", "media_urls"])
+
+    carousel = generate_organic_post(
+        ws,
+        content_format="carousel",
+        language="en",
+        scheduled_for=timezone.now() - timedelta(minutes=5),
+        enqueue_render=False,
+    )["post"]
+    carousel.status = OrganicContentPost.Status.READY
+    carousel.media_urls = [
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/c1.jpg",
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/c2.jpg",
+    ]
+    carousel.save(update_fields=["status", "media_urls"])
+
+    for _ in range(20):
+        run_organic_autopilot_tick(workspace_id=str(ws.id))
+
+    # Exactly 1 combined preview Telegram notification per post (not 20, not 2x per post)
+    preview_deliveries = OrganicNotificationDelivery.objects.filter(
+        workspace=ws,
+        event_type="render_completed_preview",
+        delivered_telegram=True,
+        suppressed=False,
+    )
+    assert preview_deliveries.count() == 2
+    assert set(preview_deliveries.values_list("organic_post_id", flat=True)) == {reel.id, carousel.id}
+
+    # No separate legacy "Ready (DRY_RUN)" spam alerts were sent
+    assert not Notification.objects.filter(workspace=ws, title__contains="Ready (DRY_RUN)").exists()
+
+    # Diagnostics notification markers survived all 20 publish_organic_post_to_instagram dry-run saves
+    reel.refresh_from_db()
+    carousel.refresh_from_db()
+    assert reel.diagnostics.get("mode") == "dry_run"
+    assert reel.diagnostics.get("notifications", {}).get("render_completed_preview")
+    assert carousel.diagnostics.get("mode") == "dry_run"
+    assert carousel.diagnostics.get("notifications", {}).get("render_completed_preview")
+
+    # Confirm Telegram mock received only 1 preview message per post across all 20 ticks
+    sent_bodies = [call.args[1] for call in mock_tg.call_args_list]
+    assert sum(1 for b in sent_bodies if "reel_ta.mp4" in b) == 1
+    assert sum(1 for b in sent_bodies if "c1.jpg" in b) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_concurrent_notification_claims_and_legacy_suppression(mock_tg):
+    from concurrent.futures import ThreadPoolExecutor
+    from django.db import IntegrityError, OperationalError, close_old_connections, connection, transaction
+    from apps.analytics.models import Notification
+    from apps.automation.models import OrganicNotificationDelivery
+    from apps.automation.organic_service import _send_combined_preview_notification
+
+    ws, _ = _make_workspace_with_owner("org-concurrent", chat_id="101010101")
+    post_new = generate_organic_post(ws, content_format="reel", language="en", enqueue_render=False)["post"]
+    post_new.status = OrganicContentPost.Status.READY
+    post_new.media_urls = ["https://res.cloudinary.com/demo/video/upload/v1/new_reel.mp4"]
+    post_new.save(update_fields=["status", "media_urls"])
+
+    # Simulate concurrent workers attempting to emit the exact same notification
+    def _attempt(_):
+        close_old_connections()
+        try:
+            return _send_combined_preview_notification(ws, post_new)
+        except OperationalError:
+            return {"claimed": False, "delivered": False, "suppressed": True, "reason": "db_locked"}
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_attempt, range(6)))
+
+    delivered_count = sum(1 for r in results if r.get("delivered"))
+    assert delivered_count == 1
+    assert mock_tg.call_count == 1
+    assert OrganicNotificationDelivery.objects.filter(organic_post=post_new, event_type="render_completed_preview").count() == 1
+
+    # Unique DB constraint strictly blocks duplicate dedupe_key rows
+    existing = OrganicNotificationDelivery.objects.get(organic_post=post_new, event_type="render_completed_preview")
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            OrganicNotificationDelivery.objects.create(
+                workspace=ws,
+                organic_post=post_new,
+                event_type="render_completed_preview",
+                dedupe_key=existing.dedupe_key,
+                title="Duplicate test",
+            )
+
+    # Pre-existing legacy Notification row suppresses replay on deploy without calling Telegram
+    mock_tg.reset_mock()
+    post_legacy = generate_organic_post(ws, content_format="reel", language="ta", enqueue_render=False)["post"]
+    post_legacy.status = OrganicContentPost.Status.READY
+    post_legacy.media_urls = ["https://res.cloudinary.com/demo/video/upload/v1/old_reel.mp4"]
+    post_legacy.save(update_fields=["status", "media_urls"])
+    Notification.objects.create(
+        workspace=ws,
+        event_type="organic.autopilot",
+        severity="success",
+        title="Organic Reel Render Completed",
+        message=f"{post_legacy.topic_title} (TA)\nPreview: https://res.cloudinary.com/demo/video/upload/v1/old_reel.mp4",
+        delivered_telegram=True,
+    )
+
+    suppressed_res = _send_combined_preview_notification(ws, post_legacy)
+    assert suppressed_res["suppressed"] is True
+    assert suppressed_res["delivered"] is False
+    assert suppressed_res["reason"] == "legacy_already_delivered"
+    assert mock_tg.call_count == 0
+    ledger_legacy = OrganicNotificationDelivery.objects.get(organic_post=post_legacy, event_type="render_completed_preview")
+    assert ledger_legacy.suppressed is True
+    assert ledger_legacy.delivered_telegram is True
+
+    # Re-rendering post_legacy with a brand-new media URL creates a new generation and sends once
+    post_legacy.media_urls = ["https://res.cloudinary.com/demo/video/upload/v2/old_reel_rerendered.mp4"]
+    post_legacy.save(update_fields=["media_urls"])
+    rerender_res = _send_combined_preview_notification(ws, post_legacy)
+    assert rerender_res["delivered"] is True
+    assert mock_tg.call_count == 1
+
+
+@pytest.mark.django_db
+@patch("apps.automation.organic_service.send_workspace_telegram_message", return_value=True)
+def test_telegram_notification_commands_and_mute_keeps_automation_running(mock_tg):
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.automation.models import OrganicNotificationDelivery
+    from apps.automation.organic_service import run_organic_autopilot_tick
+
+    ws, owner = _make_workspace_with_owner("org-tg-notif", chat_id="515151515")
+    viewer = User.objects.create_user(email="viewer-notif@example.com", password="pw")
+    WorkspaceMember.objects.create(workspace=ws, user=viewer, role=WorkspaceMember.Role.VIEWER, is_active=True)
+    configure_organic_mode(ws, {"enabled": True, "live_publishing_enabled": False}, actor_user=owner, actor_role="owner")
+
+    # Viewer cannot mute or unmute organic notifications
+    denied = handle_telegram_v4_command("515151515", "/notifications_off", actor_user=viewer)
+    assert denied["ok"] is False and "Insufficient role" in denied["reply"]
+
+    # Owner mutes organic notifications
+    r_off = handle_telegram_v4_command("515151515", "/notifications_off", actor_user=owner)
+    assert r_off["ok"] is True and r_off["notifications_enabled"] is False
+
+    # Planning and autopilot tick still run normally while Telegram alerts remain muted
+    post = generate_organic_post(
+        ws,
+        content_format="carousel",
+        language="en",
+        scheduled_for=timezone.now() - timedelta(minutes=2),
+        enqueue_render=False,
+    )["post"]
+    post.status = OrganicContentPost.Status.READY
+    post.media_urls = [
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/m1.jpg",
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/m2.jpg",
+    ]
+    post.save(update_fields=["status", "media_urls"])
+
+    run_organic_autopilot_tick(workspace_id=str(ws.id))
+    assert mock_tg.call_count == 0
+    assert OrganicNotificationDelivery.objects.filter(workspace=ws, suppressed=True).exists()
+
+    # Summary reports real counts and muted state (accessible to viewer+)
+    r_sum_off = handle_telegram_v4_command("515151515", "/notifications_summary", actor_user=viewer)
+    assert r_sum_off["ok"] is True
+    assert "OFF (MUTED)" in r_sum_off["reply"]
+    assert r_sum_off["summary"]["total_suppressed"] >= 1
+
+    # Owner re-enables notifications
+    r_on = handle_telegram_v4_command("515151515", "/notifications_on", actor_user=owner)
+    assert r_on["ok"] is True and r_on["notifications_enabled"] is True
+
+    r_sum_on = handle_telegram_v4_command("515151515", "/notifications_summary", actor_user=owner)
+    assert r_sum_on["ok"] is True and "Alerts: ON" in r_sum_on["reply"]
+
+
+@pytest.mark.django_db
+def test_publish_organic_post_preserves_existing_notification_markers_even_with_stale_instance():
+    ws, _ = _make_workspace_with_owner("org-stale-diag", chat_id="303030303")
+    _make_ig_connection(ws)
+    post = generate_organic_post(ws, content_format="carousel", language="en", enqueue_render=False)["post"]
+    post.status = OrganicContentPost.Status.READY
+    post.media_urls = [
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/s1.jpg",
+        "https://res.cloudinary.com/demo/image/upload/f_jpg,q_90/s2.jpg",
+    ]
+    post.diagnostics = {}
+    post.save(update_fields=["status", "media_urls", "diagnostics"])
+
+    # Simulate another worker recording a notification marker in DB while caller holds stale `post`
+    stale_post = OrganicContentPost.objects.get(pk=post.pk)
+    OrganicContentPost.objects.filter(pk=post.pk).update(
+        diagnostics={"notifications": {"render_completed_preview": "2027-01-01T00:00:00+00:00"}}
+    )
+
+    res = publish_organic_post_to_instagram(stale_post, dry_run_override=True)
+    assert res["ok"] is True and res["dry_run"] is True
+
+    post.refresh_from_db()
+    assert post.diagnostics.get("mode") == "dry_run"
+    assert post.diagnostics.get("notifications", {}).get("render_completed_preview") == "2027-01-01T00:00:00+00:00"

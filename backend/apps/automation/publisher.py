@@ -2344,6 +2344,41 @@ def _is_organic_live_allowed(post: OrganicContentPost) -> tuple[bool, str]:
     return True, "Live organic publishing gates open."
 
 
+def _merge_organic_diagnostics(post: OrganicContentPost, updates: dict[str, Any]) -> dict[str, Any]:
+    """Safely merge diagnostics updates into post.diagnostics without wiping notification markers.
+
+    Reads the latest diagnostics JSON from the DB when the post is saved so a stale in-memory
+    instance can never erase previously recorded ``diagnostics['notifications']`` entries.
+    """
+    local_diag = dict(post.diagnostics) if isinstance(post.diagnostics, dict) else {}
+    latest_db_diag: dict[str, Any] = {}
+    if getattr(post, "pk", None):
+        raw_db = (
+            OrganicContentPost.objects.filter(pk=post.pk)
+            .values_list("diagnostics", flat=True)
+            .first()
+        )
+        if isinstance(raw_db, dict):
+            latest_db_diag = dict(raw_db)
+
+    merged: dict[str, Any] = {**latest_db_diag, **local_diag}
+    merged_notifications: dict[str, Any] = {}
+    for src in (latest_db_diag, local_diag, updates):
+        if isinstance(src, dict) and isinstance(src.get("notifications"), dict):
+            merged_notifications.update(src["notifications"])
+
+    for k, v in (updates or {}).items():
+        if k == "notifications":
+            continue
+        merged[k] = v
+
+    if merged_notifications:
+        merged["notifications"] = merged_notifications
+
+    post.diagnostics = merged
+    return merged
+
+
 def _poll_container_until_ready(
     graph_base: str,
     creation_id: str,
@@ -2434,7 +2469,7 @@ def publish_organic_post_to_instagram(
             "url_errors": flat_errors,
             "checked_at": timezone.now().isoformat(),
         }
-        post.diagnostics = diag
+        _merge_organic_diagnostics(post, diag)
         if not flat_errors:
             post.status = OrganicContentPost.Status.PREVIEW if post.status == OrganicContentPost.Status.DRAFT else post.status
         post.save(update_fields=["diagnostics", "status", "updated_at"])
@@ -2455,7 +2490,7 @@ def publish_organic_post_to_instagram(
     if not preflight.get("ok"):
         err = preflight.get("error") or "Instagram token/quota preflight failed."
         post.last_error = sanitize_error_message(err, max_length=400)
-        post.diagnostics = {"preflight": preflight, "recorded_at": timezone.now().isoformat()}
+        _merge_organic_diagnostics(post, {"preflight": preflight, "recorded_at": timezone.now().isoformat()})
         post.status = OrganicContentPost.Status.FAILED
         post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
         return {"ok": False, "dry_run": False, "error": post.last_error, "diagnostics": post.diagnostics}
@@ -2466,7 +2501,7 @@ def publish_organic_post_to_instagram(
         if not acc.get("ok"):
             err = acc.get("error") or "Media URL inaccessible to Meta."
             post.last_error = sanitize_error_message(err, max_length=400)
-            post.diagnostics = {"media_check": acc, "recorded_at": timezone.now().isoformat()}
+            _merge_organic_diagnostics(post, {"media_check": acc, "recorded_at": timezone.now().isoformat()})
             post.status = OrganicContentPost.Status.FAILED
             post.save(update_fields=["last_error", "diagnostics", "status", "updated_at"])
             return {"ok": False, "dry_run": False, "error": post.last_error, "diagnostics": post.diagnostics}
@@ -2595,12 +2630,12 @@ def publish_organic_post_to_instagram(
             if cls["category"] == "container_not_ready":
                 post.status = OrganicContentPost.Status.READY
                 post.last_error = format_meta_diagnostic_summary(diag)
-                post.diagnostics = {"meta_error": diag}
+                _merge_organic_diagnostics(post, {"meta_error": diag})
                 post.save(update_fields=["status", "last_error", "diagnostics", "updated_at"])
                 return {"ok": False, "dry_run": False, "deferred": True, "error": post.last_error, "diagnostics": diag}
             post.status = OrganicContentPost.Status.RECONCILING
             post.last_error = format_meta_diagnostic_summary(diag)
-            post.diagnostics = {"meta_error": diag}
+            _merge_organic_diagnostics(post, {"meta_error": diag})
             post.save(update_fields=["status", "last_error", "diagnostics", "updated_at"])
             return {"ok": False, "dry_run": False, "reconciling": True, "error": post.last_error, "diagnostics": diag}
 
@@ -2629,7 +2664,10 @@ def publish_organic_post_to_instagram(
         post.published_url = permalink
         post.published_at = timezone.now()
         post.last_error = ""
-        post.diagnostics = {"creation_id": creation_id, "container_status": sc, "published_at": post.published_at.isoformat()}
+        _merge_organic_diagnostics(
+            post,
+            {"creation_id": creation_id, "container_status": sc, "published_at": post.published_at.isoformat()},
+        )
         post.save(
             update_fields=[
                 "status",
@@ -2654,7 +2692,7 @@ def publish_organic_post_to_instagram(
         post.retry_count = int(post.retry_count or 0) + 1
         post.last_error = safe
         if isinstance(exc, MetaGraphError):
-            post.diagnostics = {"meta_error": exc.diagnostics}
+            _merge_organic_diagnostics(post, {"meta_error": exc.diagnostics})
         post.save(update_fields=["status", "retry_count", "last_error", "diagnostics", "updated_at"])
         return {"ok": False, "dry_run": False, "error": safe}
 

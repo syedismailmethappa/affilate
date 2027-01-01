@@ -272,3 +272,35 @@ class OrganicContentPost(TimeStampedUUIDModel):
     def __str__(self) -> str:
         return f"OrganicContentPost({str(self.id)[:8]}, {self.content_format}, {self.status})"
 
+
+class OrganicNotificationDelivery(TimeStampedUUIDModel):
+    """Persistent atomic deduplication ledger for Organic Content Telegram notifications."""
+
+    workspace = models.ForeignKey(
+        Workspace, on_delete=models.CASCADE, related_name="organic_notification_deliveries"
+    )
+    organic_post = models.ForeignKey(
+        OrganicContentPost,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="notification_deliveries",
+    )
+    event_type = models.CharField(max_length=48, db_index=True)
+    render_generation = models.CharField(max_length=80, blank=True, default="")
+    dedupe_key = models.CharField(max_length=200, unique=True)
+    title = models.CharField(max_length=180)
+    delivered_telegram = models.BooleanField(default=False)
+    suppressed = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["workspace", "event_type", "created_at"]),
+            models.Index(fields=["organic_post", "event_type"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"OrganicNotificationDelivery({self.event_type}, {self.dedupe_key[:40]})"
+
+

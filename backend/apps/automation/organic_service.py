@@ -7,21 +7,24 @@ owner-only live authorization, safe retries, Telegram notifications, and real an
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import hashlib
 import logging
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from apps.accounts.models import AuditLog, Workspace
+from apps.accounts.models import AuditLog, BrandKit, Workspace
 from apps.analytics.models import Notification
 from apps.analytics.services import send_workspace_telegram_message
 from .models import (
     AutomationJob,
     OrganicContentConfig,
     OrganicContentPost,
+    OrganicNotificationDelivery,
     _default_organic_schedule_slots,
 )
 from .organic_planner import (
@@ -189,19 +192,292 @@ def configure_organic_mode(
     return {"ok": True, "config": serialize_organic_config(cfg)}
 
 
+ORGANIC_NOTIFICATIONS_PREF_KEY = "organic_notifications_enabled"
+
+
+def get_organic_notifications_enabled(workspace: Workspace) -> bool:
+    """Return whether Organic Telegram notifications are enabled (default True)."""
+    brand = BrandKit.objects.filter(workspace=workspace).first()
+    if brand and isinstance(brand.social_links, dict):
+        if ORGANIC_NOTIFICATIONS_PREF_KEY in brand.social_links:
+            return bool(brand.social_links[ORGANIC_NOTIFICATIONS_PREF_KEY])
+    return True
+
+
+def set_organic_notifications_enabled(
+    workspace: Workspace,
+    enabled: bool,
+    *,
+    actor=None,
+) -> dict[str, Any]:
+    """Toggle only Organic Content Mode Telegram alerts without affecting automation or Affiliate alerts."""
+    brand, _ = BrandKit.objects.get_or_create(
+        workspace=workspace,
+        defaults={
+            "store_name": workspace.name or "ISMAA",
+            "social_links": {},
+        },
+    )
+    links = dict(brand.social_links) if isinstance(brand.social_links, dict) else {}
+    links[ORGANIC_NOTIFICATIONS_PREF_KEY] = bool(enabled)
+    brand.social_links = links
+    brand.save(update_fields=["social_links", "updated_at"])
+    AuditLog.objects.create(
+        workspace=workspace,
+        actor=actor if actor is not None and getattr(actor, "is_authenticated", False) else None,
+        action="automation.organic.notifications_toggled",
+        resource_type="BrandKit",
+        resource_id=str(brand.id),
+        summary=f"Organic Telegram notifications set to {'ON' if enabled else 'OFF'}",
+        metadata={ORGANIC_NOTIFICATIONS_PREF_KEY: bool(enabled)},
+    )
+    return {"ok": True, "notifications_enabled": bool(enabled)}
+
+
+def get_organic_notification_summary(workspace: Workspace) -> dict[str, Any]:
+    """Return real DB-backed counts of Organic Telegram notifications and current mute state."""
+    now_ist = _get_ist_now()
+    day_start = datetime.combine(now_ist.date(), time(0, 0), tzinfo=IST)
+    qs = OrganicNotificationDelivery.objects.filter(workspace=workspace)
+    today_qs = qs.filter(created_at__gte=day_start)
+    by_event: dict[str, int] = {}
+    for ev in qs.filter(delivered_telegram=True, suppressed=False).values_list("event_type", flat=True):
+        by_event[ev] = by_event.get(ev, 0) + 1
+    return {
+        "notifications_enabled": get_organic_notifications_enabled(workspace),
+        "total_recorded": qs.count(),
+        "total_delivered": qs.filter(delivered_telegram=True, suppressed=False).count(),
+        "total_suppressed": qs.filter(suppressed=True).count(),
+        "today_delivered": today_qs.filter(delivered_telegram=True, suppressed=False).count(),
+        "today_suppressed": today_qs.filter(suppressed=True).count(),
+        "by_event": by_event,
+        "date_ist": now_ist.date().isoformat(),
+    }
+
+
+def _organic_render_generation(post: OrganicContentPost) -> str:
+    """Stable identifier for the current rendered media generation of an organic post."""
+    urls = [str(u).strip() for u in (post.media_urls or []) if str(u).strip()]
+    if not urls:
+        return f"retry-{int(post.retry_count or 0)}"
+    digest = hashlib.sha256("|".join(urls).encode("utf-8")).hexdigest()[:16]
+    return f"media-{digest}"
+
+
 def _mark_organic_notification_sent(post: OrganicContentPost, key: str) -> None:
-    diag = dict(post.diagnostics) if isinstance(post.diagnostics, dict) else {}
-    notified = dict(diag.get("notifications") or {})
-    notified[key] = timezone.now().isoformat()
-    diag["notifications"] = notified
-    post.diagnostics = diag
-    post.save(update_fields=["diagnostics", "updated_at"])
+    """Persist a notification marker into diagnostics['notifications'] without clobbering sibling keys."""
+    if not getattr(post, "pk", None):
+        return
+    ts = timezone.now().isoformat()
+    with transaction.atomic():
+        locked = (
+            OrganicContentPost.objects.select_for_update()
+            .filter(pk=post.pk)
+            .first()
+        )
+        if not locked:
+            return
+        diag = dict(locked.diagnostics) if isinstance(locked.diagnostics, dict) else {}
+        notified = dict(diag.get("notifications") or {})
+        notified[key] = ts
+        diag["notifications"] = notified
+        locked.diagnostics = diag
+        locked.save(update_fields=["diagnostics", "updated_at"])
+        post.diagnostics = diag
 
 
 def _was_organic_notification_sent(post: OrganicContentPost, key: str) -> bool:
     diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
     notified = diag.get("notifications") if isinstance(diag.get("notifications"), dict) else {}
-    return bool(notified.get(key))
+    if notified.get(key):
+        return True
+    if getattr(post, "pk", None):
+        raw_db = (
+            OrganicContentPost.objects.filter(pk=post.pk)
+            .values_list("diagnostics", flat=True)
+            .first()
+        )
+        if isinstance(raw_db, dict) and isinstance(raw_db.get("notifications"), dict):
+            return bool(raw_db["notifications"].get(key))
+    return False
+
+
+def _has_legacy_organic_notification(
+    workspace: Workspace,
+    *,
+    organic_post: OrganicContentPost | None = None,
+    legacy_diag_keys: tuple[str, ...] = (),
+    legacy_title_markers: tuple[str, ...] = (),
+    legacy_exact_title: str = "",
+) -> bool:
+    """Detect already-delivered pre-ledger notifications so deployment never replays old messages."""
+    if organic_post is not None and legacy_diag_keys:
+        diag = organic_post.diagnostics if isinstance(organic_post.diagnostics, dict) else {}
+        db_diag: dict[str, Any] = {}
+        if getattr(organic_post, "pk", None):
+            raw_db = (
+                OrganicContentPost.objects.filter(pk=organic_post.pk)
+                .values_list("diagnostics", flat=True)
+                .first()
+            )
+            if isinstance(raw_db, dict):
+                db_diag = raw_db
+        notified = {
+            **(db_diag.get("notifications") if isinstance(db_diag.get("notifications"), dict) else {}),
+            **(diag.get("notifications") if isinstance(diag.get("notifications"), dict) else {}),
+        }
+        if any(notified.get(k) for k in legacy_diag_keys):
+            return True
+
+    if legacy_exact_title:
+        return Notification.objects.filter(
+            workspace=workspace,
+            event_type="organic.autopilot",
+            delivered_telegram=True,
+            title=legacy_exact_title[:180],
+        ).exists()
+
+    if organic_post is not None and legacy_title_markers:
+        qs = Notification.objects.filter(
+            workspace=workspace,
+            event_type="organic.autopilot",
+            delivered_telegram=True,
+        )
+        title_snippet = (organic_post.topic_title or "").strip()[:80]
+        first_media = str((organic_post.media_urls or [""])[0]).strip()
+        short_id = str(organic_post.id)[:8]
+        for notif in qs.order_by("-created_at")[:200]:
+            if not any(marker in (notif.title or "") for marker in legacy_title_markers):
+                continue
+            msg = notif.message or ""
+            if (
+                (title_snippet and title_snippet in msg)
+                or (first_media and first_media in msg)
+                or (short_id and short_id in msg)
+            ):
+                return True
+    return False
+
+
+def _send_organic_notification_once(
+    workspace: Workspace,
+    *,
+    event_type: str,
+    dedupe_key: str,
+    title: str,
+    message: str,
+    severity: str = "info",
+    organic_post: OrganicContentPost | None = None,
+    render_generation: str = "",
+    legacy_diag_keys: tuple[str, ...] = (),
+    legacy_title_markers: tuple[str, ...] = (),
+    legacy_exact_title: str = "",
+) -> dict[str, Any]:
+    """Atomically claim a notification slot and send Telegram at most once across workers & restarts."""
+    safe_event = str(event_type or "generic")[:48]
+    safe_gen = str(render_generation or "")[:80]
+    safe_key = str(dedupe_key)[:200]
+    safe_title = str(title)[:180]
+
+    # Atomically reserve the unique dedupe_key so concurrent ticks/workers cannot both send.
+    try:
+        with transaction.atomic():
+            ledger, created = OrganicNotificationDelivery.objects.get_or_create(
+                dedupe_key=safe_key,
+                defaults={
+                    "workspace": workspace,
+                    "organic_post": organic_post,
+                    "event_type": safe_event,
+                    "render_generation": safe_gen,
+                    "title": safe_title,
+                    "delivered_telegram": False,
+                    "suppressed": False,
+                },
+            )
+    except IntegrityError:
+        return {"claimed": False, "delivered": False, "suppressed": True, "reason": "duplicate_key"}
+
+    if not created:
+        return {"claimed": False, "delivered": False, "suppressed": True, "reason": "already_recorded"}
+
+    # Recognize pre-existing delivered alerts from before ledger deployment without replaying them.
+    # Only run legacy detection if this post has no prior ledger record for the same event_type,
+    # so a legitimate future re-render with new media URLs still sends one fresh preview alert.
+    has_prior_ledger_for_post = bool(
+        organic_post is not None
+        and OrganicNotificationDelivery.objects.filter(
+            organic_post=organic_post,
+            event_type=safe_event,
+        )
+        .exclude(pk=ledger.pk)
+        .exists()
+    )
+    if not has_prior_ledger_for_post and _has_legacy_organic_notification(
+        workspace,
+        organic_post=organic_post,
+        legacy_diag_keys=legacy_diag_keys,
+        legacy_title_markers=legacy_title_markers,
+        legacy_exact_title=legacy_exact_title,
+    ):
+        ledger.delivered_telegram = True
+        ledger.suppressed = True
+        ledger.save(update_fields=["delivered_telegram", "suppressed", "updated_at"])
+        if organic_post is not None:
+            _mark_organic_notification_sent(organic_post, safe_event)
+        return {"claimed": True, "delivered": False, "suppressed": True, "reason": "legacy_already_delivered"}
+
+    # Respect workspace Telegram mute preference for Organic alerts only.
+    if not get_organic_notifications_enabled(workspace):
+        ledger.delivered_telegram = False
+        ledger.suppressed = True
+        ledger.save(update_fields=["delivered_telegram", "suppressed", "updated_at"])
+        Notification.objects.create(
+            workspace=workspace,
+            event_type="organic.autopilot",
+            severity=severity,
+            title=safe_title,
+            message=message,
+            delivered_telegram=False,
+        )
+        if organic_post is not None:
+            _mark_organic_notification_sent(organic_post, safe_event)
+        return {"claimed": True, "delivered": False, "suppressed": True, "reason": "notifications_muted"}
+
+    delivered = _notify_organic_event(workspace, safe_title, message, severity=severity)
+    ledger.delivered_telegram = delivered
+    ledger.save(update_fields=["delivered_telegram", "updated_at"])
+    if organic_post is not None:
+        _mark_organic_notification_sent(organic_post, safe_event)
+    return {"claimed": True, "delivered": delivered, "suppressed": False, "reason": "sent" if delivered else "send_failed"}
+
+
+def _send_combined_preview_notification(workspace: Workspace, post: OrganicContentPost) -> dict[str, Any]:
+    """Emit a single combined Render Completed + Preview notification per post and render generation."""
+    if not post.media_urls:
+        return {"claimed": False, "delivered": False, "suppressed": True, "reason": "no_media"}
+    render_gen = _organic_render_generation(post)
+    preview_url = str(post.media_urls[0])
+    mode_line = (
+        "DRY_RUN — Preview verified (not published to Instagram)."
+        if post.is_dry_run
+        else "Ready for scheduled live publishing."
+    )
+    return _send_organic_notification_once(
+        workspace,
+        event_type="render_completed_preview",
+        dedupe_key=f"organic:{workspace.id}:{post.id}:render_completed_preview:{render_gen}",
+        title=f"Organic {post.content_format.title()} Ready (Preview)",
+        message=(
+            f"{post.topic_title} ({post.language.upper()})\n"
+            f"{mode_line}\n"
+            f"Preview: {preview_url}"
+        ),
+        severity="success",
+        organic_post=post,
+        render_generation=render_gen,
+        legacy_diag_keys=("render_completed", "dry_run_ready", "render_completed_preview"),
+        legacy_title_markers=("Render Completed", "Ready (DRY_RUN)", "Ready (Preview)"),
+    )
 
 
 def notify_organic_render_started(
@@ -216,20 +492,23 @@ def notify_organic_render_started(
     ).first()
     if not post:
         return False
-    notif_key = f"render_started:{job_id}"
-    if _was_organic_notification_sent(post, notif_key):
-        return False
-    delivered = _notify_organic_event(
+    res = _send_organic_notification_once(
         post.workspace,
-        f"Organic {post.content_format.title()} Rendering Started",
-        (
+        event_type="render_started",
+        dedupe_key=f"organic:{post.workspace_id}:{post.id}:render_started:{job_id}",
+        title=f"Organic {post.content_format.title()} Rendering Started",
+        message=(
             f"{post.topic_title} ({post.language.upper()})\n"
             f"Workflow: {workflow}\n"
             f"Job ID: {job_id}"
         ),
+        severity="info",
+        organic_post=post,
+        render_generation=f"job-{job_id}"[:80],
+        legacy_diag_keys=(f"render_started:{job_id}",),
+        legacy_title_markers=("Rendering Started",),
     )
-    _mark_organic_notification_sent(post, notif_key)
-    return delivered
+    return bool(res.get("delivered"))
 
 
 def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: bool = False) -> AutomationJob | None:
@@ -447,10 +726,15 @@ def ensure_daily_organic_plan(
             f"- {item['time_ist']} IST | {item['content_format']} ({item['language']}) | {item['topic_title'][:50]}"
             for item in planned
         ]
-        _notify_organic_event(
+        plan_title = f"Organic Content Planned ({day.isoformat()} IST)"
+        _send_organic_notification_once(
             workspace,
-            f"Organic Content Planned ({day.isoformat()} IST)",
-            "\n".join(summary_lines),
+            event_type="daily_plan",
+            dedupe_key=f"organic:{workspace.id}:daily_plan:{day.isoformat()}",
+            title=plan_title,
+            message="\n".join(summary_lines),
+            severity="info",
+            legacy_exact_title=plan_title,
         )
 
     cfg.last_planned_date_ist = day
@@ -520,26 +804,24 @@ def _emit_pending_organic_render_notifications(workspace: Workspace) -> int:
     )
     for post in recent_posts:
         if post.status == OrganicContentPost.Status.READY and post.media_urls:
-            if not _was_organic_notification_sent(post, "render_completed"):
-                preview_url = str(post.media_urls[0])
-                _notify_organic_event(
-                    workspace,
-                    f"Organic {post.content_format.title()} Render Completed",
-                    f"{post.topic_title} ({post.language.upper()})\nPreview: {preview_url}",
-                    severity="success",
-                )
-                _mark_organic_notification_sent(post, "render_completed")
+            res = _send_combined_preview_notification(workspace, post)
+            if res.get("delivered"):
                 sent += 1
         elif post.status == OrganicContentPost.Status.FAILED and post.last_error:
-            err_key = f"render_failed:{post.retry_count}"
-            if not _was_organic_notification_sent(post, err_key):
-                _notify_organic_event(
-                    workspace,
-                    f"Organic {post.content_format.title()} Render Failed",
-                    f"{post.topic_title}\nReason: {post.last_error}",
-                    severity="warning",
-                )
-                _mark_organic_notification_sent(post, err_key)
+            retry_n = int(post.retry_count or 0)
+            res = _send_organic_notification_once(
+                workspace,
+                event_type="render_failed",
+                dedupe_key=f"organic:{workspace.id}:{post.id}:render_failed:{retry_n}",
+                title=f"Organic {post.content_format.title()} Render Failed",
+                message=f"{post.topic_title}\nReason: {post.last_error}",
+                severity="warning",
+                organic_post=post,
+                render_generation=f"retry-{retry_n}",
+                legacy_diag_keys=(f"render_failed:{retry_n}",),
+                legacy_title_markers=("Render Failed",),
+            )
+            if res.get("delivered"):
                 sent += 1
     return sent
 
@@ -621,11 +903,15 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
                     post.last_error = f"Skipped expired slot (> {MAX_PUBLISH_DELAY_MINUTES}m past scheduled time)."
                     post.save(update_fields=["status", "last_error", "updated_at"])
                     ws_res["expired_skipped"].append({"id": str(post.id), "reason": post.last_error})
-                    _notify_organic_event(
+                    _send_organic_notification_once(
                         ws,
-                        f"Organic {post.content_format.title()} Slot Expired",
-                        f"{post.topic_title}\n{post.last_error}",
+                        event_type="slot_expired",
+                        dedupe_key=f"organic:{ws.id}:{post.id}:slot_expired:{today_ist.isoformat()}",
+                        title=f"Organic {post.content_format.title()} Slot Expired",
+                        message=f"{post.topic_title}\n{post.last_error}",
                         severity="warning",
+                        organic_post=post,
+                        legacy_title_markers=("Slot Expired",),
                     )
                     continue
 
@@ -639,36 +925,40 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
                     ws_res["dry_run"].append(
                         {"id": str(post.id), "ok": pub_res.get("ok"), "reason": pub_res.get("live_gate_reason")}
                     )
-                    if not _was_organic_notification_sent(post, "dry_run_ready"):
-                        _notify_organic_event(
-                            ws,
-                            f"Organic {post.content_format.title()} Ready (DRY_RUN)",
-                            (
-                                f"{post.topic_title}\n"
-                                f"Preview verified (not published to Instagram).\n"
-                                f"{(post.media_urls or [''])[0]}"
-                            ),
-                        )
-                        _mark_organic_notification_sent(post, "dry_run_ready")
+                    # Combined preview notification already handles Render Completed + DRY_RUN Ready once.
+                    _send_combined_preview_notification(ws, post)
                 else:
                     ws_res["published"].append(
                         {"id": str(post.id), "ok": pub_res.get("ok"), "platform_post_id": pub_res.get("platform_post_id")}
                     )
                     if pub_res.get("ok") and not post.telegram_notified:
-                        _notify_organic_event(
+                        ig_id = str(post.platform_post_id or "live")
+                        _send_organic_notification_once(
                             ws,
-                            f"Organic {post.content_format.title()} Published",
-                            f"{post.topic_title}\nIG ID: {post.platform_post_id}\n{post.published_url}",
+                            event_type="publish_success",
+                            dedupe_key=f"organic:{ws.id}:{post.id}:publish_success:{ig_id}",
+                            title=f"Organic {post.content_format.title()} Published",
+                            message=f"{post.topic_title}\nIG ID: {post.platform_post_id}\n{post.published_url}",
                             severity="success",
+                            organic_post=post,
+                            render_generation=_organic_render_generation(post),
+                            legacy_title_markers=("Published",),
                         )
                         post.telegram_notified = True
                         post.save(update_fields=["telegram_notified", "updated_at"])
                     elif not pub_res.get("ok") and not pub_res.get("deferred"):
-                        _notify_organic_event(
+                        err_text = str(pub_res.get("error", ""))
+                        err_hash = hashlib.sha256(err_text.encode("utf-8")).hexdigest()[:12]
+                        _send_organic_notification_once(
                             ws,
-                            f"Organic {post.content_format.title()} Publish Failed",
-                            f"{post.topic_title}\nError: {pub_res.get('error', '')}",
+                            event_type="publish_failed",
+                            dedupe_key=f"organic:{ws.id}:{post.id}:publish_failed:{err_hash}",
+                            title=f"Organic {post.content_format.title()} Publish Failed",
+                            message=f"{post.topic_title}\nError: {err_text}",
                             severity="warning",
+                            organic_post=post,
+                            render_generation=_organic_render_generation(post),
+                            legacy_title_markers=("Publish Failed",),
                         )
 
             # 5. Refresh real insights for live posts published in last 7 days.
@@ -759,6 +1049,7 @@ def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
         "last_planned_date_ist": cfg.last_planned_date_ist.isoformat() if cfg.last_planned_date_ist else None,
         "last_run_at": cfg.last_run_at.isoformat() if cfg.last_run_at else None,
         "last_error": cfg.last_error,
+        "notifications_enabled": get_organic_notifications_enabled(cfg.workspace),
         "server_gates": gates,
     }
 
