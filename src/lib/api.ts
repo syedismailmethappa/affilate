@@ -2475,3 +2475,73 @@ export function runAutopilotV6Cycle(
     body: JSON.stringify({ workspace: workspaceId }),
   });
 }
+
+export interface AffiliateAccountApiRecord {
+  id: string;
+  workspace: string;
+  network: string;
+  network_name?: string;
+  network_slug?: string;
+  account_label: string;
+  partner_tag: string;
+  status: string;
+  last_verified_at?: string;
+  last_synced_at?: string;
+  last_error?: string;
+}
+
+export interface AffiliateNetworkApiRecord {
+  id: string;
+  slug: string;
+  name: string;
+  region: string;
+  supports_api: boolean;
+  supports_csv_import: boolean;
+  supports_reporting_api: boolean;
+  rate_limit_per_minute: number;
+  disclosure_note: string;
+}
+
+export function fetchAffiliateNetworks(baseUrl: string): Promise<AffiliateNetworkApiRecord[]> {
+  return apiRequest<AffiliateNetworkApiRecord[]>(baseUrl, '/commerce/networks/', { method: 'GET' });
+}
+
+export function fetchAffiliateAccounts(baseUrl: string, workspaceId: string): Promise<AffiliateAccountApiRecord[]> {
+  const qs = new URLSearchParams({ workspace: workspaceId }).toString();
+  return apiRequest<AffiliateAccountApiRecord[]>(baseUrl, `/commerce/accounts/?${qs}`, { method: 'GET' });
+}
+
+export function createOrUpdateAffiliateAccount(
+  baseUrl: string,
+  payload: {
+    workspace: string;
+    network: string;
+    account_label: string;
+    partner_tag: string;
+  }
+): Promise<AffiliateAccountApiRecord> {
+  return apiRequest<AffiliateAccountApiRecord>(baseUrl, '/commerce/accounts/', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAffiliateAccountTag(
+  baseUrl: string,
+  accountId: string,
+  partnerTag: string
+): Promise<AffiliateAccountApiRecord> {
+  return apiRequest<AffiliateAccountApiRecord>(baseUrl, `/commerce/accounts/${accountId}/`, {
+    method: 'PATCH',
+    body: JSON.stringify({ partner_tag: partnerTag }),
+  });
+}
+
+export function testAffiliateAccountConnection(
+  baseUrl: string,
+  accountId: string
+): Promise<{ connected: boolean; status: string; message: string; capabilities: string[] }> {
+  return apiRequest(baseUrl, `/commerce/accounts/${accountId}/test-connection/`, {
+    method: 'POST',
+  });
+}

@@ -39,7 +39,15 @@ import {
   WorkspaceApiRecord,
   WorkspaceConfig,
 } from './types';
-import { fetchWorkspaceDetail, setAccessToken } from './lib/api';
+import {
+  createOrUpdateAffiliateAccount,
+  fetchAffiliateAccounts,
+  fetchAffiliateNetworks,
+  fetchWorkspaceDetail,
+  setAccessToken,
+  testAffiliateAccountConnection,
+  updateAffiliateAccountTag,
+} from './lib/api';
 import {
   INITIAL_WORKSPACE,
   PREVIEW_COMMISSIONS,
@@ -391,6 +399,43 @@ function AffiliatePilotShell() {
     };
   }, [liveWorkspaceId, workspace.apiBaseUrl, syncWorkspaceFromApi]);
 
+  const loadLiveNetworks = useCallback(async () => {
+    if (!liveWorkspaceId || !workspace.apiBaseUrl) return;
+    try {
+      const [netRecords, accRecords] = await Promise.all([
+        fetchAffiliateNetworks(workspace.apiBaseUrl),
+        fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId),
+      ]);
+      const mapped: AffiliateNetworkAccount[] = netRecords.map((net) => {
+        const acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
+        return {
+          id: net.id,
+          slug: net.slug,
+          name: net.name,
+          region: net.region,
+          supportsApi: net.supports_api,
+          supportsReportingApi: net.supports_reporting_api,
+          supportsCsvImport: net.supports_csv_import,
+          rateLimitPerMin: net.rate_limit_per_minute,
+          status: (acc?.status as any) || 'not_configured',
+          lastSyncedAt: acc?.last_synced_at || acc?.last_verified_at,
+          partnerTag: acc?.partner_tag || '',
+          credentialsConfigured: Boolean(acc?.id),
+          note: net.disclosure_note || `Official ${net.name} integration adapter.`,
+        };
+      });
+      setNetworks(mapped);
+    } catch {
+      // keep preview/fallback
+    }
+  }, [liveWorkspaceId, workspace.apiBaseUrl]);
+
+  useEffect(() => {
+    if (isLive) {
+      loadLiveNetworks();
+    }
+  }, [isLive, loadLiveNetworks]);
+
   if (route === 'landing') {
     return <LandingPage onNavigate={navigate} />;
   }
@@ -701,18 +746,60 @@ function AffiliatePilotShell() {
           {route === 'networks' && (
             <AffiliateNetworksView
               networks={networks}
-              onTestNetwork={(id) => {
+              onTestNetwork={async (id) => {
                 const net = networks.find((n) => n.id === id);
-                notify(
-                  `${net?.name}: Live verification requires authorized credentials configured on the Django server.`,
-                  'info'
-                );
+                if (!net) return;
+                if (!isLive || !liveWorkspaceId) {
+                  notify(`${net.name}: Live verification requires connecting to the Django server.`, 'info');
+                  return;
+                }
+                try {
+                  notify(`Testing live connection for ${net.name}...`, 'info');
+                  const accRecords = await fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId);
+                  let acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
+                  if (!acc) {
+                    acc = await createOrUpdateAffiliateAccount(workspace.apiBaseUrl, {
+                      workspace: liveWorkspaceId,
+                      network: net.id,
+                      account_label: `${net.name} Primary Account`,
+                      partner_tag: net.partnerTag || '',
+                    });
+                  }
+                  const res = await testAffiliateAccountConnection(workspace.apiBaseUrl, acc.id);
+                  notify(res.message, res.connected ? 'success' : 'error');
+                  await loadLiveNetworks();
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Connection test failed.', 'error');
+                }
               }}
-              onSaveTag={(id, partnerTag) => {
-                setNetworks((prev) =>
-                  prev.map((n) => (n.id === id ? { ...n, partnerTag } : n))
-                );
-                notify('Partner tag saved locally. Secret credentials stay on the server.');
+              onSaveTag={async (id, partnerTag) => {
+                const net = networks.find((n) => n.id === id);
+                if (!net) return;
+                if (!isLive || !liveWorkspaceId) {
+                  setNetworks((prev) =>
+                    prev.map((n) => (n.id === id ? { ...n, partnerTag } : n))
+                  );
+                  notify('Partner tag saved locally. Connect to Django backend to persist in Neon.');
+                  return;
+                }
+                try {
+                  const accRecords = await fetchAffiliateAccounts(workspace.apiBaseUrl, liveWorkspaceId);
+                  let acc = accRecords.find((a) => a.network === net.id || a.network_slug === net.slug);
+                  if (acc) {
+                    await updateAffiliateAccountTag(workspace.apiBaseUrl, acc.id, partnerTag.trim());
+                  } else {
+                    await createOrUpdateAffiliateAccount(workspace.apiBaseUrl, {
+                      workspace: liveWorkspaceId,
+                      network: net.id,
+                      account_label: `${net.name} Primary Account`,
+                      partner_tag: partnerTag.trim(),
+                    });
+                  }
+                  notify(`Partner tag saved and persisted in Neon for ${net.name}.`);
+                  await loadLiveNetworks();
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : 'Failed to save tracking tag in Neon.', 'error');
+                }
               }}
             />
           )}
