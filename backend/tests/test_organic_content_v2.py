@@ -498,7 +498,7 @@ def test_organic_audio_espeak_fallback(tmp_path: Path):
     out_file = tmp_path / "narr.wav"
     with patch("apps.media_pipeline.organic_audio.ensure_voice_matches_language", return_value="en-IN-NeerjaNeural"), \
          patch("apps.media_pipeline.organic_audio._run_edge_tts", new=AsyncMock(side_effect=RuntimeError("network blocked"))), \
-         patch("apps.media_pipeline.organic_audio._run_espeak_fallback", side_effect=lambda t, l, p: p.write_bytes(b"WAV")), \
+         patch("apps.media_pipeline.organic_audio._run_espeak_fallback", side_effect=lambda t, l, p, **kwargs: p.write_bytes(b"WAV")), \
          patch("apps.media_pipeline.organic_audio.analyze_audio_loudness", return_value={"ok": True, "is_silent": False, "duration_seconds": 16.5, "mean_volume_db": -18.0, "max_volume_db": -3.0}):
         res = synthesize_organic_narration(
             script="Here are three quick tips to extend your smartphone battery life.",

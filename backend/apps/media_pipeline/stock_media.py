@@ -2370,6 +2370,8 @@ def resolve_scene_visuals(
     saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
     download: bool = True,
     topic_title: str = "",
+    workspace_id: str | None = None,
+    post_id: str | None = None,
 ) -> dict[str, Any]:
     """Source unique, relevant, commercially reusable visuals for every scene.
 

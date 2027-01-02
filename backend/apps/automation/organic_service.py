@@ -10,12 +10,13 @@ from datetime import date, datetime, time, timedelta
 import hashlib
 import logging
 import re
+from time import sleep
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.utils import timezone
 
 from apps.accounts.models import AuditLog, BrandKit, Workspace
@@ -486,22 +487,30 @@ def _send_organic_notification_once(
     safe_title = str(title)[:180]
 
     # Atomically reserve the unique dedupe_key so concurrent ticks/workers cannot both send.
-    try:
-        with transaction.atomic():
-            ledger, created = OrganicNotificationDelivery.objects.get_or_create(
-                dedupe_key=safe_key,
-                defaults={
-                    "workspace": workspace,
-                    "organic_post": organic_post,
-                    "event_type": safe_event,
-                    "render_generation": safe_gen,
-                    "title": safe_title,
-                    "delivered_telegram": False,
-                    "suppressed": False,
-                },
-            )
-    except IntegrityError:
-        return {"claimed": False, "delivered": False, "suppressed": True, "reason": "duplicate_key"}
+    ledger = None
+    created = False
+    for attempt in range(5):
+        try:
+            with transaction.atomic():
+                ledger, created = OrganicNotificationDelivery.objects.get_or_create(
+                    dedupe_key=safe_key,
+                    defaults={
+                        "workspace": workspace,
+                        "organic_post": organic_post,
+                        "event_type": safe_event,
+                        "render_generation": safe_gen,
+                        "title": safe_title,
+                        "delivered_telegram": False,
+                        "suppressed": False,
+                    },
+                )
+            break
+        except IntegrityError:
+            return {"claimed": False, "delivered": False, "suppressed": True, "reason": "duplicate_key"}
+        except OperationalError:
+            if attempt == 4:
+                return {"claimed": False, "delivered": False, "suppressed": True, "reason": "db_locked"}
+            sleep(0.02 * (attempt + 1))
 
     if not created:
         return {"claimed": False, "delivered": False, "suppressed": True, "reason": "already_recorded"}
