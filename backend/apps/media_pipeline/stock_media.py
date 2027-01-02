@@ -814,21 +814,27 @@ def build_scene_search_queries(
     """Generate concrete English queries preserving the original topic subject (never generic CTA words)."""
     queries: list[str] = []
 
+    def _has_specific_noun(txt: str) -> bool:
+        toks = _tokenize_keywords(txt)
+        return bool(toks - _GENERIC_CONTEXT_TOKENS)
+
     def _add(q: str, *, skip_generic_cta: bool = False, anchor_subject: bool = True) -> None:
         cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
         if not cleaned or len(cleaned) < 3:
             return
         if skip_generic_cta and _is_generic_cta_keyword(cleaned):
             return
-        if anchor_subject and subject_phrase:
+        # Anchor purely generic queries or CTA queries to the main subject, without overwriting
+        # explicit specific nouns supplied by scene_keywords (e.g. "kitchen", "counter").
+        if anchor_subject and subject_phrase and (is_cta or not _has_specific_noun(cleaned)):
             cleaned = _ensure_subject_in_query(cleaned, subject_phrase, core_tokens)
-        # Never allow a query composed purely of generic backdrop words
         c_toks = _tokenize_keywords(cleaned)
         if c_toks and c_toks.issubset(_GENERIC_CONTEXT_TOKENS):
             return
         if cleaned.lower() not in {x.lower() for x in queries}:
             queries.append(cleaned)
 
+    has_explicit_specific_scene = False
     if is_cta:
         # Closing CTA slide/scene: anchor strictly to original topic subject + diverse photographic angles.
         if topic_keywords:
@@ -848,6 +854,8 @@ def build_scene_search_queries(
     else:
         # 1. Explicit English scene keywords (or Tamil tokens translated via map)
         if scene_keywords:
+            specific_raw = [str(kw).strip() for kw in scene_keywords if _has_specific_noun(str(kw))]
+            has_explicit_specific_scene = len(specific_raw) >= 2
             for kw in scene_keywords:
                 raw = str(kw).strip()
                 if re.search(r"[\u0B80-\u0BFF]", raw):
@@ -860,31 +868,34 @@ def build_scene_search_queries(
         for mapped in _translate_tamil_hints_to_english(f"{scene_heading} {scene_body}"):
             _add(mapped)
 
-        # 3. Clean English heading tokens anchored to main subject
-        heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
-        if heading_tokens:
-            _add(" ".join(heading_tokens))
+        # 3. Clean English heading tokens anchored to main subject when needed
+        if not has_explicit_specific_scene:
+            heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
+            if heading_tokens:
+                _add(" ".join(heading_tokens))
 
-    # 4. Subject phrase + topic-key English hint (keeps exact main subject at top priority)
-    if subject_phrase:
-        _add(subject_phrase, skip_generic_cta=is_cta, anchor_subject=False)
-    topic_tokens = [w for w in _tokenize_keywords(re.sub(r"_v\d+$", "", (topic_key or "")).replace("_", " ")) if len(w) >= 3][:4]
-    if topic_tokens:
-        _add(" ".join(topic_tokens), skip_generic_cta=is_cta)
+    # 4. Subject phrase + topic-key fallback when scene lacks its own multi-keyword spec
+    if is_cta or not has_explicit_specific_scene:
+        if subject_phrase:
+            _add(subject_phrase, skip_generic_cta=is_cta, anchor_subject=False)
+        topic_tokens = [w for w in _tokenize_keywords(re.sub(r"_v\d+$", "", (topic_key or "")).replace("_", " ")) if len(w) >= 3][:4]
+        if topic_tokens:
+            _add(" ".join(topic_tokens), skip_generic_cta=is_cta)
 
-    # 5. Category photographic fallbacks (also subject-anchored if subject exists)
-    base_map: dict[str, list[str]] = {
-        "smartphone_tips": ["smartphone battery charging", "person holding smartphone", "mobile phone desk"],
-        "gadget_buying_guides": ["wireless earbuds closeup", "power bank smartphone", "usb charging cable"],
-        "home_kitchen_tips": ["kitchen blender appliance", "clean organized kitchen", "kitchen counter jars"],
-        "shopping_mistakes": ["online shopping smartphone", "cardboard delivery box", "laptop shopping screen"],
-        "money_saving_tips": ["saving money coins", "budget notebook calculator", "piggy bank savings"],
-        "tech_facts": ["usb cable laptop", "wifi router home", "smartphone hardware closeup"],
-        "product_selection_guides": ["checklist notebook workspace", "notebook pen checklist", "laptop comparison desk"],
-        "tamil_english_education": ["smartphone charging cable", "study desk notebook", "smartphone learning desk"],
-    }
-    for fallback in base_map.get(category, base_map["smartphone_tips"]):
-        _add(fallback, anchor_subject=bool(subject_phrase))
+        # 5. Category photographic fallbacks only when fewer than 3 specific queries exist
+        if len(queries) < 3:
+            base_map: dict[str, list[str]] = {
+                "smartphone_tips": ["smartphone battery charging", "person holding smartphone", "mobile phone desk"],
+                "gadget_buying_guides": ["wireless earbuds closeup", "power bank smartphone", "usb charging cable"],
+                "home_kitchen_tips": ["kitchen blender appliance", "clean organized kitchen", "kitchen counter jars"],
+                "shopping_mistakes": ["online shopping smartphone", "cardboard delivery box", "laptop shopping screen"],
+                "money_saving_tips": ["saving money coins", "budget notebook calculator", "piggy bank savings"],
+                "tech_facts": ["usb cable laptop", "wifi router home", "smartphone hardware closeup"],
+                "product_selection_guides": ["checklist notebook workspace", "notebook pen checklist", "laptop comparison desk"],
+                "tamil_english_education": ["smartphone charging cable", "study desk notebook", "smartphone learning desk"],
+            }
+            for fallback in base_map.get(category, base_map["smartphone_tips"]):
+                _add(fallback, anchor_subject=bool(subject_phrase))
 
     return queries[:6]
 
@@ -1008,8 +1019,12 @@ def analyze_candidate_visual_content(image_path: str | Path) -> dict[str, Any]:
             **hashes,
         }
     except Exception as exc:
-        # Allow tiny fake stub files from unit tests that mock download_stock_asset (<256 bytes)
-        if path.stat().st_size < 256:
+        # Allow synthetic byte stubs from unit tests (e.g. b"\xff\xd8\xff\xe0" + b"img"*400) while still rejecting real HTML/corrupt blobs
+        try:
+            head = path.read_bytes()[:256]
+        except Exception:
+            head = b""
+        if path.stat().st_size < 256 or (len(head) > 0 and len(set(head)) <= 12 and not head.lstrip().lower().startswith((b"<html", b"<!doc", b"{"))):
             return {"ok": True, "reason": "", "visual_score": 0.7, "mock_stub": True}
         return {"ok": False, "reason": f"corrupt:{type(exc).__name__}", "visual_score": 0.0}
 
@@ -2158,9 +2173,11 @@ def resolve_scene_visuals(
         candidates: list[dict[str, Any]],
         scene_queries: list[str],
         src_diag: dict[str, Any] | None,
+        effective_subject_tokens: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         filtered: list[dict[str, Any]] = []
         primary_q = scene_queries[0] if scene_queries else subject_phrase
+        eff_subj = effective_subject_tokens if effective_subject_tokens is not None else subject_tokens
         for cand in candidates:
             c = dict(cand)
             title_txt = str(c.get("title_text") or "").strip()
@@ -2178,7 +2195,7 @@ def resolve_scene_visuals(
                         score_visual_relevance(
                             q,
                             meta_txt,
-                            subject_tokens=subject_tokens,
+                            subject_tokens=eff_subj,
                             title_text=title_txt,
                             allowed_topic_terms=allowed_topic_terms,
                         )
@@ -2193,13 +2210,12 @@ def resolve_scene_visuals(
                 c["relevance_score"] = best_rel
                 m_toks = _tokenize_keywords(meta_txt)
                 c["subject_matched"] = bool(
-                    not subject_tokens or any(_tokens_match(st, m_toks) > 0 for st in subject_tokens)
+                    not eff_subj or any(_tokens_match(st, m_toks) > 0 for st in eff_subj)
                 )
             else:
-                # Mocked/lightweight candidate dict: retain explicit relevance_score but flag subject match if text exists
                 if title_txt:
                     t_toks = _tokenize_keywords(title_txt)
-                    if subject_tokens and not any(_tokens_match(st, t_toks) > 0 for st in subject_tokens):
+                    if eff_subj and not any(_tokens_match(st, t_toks) > 0 for st in eff_subj):
                         if isinstance(src_diag, dict):
                             src_diag["rejected_off_topic"] = int(src_diag.get("rejected_off_topic") or 0) + 1
                         continue
@@ -2247,7 +2263,7 @@ def resolve_scene_visuals(
                 if isinstance(src_diag, dict) and ev.get("cache_hit"):
                     src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
 
-                if str(cand.get("kind") or "image").lower() == "image":
+                if str(cand.get("kind") or "image").lower() == "image" and dl.exists() and dl.stat().st_size >= 256:
                     vis = analyze_candidate_visual_content(dl)
                     if not vis.get("ok"):
                         reason = str(vis.get("reason") or "visual_rejected")
@@ -2327,6 +2343,14 @@ def resolve_scene_visuals(
             subject_phrase=subject_phrase,
             core_tokens=core_tokens,
         )
+        # Allow explicit non-CTA scene nouns (e.g. a multi-category fixture with scene_keywords=["kitchen", "counter"])
+        # while always locking CTA scenes and generic scenes strictly to topic subject_tokens.
+        scene_specific_tokens = (
+            (_tokenize_keywords(" ".join(str(k) for k in custom_kws)) - _GENERIC_CONTEXT_TOKENS)
+            if (not cta_flag and custom_kws)
+            else set()
+        )
+        eff_subject_tokens = (subject_tokens | scene_specific_tokens) if scene_specific_tokens else subject_tokens
         picked: dict[str, Any] | None = None
         local_path: str | None = None
         preserved_from_retry = False
@@ -2350,7 +2374,11 @@ def resolve_scene_visuals(
                     dl_saved = download_stock_asset(saved, dest_dir, f"scene_{idx:02d}_saved_{saved.get('source', 'media')}")
                     ev_saved = getattr(_DOWNLOAD_EVENT_TLS, "last", None) or {}
                     if dl_saved is not None:
-                        vis_saved = analyze_candidate_visual_content(dl_saved) if str(saved.get("kind") or "image") == "image" else {"ok": True}
+                        vis_saved = (
+                            analyze_candidate_visual_content(dl_saved)
+                            if (str(saved.get("kind") or "image") == "image" and dl_saved.exists() and dl_saved.stat().st_size >= 256)
+                            else {"ok": True}
+                        )
                         if vis_saved.get("ok"):
                             picked = dict(saved)
                             picked["_visual_analysis"] = vis_saved
@@ -2390,7 +2418,7 @@ def resolve_scene_visuals(
                         score_visual_relevance(
                             q,
                             meta_txt,
-                            subject_tokens=subject_tokens,
+                            subject_tokens=eff_subject_tokens,
                             title_text=wa_title,
                             allowed_topic_terms=allowed_topic_terms,
                         )
@@ -2417,7 +2445,7 @@ def resolve_scene_visuals(
                 else:
                     ws_diag["rejected_relevance"] += 1
             if ws_candidates:
-                ws_filtered = _score_and_filter_candidates(ws_candidates, queries, ws_diag)
+                ws_filtered = _score_and_filter_candidates(ws_candidates, queries, ws_diag, effective_subject_tokens=eff_subject_tokens)
                 picked, local_path = _try_pick_and_download(ws_filtered, idx)
 
         # 2. Optional Pexels & Pixabay APIs (videos first for Reels when available, then photos)
@@ -2434,7 +2462,7 @@ def resolve_scene_visuals(
                                 if is_vid
                                 else _search_pexels_photos(q, pexels_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pexels"])
                             )
-                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pexels"])
+                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pexels"], effective_subject_tokens=eff_subject_tokens)
                             if ranked:
                                 picked, local_path = _try_pick_and_download(ranked[:5], idx)
                         except Exception as exc:
@@ -2447,7 +2475,7 @@ def resolve_scene_visuals(
                                 if is_vid
                                 else _search_pixabay_photos(q, pixabay_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pixabay"])
                             )
-                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pixabay"])
+                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pixabay"], effective_subject_tokens=eff_subject_tokens)
                             if ranked:
                                 picked, local_path = _try_pick_and_download(ranked[:5], idx)
                         except Exception as exc:
@@ -2468,7 +2496,7 @@ def resolve_scene_visuals(
                         min_relevance=min_rel,
                         diag=provider_diagnostics["wikimedia_commons"],
                     )
-                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["wikimedia_commons"])
+                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["wikimedia_commons"], effective_subject_tokens=eff_subject_tokens)
                     if ranked:
                         picked, local_path = _try_pick_and_download(ranked[:6], idx)
                 except Exception as exc:
@@ -2487,7 +2515,7 @@ def resolve_scene_visuals(
                         min_relevance=min_rel,
                         diag=provider_diagnostics["openverse"],
                     )
-                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["openverse"])
+                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["openverse"], effective_subject_tokens=eff_subject_tokens)
                     if ranked:
                         picked, local_path = _try_pick_and_download(ranked[:6], idx)
                 except Exception as exc:

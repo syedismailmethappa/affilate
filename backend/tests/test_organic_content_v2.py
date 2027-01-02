@@ -1510,17 +1510,58 @@ def test_subject_preservation_rejects_gaming_pc_military_and_generic_only_matche
             "metadata_text": meta,
         }
 
-    # Build 6 visually distinct JPEG files for slides 1-6 on disk
+    # Build 6 visually distinct JPEG files (unique macro spatial luminance profiles so 9x8 dHash separates all pairs)
     file_map: dict[str, Path] = {}
     img_dir = tmp_path / "src_imgs"
     img_dir.mkdir()
     for i in range(1, 7):
-        fp = _make_textured_photo(img_dir / f"src_{i}.jpg", palette="blue_gold" if i % 2 else "terracotta", size=(960 + i * 20, 1200 + i * 20))
-        # Vary pixel content per slide so perceptual hashes differ cleanly
-        with Image.open(fp) as im:
-            d = ImageDraw.Draw(im)
-            d.rectangle([(40 + i * 110, 60 + i * 130), (340 + i * 90, 420 + i * 90)], fill=(25 * i, 240 - 30 * i, 90 + 20 * i))
-            im.save(fp, format="JPEG", quality=92)
+        fp = img_dir / f"src_{i}.jpg"
+        w, h = 960 + i * 20, 1200 + i * 20
+        im = Image.new("RGB", (w, h), (30, 40, 60))
+        d = ImageDraw.Draw(im)
+        cols = 12
+        rows = 12
+        cw = w // cols
+        ch = h // rows
+        for r in range(rows):
+            for c in range(cols):
+                nx = (c + 0.5) / cols
+                ny = (r + 0.5) / rows
+                if i == 1:
+                    # Strong left-bright to right-dark ramp
+                    val = int(235 - 195 * nx)
+                    col = (val, max(20, val - 30), min(240, 60 + int(120 * ny)))
+                elif i == 2:
+                    # Strong left-dark to right-bright ramp
+                    val = int(40 + 195 * nx)
+                    col = (min(245, val + 20), max(25, val - 40), 50)
+                elif i == 3:
+                    # Multi-band Bright-Dark-Bright-Dark horizontal wave
+                    band = int(nx * 4) % 2 == 0
+                    val = 225 - int(40 * (nx * 4 % 1)) if band else 35 + int(35 * (nx * 4 % 1))
+                    col = (val, 180 if band else 55, 80 if band else 160)
+                elif i == 4:
+                    # Complement wave: Dark-Bright-Dark-Bright
+                    band = int(nx * 4) % 2 == 1
+                    val = 225 - int(40 * (nx * 4 % 1)) if band else 35 + int(35 * (nx * 4 % 1))
+                    col = (200 if band else 40, val, 110 if band else 30)
+                elif i == 5:
+                    # Quadrant top-dark->bright / bottom-bright->dark
+                    top = ny < 0.5
+                    val = int(40 + 190 * nx) if top else int(230 - 190 * nx)
+                    col = (val, min(230, val + 15), 140 if top else 45)
+                else:
+                    # Inverted quadrant top-bright->dark / bottom-dark->bright
+                    top = ny < 0.5
+                    val = int(230 - 190 * nx) if top else int(40 + 190 * nx)
+                    col = (min(240, 70 + val // 2), val, 50 if top else 200)
+                d.rectangle([(c * cw, r * ch), ((c + 1) * cw, (r + 1) * ch)], fill=col)
+                # Crisp inner motif so 64x64 edge sharpness passes photography gate while macro dHash stays distinct
+                accent = (245, 240, 210) if sum(col) < 360 else (20, 25, 35)
+                aw = max(20, cw // 3)
+                ah = max(20, ch // 3)
+                d.rectangle([(c * cw + 8, r * ch + 8), (c * cw + 8 + aw, r * ch + 8 + ah)], fill=accent)
+        im.save(fp, format="JPEG", quality=92)
         file_map[f"wikimedia:pb_{i}"] = fp
 
     # Slide-specific candidate pools including poisoning gaming PC and military entries
@@ -1599,15 +1640,15 @@ def test_perceptual_hash_blocks_near_duplicate_and_cropped_photos(tmp_path: Path
             "kind": "image",
             "source": "wikimedia_commons",
             "url": "https://upload.wikimedia.org/wikipedia/commons/a_orig.jpg",
-            "width": 1000,
-            "height": 1250,
+            "width": 1250,
+            "height": 1562,
             "portrait": True,
             "relevance_score": 0.95,
             "license_rank": 3,
             "license": "CC0 1.0",
             "attribution": "Power bank A",
             "commercial_use_allowed": True,
-            "title_text": "Portable power bank A",
+            "title_text": "Portable power bank charger A",
             "metadata_text": "portable power bank charger battery usb",
         },
         {
@@ -1615,15 +1656,15 @@ def test_perceptual_hash_blocks_near_duplicate_and_cropped_photos(tmp_path: Path
             "kind": "image",
             "source": "wikimedia_commons",
             "url": "https://upload.wikimedia.org/wikipedia/commons/a_reupload_crop.jpg",
-            "width": 900,
-            "height": 1125,
+            "width": 1150,
+            "height": 1437,
             "portrait": True,
             "relevance_score": 0.92,
             "license_rank": 3,
             "license": "CC0 1.0",
             "attribution": "Power bank A cropped",
             "commercial_use_allowed": True,
-            "title_text": "Portable power bank A cropped",
+            "title_text": "Power bank usb charger cropped",
             "metadata_text": "portable power bank charger battery usb",
         },
         {
@@ -1631,15 +1672,15 @@ def test_perceptual_hash_blocks_near_duplicate_and_cropped_photos(tmp_path: Path
             "kind": "image",
             "source": "wikimedia_commons",
             "url": "https://upload.wikimedia.org/wikipedia/commons/b_distinct.jpg",
-            "width": 1000,
-            "height": 1250,
+            "width": 950,
+            "height": 1188,
             "portrait": True,
             "relevance_score": 0.88,
             "license_rank": 3,
             "license": "CC0 1.0",
             "attribution": "Power bank B",
             "commercial_use_allowed": True,
-            "title_text": "Portable power bank B",
+            "title_text": "Portable battery B",
             "metadata_text": "portable power bank charger usb cable",
         },
     ]
