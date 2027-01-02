@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 import shutil
 import subprocess
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from django.test import override_settings
@@ -483,7 +483,7 @@ def test_organic_audio_voice_and_ducking_cmd(tmp_path: Path):
 def test_organic_audio_espeak_fallback(tmp_path: Path):
     out_file = tmp_path / "narr.wav"
     with patch("apps.media_pipeline.organic_audio.ensure_voice_matches_language", return_value="en-IN-NeerjaNeural"), \
-         patch("apps.media_pipeline.organic_audio._run_edge_tts_with_retry", side_effect=RuntimeError("network blocked")), \
+         patch("apps.media_pipeline.organic_audio._run_edge_tts", new=AsyncMock(side_effect=RuntimeError("network blocked"))), \
          patch("apps.media_pipeline.organic_audio._run_espeak_fallback", side_effect=lambda t, l, p: p.write_bytes(b"WAV")), \
          patch("apps.media_pipeline.organic_audio.analyze_audio_loudness", return_value={"ok": True, "is_silent": False, "duration_seconds": 16.5, "mean_volume_db": -18.0, "max_volume_db": -3.0}):
         res = synthesize_organic_narration(
@@ -552,9 +552,19 @@ def test_ffmpeg_real_loudness_and_static_frame_detection(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 def test_quality_validator_rejects_bad_tamil_shaping_and_never_auto_100(tmp_path: Path):
+    from PIL import Image, ImageDraw
+
     slide_path = tmp_path / "slide_01.jpg"
-    slide_path.write_bytes(b"jpegdata")
-    slides = [{"path": str(slide_path), "width": 1080, "height": 1350, "layout": "cover_hero_photo", "clipping_warnings": []}]
+    img = Image.new("RGB", (1080, 1350), (30, 60, 110))
+    draw = ImageDraw.Draw(img)
+    for y in range(0, 1350, 90):
+        for x in range(0, 1080, 90):
+            if ((x // 90) + (y // 90)) % 2 == 0:
+                draw.rectangle((x, y, x + 89, y + 89), fill=(235, 175, 75))
+            else:
+                draw.rectangle((x, y, x + 89, y + 89), fill=(25, 45, 95))
+    img.save(slide_path, format="JPEG", quality=92)
+    slides = [{"path": str(slide_path), "width": 1080, "height": 1350, "bytes": slide_path.stat().st_size, "layout": "cover_hero_photo", "clipping_warnings": []}]
     visuals_fb = {
         "counts": {"total": 1, "stock": 1, "workspace": 0, "illustration": 0},
         "used_asset_ids": ["pexels:photo:1"],
@@ -694,7 +704,7 @@ def test_regenerate_archives_media_preserves_notifications_and_sends_new_preview
     post.media_height = 1920
     post.duration_seconds = 18.0
     post.status = OrganicContentPost.Status.READY
-    post.diagnostics = {"notifications": {"render_completed_preview": "2027-01-01T00:00:00+00:00"}}
+    post.diagnostics = {"notifications": {"render_started": "2027-01-01T00:00:00+00:00"}}
     post.save()
 
     with patch("apps.automation.organic_service.send_workspace_telegram_video", return_value=True) as mock_vid:
@@ -705,17 +715,21 @@ def test_regenerate_archives_media_preserves_notifications_and_sends_new_preview
         assert mock_vid.call_count == 1
 
     # Viewer cannot regenerate
-    res_denied = handle_telegram_v4_command(ws, "viewer", f"/regenerate {str(post.id)[:8]}")
+    viewer = User.objects.create_user(email="viewer-regen@example.com", password="pw")
+    WorkspaceMember.objects.create(workspace=ws, user=viewer, role=WorkspaceMember.Role.VIEWER)
+    res_denied = handle_telegram_v4_command("123456789", f"/regenerate {str(post.id)[:8]}", actor_user=viewer)
     assert res_denied["ok"] is False
+    assert "Insufficient role" in res_denied["reply"]
 
     # Editor/owner regenerates via Telegram command
-    res_regen = handle_telegram_v4_command(ws, "owner", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
+    res_regen = handle_telegram_v4_command("123456789", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
     assert res_regen["ok"] is True
     job = AutomationJob.objects.get(id=res_regen["render_job_id"])
     assert job.payload["renderer_version"] == "organic-v2"
     assert job.payload["regenerate"] is True
 
     post.refresh_from_db()
+    assert post.diagnostics["notifications"]["render_started"]
     assert post.diagnostics["notifications"]["render_completed_preview"]
     assert post.diagnostics["media_history"][0]["media_urls"] == [old_url]
 
@@ -772,7 +786,7 @@ def test_regenerate_failed_job_and_preview_attribution_line():
     post.diagnostics = {"notifications": {"render_started": "2027-01-01T00:00:00+00:00"}}
     post.save()
 
-    res = handle_telegram_v4_command(ws, "owner", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
+    res = handle_telegram_v4_command("123456789", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
     assert res["ok"] is True
     job = AutomationJob.objects.get(id=res["render_job_id"])
     assert job.payload["renderer_version"] == "organic-v2"
