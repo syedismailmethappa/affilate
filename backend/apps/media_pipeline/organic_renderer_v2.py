@@ -150,6 +150,8 @@ def _focal_cover_crop_resize(
     img: Image.Image,
     target_w: int,
     target_h: int,
+    *,
+    crop_variant: str = "default",
 ) -> tuple[Image.Image, dict[str, Any]]:
     """Aspect-ratio-preserving cover crop anchored to detected subject focal point (zero distortion)."""
     src = img.convert("RGB")
@@ -174,6 +176,20 @@ def _focal_cover_crop_resize(
         top = max(0, min(sh - crop_h, cy - crop_h // 2))
         left = 0
 
+    if crop_variant == "cta_alternate":
+        # Distinct tighter, subtly shifted editorial crop (aspect-ratio preserving) for closing CTA reuse.
+        zoom_factor = 0.84
+        alt_w = max(1, int(round(crop_w * zoom_factor)))
+        alt_h = max(1, int(round(alt_w / target_ratio)))
+        if alt_h > crop_h:
+            alt_h = max(1, int(round(crop_h * zoom_factor)))
+            alt_w = max(1, int(round(alt_h * target_ratio)))
+        shift_x = int(round((crop_w - alt_w) * (0.78 if fx < 0.5 else 0.22)))
+        shift_y = int(round((crop_h - alt_h) * (0.72 if fy < 0.5 else 0.28)))
+        left = max(0, min(sw - alt_w, left + shift_x))
+        top = max(0, min(sh - alt_h, top + shift_y))
+        crop_w, crop_h = alt_w, alt_h
+
     cropped = src.crop((left, top, left + crop_w, top + crop_h))
     # Verify aspect ratio preserved before final uniform resize (never stretches)
     crop_ratio = crop_w / max(1, crop_h)
@@ -193,6 +209,7 @@ def _focal_cover_crop_resize(
         "focal_y": round(out_fy, 3),
         "ar_drift": round(ar_drift, 4),
         "stretched": False,
+        "crop_variant": crop_variant,
     }
 
 
@@ -431,6 +448,8 @@ def render_editorial_slide_v2(
     total_slides: int = 1,
     size: tuple[int, int] = (1080, 1350),
     require_real_photo: bool = True,
+    crop_variant: str = "default",
+    reused_for_cta: bool = False,
 ) -> dict[str, Any]:
     """Render one 100% full-bleed magazine carousel slide (no cards, no borders, no solid fills)."""
     w, h = size
@@ -465,7 +484,7 @@ def render_editorial_slide_v2(
         # Only reachable when explicitly invoked with require_real_photo=False
         raise RuntimeError(f"Slide {slide_index} missing photograph.")
 
-    img, crop_meta = _focal_cover_crop_resize(photo_img, w, h)
+    img, crop_meta = _focal_cover_crop_resize(photo_img, w, h, crop_variant=crop_variant)
     focal_y = float(crop_meta["focal_y"])
     warnings: list[str] = []
     if len(raw_heading.split()) > MAX_HEADLINE_WORDS:
@@ -484,7 +503,9 @@ def render_editorial_slide_v2(
     elif layout == "magazine_side_accent":
         text_zone = "left"
 
-    img = _apply_directional_scrim(img, zone=text_zone, top_alpha=175, bottom_alpha=215)
+    scrim_top = 185 if (reused_for_cta or layout == "magazine_cta_bleed") else 175
+    scrim_bottom = 225 if (reused_for_cta or layout == "magazine_cta_bleed") else 215
+    img = _apply_directional_scrim(img, zone=text_zone, top_alpha=scrim_top, bottom_alpha=scrim_bottom)
     draw = ImageDraw.Draw(img)
 
     margin_x = 64
@@ -619,6 +640,7 @@ def render_editorial_slide_v2(
         "headline_word_count": len(heading.split()),
         "text_zone": text_zone,
         "crop_meta": crop_meta,
+        "reused_for_cta": reused_for_cta,
         "clipping_warnings": warnings,
         "bytes": out.stat().st_size,
     }
@@ -636,6 +658,7 @@ def render_organic_carousel_v2(
     instagram_handle: str = "ismaa_products24l7",
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     recent_asset_ids: set[str] | None = None,
+    saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
     require_real_visuals: bool = True,
 ) -> dict[str, Any]:
     """Source unique real photographs and render a 100% full-bleed 1080x1350 editorial Carousel V2."""
@@ -650,6 +673,7 @@ def render_organic_carousel_v2(
             dest_dir=Path(mdir),
             workspace_authorized_assets=workspace_authorized_assets,
             used_asset_ids=recent_asset_ids,
+            saved_scene_selections=saved_scene_selections,
             download=True,
         )
         missing_slides = [
@@ -659,10 +683,20 @@ def render_organic_carousel_v2(
         ]
         if require_real_visuals and missing_slides:
             prov_summary = summarize_provider_diagnostics(visuals.get("provider_diagnostics"))
-            raise RuntimeError(
+            err = RuntimeError(
                 f"Carousel rejected by full-bleed gate: missing authorized real photography for slide(s) {missing_slides}. "
                 f"Providers=[{prov_summary}]. Checked authorized Cloudinary media, Wikimedia Commons, Openverse, and optional Pexels/Pixabay."
             )
+            err.partial_visuals = {  # type: ignore[attr-defined]
+                "counts": visuals["counts"],
+                "attributions": visuals["attributions"],
+                "scene_selections": visuals.get("scene_selections") or [],
+                "used_asset_ids": visuals["used_asset_ids"],
+                "provider_status": visuals["provider_status"],
+                "provider_diagnostics": visuals.get("provider_diagnostics") or {},
+                "errors": visuals["errors"],
+            }
+            raise err
 
         total = max(1, len(slides))
         results: list[dict[str, Any]] = []
@@ -679,6 +713,8 @@ def render_organic_carousel_v2(
                 slide_index=idx,
                 total_slides=total,
                 require_real_photo=require_real_visuals,
+                crop_variant=str(vis.get("crop_variant") or "default"),
+                reused_for_cta=bool(vis.get("reused_for_cta")),
             )
             results.append(res)
 
@@ -698,6 +734,7 @@ def render_organic_carousel_v2(
         "visuals": {
             "counts": visuals["counts"],
             "attributions": visuals["attributions"],
+            "scene_selections": visuals.get("scene_selections") or [],
             "used_asset_ids": visuals["used_asset_ids"],
             "provider_status": visuals["provider_status"],
             "provider_diagnostics": visuals.get("provider_diagnostics") or {},
@@ -798,14 +835,16 @@ def _build_scene_clip(
         ]
     else:
         # Focal-point cover crop photo at oversized resolution for silky Ken Burns motion (zero borders/stretching)
+        crop_variant = str(visual.get("crop_variant") or "default")
+        reused_cta = bool(visual.get("reused_for_cta"))
         prepped = tmp_dir / f"prepped_scene_{scene_index:02d}.jpg"
         with Image.open(str(local_path)) as raw:
-            cropped, _ = _focal_cover_crop_resize(raw, 1296, 2304)
-            cropped = ImageEnhance.Contrast(cropped).enhance(1.05)
-            cropped = ImageEnhance.Color(cropped).enhance(1.08)
+            cropped, _ = _focal_cover_crop_resize(raw, 1296, 2304, crop_variant=crop_variant)
+            cropped = ImageEnhance.Contrast(cropped).enhance(1.08 if reused_cta else 1.05)
+            cropped = ImageEnhance.Color(cropped).enhance(1.02 if reused_cta else 1.08)
             cropped.save(str(prepped), format="JPEG", quality=93)
 
-        mode = scene_index % 4
+        mode = 2 if reused_cta else (scene_index % 4)
         if mode == 1:
             zp = "z='min(zoom+0.0014,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
         elif mode == 2:
@@ -814,9 +853,10 @@ def _build_scene_clip(
             zp = f"z='1.13':x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)'"
         else:
             zp = f"z='1.13':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)*(on/{frames})'"
+        tone = "eq=contrast=1.06:saturation=1.02:brightness=-0.06" if reused_cta else "eq=contrast=1.04:saturation=1.06"
         vf = (
             f"zoompan={zp}:d={frames}:s=1080x1920:fps=30,"
-            "setsar=1,eq=contrast=1.04:saturation=1.06,"
+            f"setsar=1,{tone},"
             "format=yuv420p"
         )
         cmd = [
@@ -925,6 +965,7 @@ def render_organic_reel_v2(
     cta_text: str = "",
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     recent_asset_ids: set[str] | None = None,
+    saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
     last_used_track_id: str | None = None,
     voice_name: str | None = None,
     tts_provider: str | None = None,
@@ -958,6 +999,7 @@ def render_organic_reel_v2(
             dest_dir=tmp / "stock",
             workspace_authorized_assets=workspace_authorized_assets,
             used_asset_ids=recent_asset_ids,
+            saved_scene_selections=saved_scene_selections,
             download=True,
         )
         missing_scenes = [
@@ -967,10 +1009,20 @@ def render_organic_reel_v2(
         ]
         if require_real_visuals and missing_scenes:
             prov_summary = summarize_provider_diagnostics(visuals.get("provider_diagnostics"))
-            raise RuntimeError(
+            err = RuntimeError(
                 f"Reel rejected by full-bleed gate: missing authorized real footage/photography for scene(s) {missing_scenes}. "
                 f"Providers=[{prov_summary}]. Checked authorized Cloudinary media, Wikimedia Commons, Openverse, and optional Pexels/Pixabay."
             )
+            err.partial_visuals = {  # type: ignore[attr-defined]
+                "counts": visuals["counts"],
+                "attributions": visuals["attributions"],
+                "scene_selections": visuals.get("scene_selections") or [],
+                "used_asset_ids": visuals["used_asset_ids"],
+                "provider_status": visuals["provider_status"],
+                "provider_diagnostics": visuals.get("provider_diagnostics") or {},
+                "errors": visuals["errors"],
+            }
+            raise err
 
         # 2. Natural Tamil/English voiceover + auto-ducked authorized background music
         tts_info = synthesize_organic_narration(
@@ -1108,6 +1160,7 @@ def render_organic_reel_v2(
         "visuals": {
             "counts": visuals["counts"],
             "attributions": visuals["attributions"],
+            "scene_selections": visuals.get("scene_selections") or [],
             "used_asset_ids": visuals["used_asset_ids"],
             "provider_status": visuals["provider_status"],
             "provider_diagnostics": visuals.get("provider_diagnostics") or {},

@@ -49,6 +49,8 @@ from apps.media_pipeline.stock_media import (
     build_scene_search_queries,
     classify_commercial_license,
     has_watermark_or_nonphoto_markers,
+    is_cta_scene,
+    license_allows_modification,
     reset_provider_runtime_state,
     resolve_scene_visuals,
     score_visual_relevance,
@@ -907,3 +909,293 @@ def test_pexels_download_failure_falls_through_to_wikimedia_commons(tmp_path: Pa
     assert "wikimedia_commons:" in summary
     assert "dl_fail=" in summary
     assert "super-secret-key" not in summary
+
+
+def test_cta_uses_topic_keywords_and_prefers_unused_photo(tmp_path: Path):
+    reset_provider_runtime_state()
+    scenes = [
+        {"kind": "cover", "heading": "Smartphone Battery Care", "scene_keywords": ["smartphone charging desk"]},
+        {"kind": "cta", "heading": "Follow ISMAA", "body": "Save & follow @ismaa_products24l7 for daily tips.", "scene_keywords": ["Follow ISMAA"]},
+    ]
+    assert is_cta_scene(scenes[0]) is False
+    assert is_cta_scene(scenes[1]) is True
+
+    cta_queries = build_scene_search_queries(
+        category="smartphone_tips",
+        topic_key="phone_battery_care_basics",
+        scene_heading="Follow ISMAA",
+        scene_body="Save & follow @ismaa_products24l7",
+        scene_keywords=["Follow ISMAA"],
+        is_cta=True,
+        topic_keywords=["smartphone charging desk"],
+    )
+    assert cta_queries[0] == "smartphone charging desk"
+    assert all("follow ismaa" not in q.lower() for q in cta_queries)
+
+    ws_assets = [
+        {
+            "asset_id": "ws:phone_1",
+            "kind": "image",
+            "url": "https://res.cloudinary.com/demo/image/upload/phone_1.jpg",
+            "width": 1200,
+            "height": 1500,
+            "title": "smartphone charging desk setup",
+            "tags": ["smartphone", "charging", "desk"],
+            "commercial_use_allowed": True,
+            "license": "Workspace Authorized Commercial Media",
+        },
+        {
+            "asset_id": "ws:phone_2",
+            "kind": "image",
+            "url": "https://res.cloudinary.com/demo/image/upload/phone_2.jpg",
+            "width": 1200,
+            "height": 1500,
+            "title": "smartphone battery charging cable",
+            "tags": ["smartphone", "battery", "charging", "desk"],
+            "commercial_use_allowed": True,
+            "license": "Workspace Authorized Commercial Media",
+        },
+    ]
+
+    def _dl(cand, dest, stem):
+        p = dest / f"{stem}.jpg"
+        p.write_bytes(b"img")
+        return p
+
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "false", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_dl):
+        res = resolve_scene_visuals(
+            scenes=scenes,
+            category="smartphone_tips",
+            topic_key="phone_battery_care_basics",
+            prefer_video=False,
+            dest_dir=tmp_path,
+            workspace_authorized_assets=ws_assets,
+            download=True,
+        )
+
+    assert res["scenes"][0]["asset_id"] == "ws:phone_1"
+    assert res["scenes"][1]["asset_id"] == "ws:phone_2"
+    assert res["scenes"][1]["is_cta"] is True
+    assert res["scenes"][1]["reused_for_cta"] is False
+    assert res["scenes"][1]["crop_variant"] == "cta_alternate"
+    assert res["counts"]["cta_reused"] == 0
+
+
+def test_cta_fallback_reuses_modifiable_photo_preserves_retries_and_validates(tmp_path: Path):
+    reset_provider_runtime_state()
+    scenes = [
+        {"kind": "cover", "heading": "Protect Phone Battery", "scene_keywords": ["smartphone charging desk"]},
+        {"kind": "tip", "heading": "Avoid Overheating", "scene_keywords": ["smartphone battery heat"]},
+        {"kind": "tip", "heading": "Lower Brightness", "scene_keywords": ["smartphone screen brightness"]},
+        {"kind": "tip", "heading": "Use Certified Adapter", "scene_keywords": ["usb charging adapter"]},
+        {"kind": "tip", "heading": "Unplug Overnight", "scene_keywords": ["smartphone nightstand charging"]},
+        {"kind": "cta", "heading": "Follow ISMAA", "body": "Save & follow for daily guides.", "scene_keywords": ["Follow ISMAA"]},
+    ]
+    ws_assets = [
+        {
+            "asset_id": f"ws:p{i}",
+            "kind": "image",
+            "url": f"https://res.cloudinary.com/demo/image/upload/p{i}.jpg",
+            "width": 1200,
+            "height": 1500,
+            "title": "smartphone battery charging desk adapter brightness nightstand heat usb screen",
+            "tags": ["smartphone", "battery", "charging", "desk", "adapter", "usb", "brightness", "nightstand", "heat", "screen"],
+            "commercial_use_allowed": True,
+            "license": "CC0 1.0",
+            "attribution": f"Creator {i}",
+        }
+        for i in range(1, 6)
+    ]
+    dl_calls: list[str] = []
+
+    def _dl(cand, dest, stem):
+        dl_calls.append(str(cand["asset_id"]))
+        p = dest / f"{stem}.jpg"
+        p.write_bytes(b"imgbytes")
+        return p
+
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "false", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_dl):
+        res = resolve_scene_visuals(
+            scenes=scenes,
+            category="smartphone_tips",
+            topic_key="phone_battery_care_basics",
+            prefer_video=False,
+            dest_dir=tmp_path / "run1",
+            workspace_authorized_assets=ws_assets,
+            download=True,
+        )
+
+    assert len(res["scenes"]) == 6
+    assert res["counts"]["illustration"] == 0
+    assert res["counts"]["cta_reused"] == 1
+    cta_scene = res["scenes"][5]
+    assert cta_scene["reused_for_cta"] is True
+    assert cta_scene["reused_from_scene_index"] == 1
+    assert cta_scene["asset_id"] == "ws:p1"
+    assert cta_scene["crop_variant"] == "cta_alternate"
+    assert cta_scene["modification_allowed"] is True
+    assert Path(cta_scene["local_path"]).exists()
+    assert len(res["scene_selections"]) == 5
+
+    # Retry preserves slides 1-5 via saved_scene_selections
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "false", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_dl):
+        retry_res = resolve_scene_visuals(
+            scenes=scenes,
+            category="smartphone_tips",
+            topic_key="phone_battery_care_basics",
+            prefer_video=False,
+            dest_dir=tmp_path / "run2",
+            workspace_authorized_assets=[],
+            saved_scene_selections=res["scene_selections"],
+            download=True,
+        )
+
+    assert [s["asset_id"] for s in retry_res["scenes"][:5]] == [f"ws:p{i}" for i in range(1, 6)]
+    assert all(s["preserved_from_retry"] is True for s in retry_res["scenes"][:5])
+    assert retry_res["scenes"][5]["reused_for_cta"] is True
+    assert retry_res["scenes"][5]["asset_id"] == "ws:p1"
+
+    # Carousel validator accepts valid CTA reuse with warning, rejects non-CTA duplicate & ND reuse
+    assert license_allows_modification("CC0 1.0", "", commercial_use_allowed=True) is True
+    assert license_allows_modification("CC BY-ND 4.0", "", commercial_use_allowed=True) is False
+    dummy_jpg = tmp_path / "slide.jpg"
+    dummy_jpg.write_bytes(b"\x00" * 25000)
+    slide_results = [
+        {"path": str(dummy_jpg), "format": "jpeg", "width": 1080, "height": 1350, "bytes": 25000, "layout": f"magazine_layout_{i % 3}", "has_photo": True, "headline": "Keep battery healthy daily", "headline_word_count": 4}
+        for i in range(6)
+    ]
+    with patch("apps.media_pipeline.quality_validator.analyze_full_bleed_image", return_value={"ok": True, "has_borders": False, "is_blank": False, "error": ""}):
+        q_ok = validate_rendered_carousel_quality(
+            slide_results,
+            language="en",
+            visual_meta=res,
+            raqm_enabled=True,
+            combined_text="Protect smartphone battery daily",
+            require_full_bleed=True,
+        )
+        assert q_ok["passed"] is True, q_ok["errors"]
+        assert any("reused authorized carousel photo" in w.lower() for w in q_ok["warnings"])
+
+        bad_meta = {
+            **res,
+            "attributions": [
+                {**a, "modification_allowed": False} if a.get("reused_for_cta") else a
+                for a in res["attributions"]
+            ],
+        }
+        q_nd = validate_rendered_carousel_quality(
+            slide_results,
+            language="en",
+            visual_meta=bad_meta,
+            raqm_enabled=True,
+            combined_text="Protect smartphone battery daily",
+            require_full_bleed=True,
+        )
+        assert q_nd["passed"] is False
+        assert any("does not permit modification" in e.lower() for e in q_nd["errors"])
+
+        dup_non_cta = {
+            **res,
+            "attributions": [
+                {**a, "reused_for_cta": False} if a.get("reused_for_cta") else a
+                for a in res["attributions"]
+            ],
+        }
+        q_dup = validate_rendered_carousel_quality(
+            slide_results,
+            language="en",
+            visual_meta=dup_non_cta,
+            raqm_enabled=True,
+            combined_text="Protect smartphone battery daily",
+            require_full_bleed=True,
+        )
+        assert q_dup["passed"] is False
+        assert any("duplicate" in e.lower() for e in q_dup["errors"])
+
+    # Reel validator applies the exact same closing CTA reuse rule
+    fake_mp4 = tmp_path / "reel.mp4"
+    fake_mp4.write_bytes(b"mp4")
+    with patch("apps.media_pipeline.quality_validator.probe_video_streams", return_value={
+        "ok": True, "width": 1080, "height": 1920, "video_codec": "h264", "pix_fmt": "yuv420p",
+        "sar": "1:1", "sar_ratio": 1.0, "fps": 30.0, "duration_seconds": 20.0,
+        "audio_codec": "aac", "has_audio": True,
+    }), patch("apps.media_pipeline.quality_validator.analyze_audio_loudness", return_value={
+        "ok": True, "is_silent": False, "mean_volume_db": -16.0, "max_volume_db": -2.0,
+    }), patch("apps.media_pipeline.quality_validator.detect_static_frames", return_value={
+        "ok": True, "samples": 20, "static_frames": 1, "static_ratio": 0.05, "avg_motion": 0.5, "error": "",
+    }), patch("apps.media_pipeline.quality_validator.detect_borders_and_blank_frames", return_value={
+        "ok": True, "has_borders": False, "is_blank": False, "error": "",
+    }):
+        q_reel = validate_rendered_reel_quality(
+            fake_mp4,
+            language="en",
+            visual_meta=res,
+            raqm_enabled=True,
+            script_text="Protect smartphone battery daily.",
+            require_full_bleed=True,
+            layout_variety_count=3,
+        )
+    assert q_reel["passed"] is True, q_reel["errors"]
+    assert any("reused authorized reel photo" in w.lower() for w in q_reel["warnings"])
+
+
+def test_cta_fallback_never_reuses_non_modifiable_nd_photo(tmp_path: Path):
+    reset_provider_runtime_state()
+    nd_scenes = [
+        {"kind": "cover", "heading": "Smartphone Care", "scene_keywords": ["smartphone charging desk"]},
+        {"kind": "cta", "heading": "Follow ISMAA", "scene_keywords": ["Follow ISMAA"]},
+    ]
+    nd_saved = [
+        {
+            "scene_index": 1,
+            "asset_id": "test:nd1",
+            "source": "openverse",
+            "kind": "image",
+            "url": "https://images.example.org/nd1.jpg",
+            "width": 1200,
+            "height": 1500,
+            "relevance_score": 0.9,
+            "license_rank": 1,
+            "license": "CC BY-ND 4.0",
+            "license_url": "https://creativecommons.org/licenses/by-nd/4.0/",
+            "commercial_use_allowed": True,
+            "modification_allowed": False,
+        }
+    ]
+
+    def _dl(cand, dest, stem):
+        p = dest / f"{stem}.jpg"
+        p.write_bytes(b"imgbytes")
+        return p
+
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "false", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_dl):
+        r_nd = resolve_scene_visuals(
+            scenes=nd_scenes,
+            category="smartphone_tips",
+            topic_key="nd_test",
+            prefer_video=False,
+            dest_dir=tmp_path,
+            saved_scene_selections=nd_saved,
+            download=True,
+        )
+
+    assert r_nd["scenes"][1]["reused_for_cta"] is False
+    assert r_nd["scenes"][1]["source"] == "original_illustration"
+
+

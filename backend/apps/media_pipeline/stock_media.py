@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -399,6 +400,85 @@ def classify_commercial_license(license_short: str, license_url: str = "", usage
     return False, 0, str(license_short or usage_terms).strip()[:80]
 
 
+def is_cta_scene(scene: dict[str, Any] | None) -> bool:
+    """Detect closing Call-To-Action slides/scenes strictly via kind='cta'."""
+    if not isinstance(scene, dict):
+        return False
+    return str(scene.get("kind") or "").strip().lower() == "cta"
+
+
+def license_allows_modification(
+    license_label: str,
+    license_url: str = "",
+    *,
+    commercial_use_allowed: bool = False,
+) -> bool:
+    """Return True only when commercial use AND visual modification/re-cropping are permitted."""
+    if not commercial_use_allowed:
+        return False
+    combined = f" {str(license_label or '')} {str(license_url or '')} ".lower()
+    if any(tok in combined for tok in ("noderivatives", "no-derivatives", "noderivs", "by-nd", "-nd-", "/nd/", " nd ", "fair use", "fair-use", "noncommercial", "non-commercial", "by-nc", "-nc-", "/nc/", " nc ", "all rights reserved")):
+        return False
+    if re.search(r"\b(?:nc|nd)\b", combined):
+        return False
+    if "workspace authorized" in combined or "original work" in combined:
+        return True
+    allowed, _, _ = classify_commercial_license(license_label, license_url)
+    return allowed
+
+
+_GENERIC_CTA_PHRASES = (
+    "follow ismaa",
+    "save & follow",
+    "save and follow",
+    "bookmark",
+    "follow for more",
+    "subscribe",
+    "like and share",
+)
+
+
+def _is_generic_cta_keyword(kw: str) -> bool:
+    low = re.sub(r"\s+", " ", (kw or "").strip().lower())
+    if not low:
+        return True
+    if any(phrase in low for phrase in _GENERIC_CTA_PHRASES):
+        return True
+    tokens = _tokenize_keywords(low)
+    cta_words = {"follow", "save", "share", "bookmark", "like", "comment", "daily", "tips", "ismaa", "check", "checklist"}
+    return bool(tokens) and tokens.issubset(cta_words)
+
+
+def _collect_topic_keywords_from_scenes(scenes: list[dict[str, Any]]) -> list[str]:
+    """Gather clean English photographic keywords from non-CTA slides/scenes of the same carousel/reel."""
+    collected: list[str] = []
+
+    def _add(q: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
+        if cleaned and len(cleaned) >= 3 and not _is_generic_cta_keyword(cleaned):
+            if cleaned.lower() not in {x.lower() for x in collected}:
+                collected.append(cleaned)
+
+    for sc in scenes:
+        if not isinstance(sc, dict) or is_cta_scene(sc):
+            continue
+        raw_kws = sc.get("scene_keywords")
+        if isinstance(raw_kws, list):
+            for kw in raw_kws:
+                raw = str(kw).strip()
+                if re.search(r"[\u0B80-\u0BFF]", raw):
+                    for mapped in _translate_tamil_hints_to_english(raw):
+                        _add(mapped)
+                else:
+                    _add(raw)
+        for mapped in _translate_tamil_hints_to_english(f"{sc.get('heading') or ''} {sc.get('body') or ''}"):
+            _add(mapped)
+        heading_tokens = [w for w in _tokenize_keywords(str(sc.get("heading") or "")) if len(w) >= 3][:4]
+        if heading_tokens:
+            _add(" ".join(heading_tokens))
+    return collected[:6]
+
+
 def _is_blocked_host(url: str) -> bool:
     low = (url or "").lower()
     host = urlparse(low).hostname or ""
@@ -448,38 +528,58 @@ def build_scene_search_queries(
     scene_heading: str = "",
     scene_body: str = "",
     scene_keywords: list[str] | None = None,
+    is_cta: bool = False,
+    topic_keywords: list[str] | None = None,
 ) -> list[str]:
-    """Generate clean, concrete English photographic search queries for both English and Tamil scenes."""
+    """Generate clean, concrete English photographic search queries for English, Tamil, and CTA scenes."""
     queries: list[str] = []
 
-    def _add(q: str) -> None:
+    def _add(q: str, *, skip_generic_cta: bool = False) -> None:
         cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
-        if cleaned and len(cleaned) >= 3 and cleaned.lower() not in {x.lower() for x in queries}:
+        if not cleaned or len(cleaned) < 3:
+            return
+        if skip_generic_cta and _is_generic_cta_keyword(cleaned):
+            return
+        if cleaned.lower() not in {x.lower() for x in queries}:
             queries.append(cleaned)
 
-    # 1. Explicit English scene keywords (or Tamil tokens translated via map)
-    if scene_keywords:
-        for kw in scene_keywords:
-            raw = str(kw).strip()
-            if re.search(r"[\u0B80-\u0BFF]", raw):
-                for mapped in _translate_tamil_hints_to_english(raw):
-                    _add(mapped)
-            else:
-                _add(raw)
+    if is_cta:
+        # For closing CTA slides/scenes, derive visual queries from the original topic — never "Follow ISMAA".
+        if topic_keywords:
+            for kw in topic_keywords:
+                _add(kw, skip_generic_cta=True)
+        if scene_keywords:
+            for kw in scene_keywords:
+                raw = str(kw).strip()
+                if re.search(r"[\u0B80-\u0BFF]", raw):
+                    for mapped in _translate_tamil_hints_to_english(raw):
+                        _add(mapped, skip_generic_cta=True)
+                else:
+                    _add(raw, skip_generic_cta=True)
+    else:
+        # 1. Explicit English scene keywords (or Tamil tokens translated via map)
+        if scene_keywords:
+            for kw in scene_keywords:
+                raw = str(kw).strip()
+                if re.search(r"[\u0B80-\u0BFF]", raw):
+                    for mapped in _translate_tamil_hints_to_english(raw):
+                        _add(mapped)
+                else:
+                    _add(raw)
 
-    # 2. Tamil heading/body automatic English translation
-    for mapped in _translate_tamil_hints_to_english(f"{scene_heading} {scene_body}"):
-        _add(mapped)
+        # 2. Tamil heading/body automatic English translation
+        for mapped in _translate_tamil_hints_to_english(f"{scene_heading} {scene_body}"):
+            _add(mapped)
 
-    # 3. Clean English heading tokens
-    heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
-    if heading_tokens:
-        _add(" ".join(heading_tokens))
+        # 3. Clean English heading tokens
+        heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
+        if heading_tokens:
+            _add(" ".join(heading_tokens))
 
     # 4. Topic-key English hint (e.g. phone_charging_habits -> phone charging habits)
     topic_tokens = [w for w in _tokenize_keywords((topic_key or "").replace("_", " ")) if len(w) >= 3][:3]
     if topic_tokens:
-        _add(" ".join(topic_tokens))
+        _add(" ".join(topic_tokens), skip_generic_cta=is_cta)
 
     # 5. Category photographic fallbacks
     base_map: dict[str, list[str]] = {
@@ -1281,16 +1381,20 @@ def resolve_scene_visuals(
     dest_dir: Path,
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     used_asset_ids: set[str] | None = None,
+    saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
     download: bool = True,
 ) -> dict[str, Any]:
     """Source unique, relevant, commercially reusable visuals for every scene.
 
     Priority order:
+    0. Previously succeeded slide selections preserved across retries (when safe & valid)
     1. Authorized Cloudinary / workspace MediaAssets (strict keyword relevance match)
     2. Optional Pexels API (when PEXELS_API_KEY is configured and not cooling down)
     3. Optional Pixabay API (when PIXABAY_API_KEY is configured and not rate limited)
     4. Wikimedia Commons official MediaWiki API (no API key; prefers CC0 / Public Domain)
     5. Openverse official API (anonymous free access; prefers CC0 / Public Domain Mark)
+    6. Closing CTA fallback ONLY (kind='cta'): reuse an authorized, modification-permitted
+       photo from the same carousel/reel with an alternate crop when no unused photo exists.
     """
     pexels_key = _get_env_setting("PEXELS_API_KEY")
     pixabay_key = _get_env_setting("PIXABAY_API_KEY")
@@ -1302,6 +1406,29 @@ def resolve_scene_visuals(
     seen_urls: set[str] = set()
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    saved_by_idx: dict[int, dict[str, Any]] = {}
+    if isinstance(saved_scene_selections, dict):
+        for k, v in saved_scene_selections.items():
+            if isinstance(v, dict):
+                try:
+                    saved_by_idx[int(k)] = v
+                except (TypeError, ValueError):
+                    continue
+    elif isinstance(saved_scene_selections, list):
+        for item in saved_scene_selections:
+            if isinstance(item, dict) and item.get("scene_index"):
+                try:
+                    saved_by_idx[int(item["scene_index"])] = item
+                except (TypeError, ValueError):
+                    continue
+
+    # Pre-reserve all valid saved slide IDs/URLs so a later retry on slide 6 never steals slide 1-5's photo.
+    for sidx, sv in saved_by_idx.items():
+        if 1 <= sidx <= len(scenes) and sv.get("commercial_use_allowed") and sv.get("asset_id") and sv.get("url"):
+            if not sv.get("reused_for_cta"):
+                seen_ids.add(str(sv["asset_id"]))
+                seen_urls.add(str(sv["url"]).strip())
+
     provider_diagnostics: dict[str, dict[str, Any]] = {
         "workspace_authorized": _new_provider_diag(bool(workspace_authorized_assets)),
         "pexels": _new_provider_diag(bool(pexels_key)),
@@ -1311,6 +1438,7 @@ def resolve_scene_visuals(
     }
 
     resolved_scenes: list[dict[str, Any]] = []
+    scene_selections: list[dict[str, Any]] = []
     stock_count = 0
     video_count = 0
     photo_count = 0
@@ -1318,8 +1446,11 @@ def resolve_scene_visuals(
     workspace_count = 0
     wikimedia_count = 0
     openverse_count = 0
+    cta_reused_count = 0
     attributions: list[dict[str, Any]] = []
     errors: list[str] = []
+
+    topic_keywords = _collect_topic_keywords_from_scenes(scenes)
 
     # Prioritize Cloudinary workspace media first among authorized assets
     ws_pool = [
@@ -1346,49 +1477,108 @@ def resolve_scene_visuals(
             return cand, None
         return None, None
 
+    def _select_cta_reuse_candidate() -> dict[str, Any] | None:
+        eligible = [
+            rs for rs in resolved_scenes
+            if rs.get("kind") == "image"
+            and rs.get("commercial_use_allowed")
+            and not rs.get("reused_for_cta")
+            and float(rs.get("relevance_score") or 0.0) >= min_rel
+            and license_allows_modification(
+                str(rs.get("license") or ""),
+                str(rs.get("license_url") or ""),
+                commercial_use_allowed=True,
+            )
+            and (not download or (rs.get("local_path") and Path(str(rs["local_path"])).exists()))
+        ]
+        if not eligible:
+            return None
+        # Prefer highest license rank (CC0/PD > CC BY > CC BY-SA), then cover/first slide, then highest relevance.
+        eligible.sort(
+            key=lambda r: (
+                int(r.get("license_rank") or 0),
+                1 if int(r.get("scene_index") or 0) == 1 else 0,
+                float(r.get("relevance_score") or 0.0),
+            ),
+            reverse=True,
+        )
+        return eligible[0]
+
     for idx, scene in enumerate(scenes, start=1):
         heading = str(scene.get("heading") or "").strip()
         body = str(scene.get("body") or "").strip()
         custom_kws = scene.get("scene_keywords") if isinstance(scene.get("scene_keywords"), list) else None
+        cta_flag = is_cta_scene(scene)
         queries = build_scene_search_queries(
             category=category,
             topic_key=topic_key,
             scene_heading=heading,
             scene_body=body,
             scene_keywords=custom_kws,
+            is_cta=cta_flag,
+            topic_keywords=topic_keywords,
         )
         picked: dict[str, Any] | None = None
         local_path: str | None = None
+        preserved_from_retry = False
+
+        # 0. Restore previously succeeded slide selection on retries (only if valid, authorized & downloadable)
+        saved = saved_by_idx.get(idx)
+        if (
+            saved
+            and saved.get("commercial_use_allowed")
+            and saved.get("asset_id")
+            and saved.get("url")
+            and not saved.get("reused_for_cta")
+        ):
+            try:
+                _safe_validate_url(str(saved["url"]))
+                if download:
+                    dl_saved = download_stock_asset(saved, dest_dir, f"scene_{idx:02d}_saved_{saved.get('source', 'media')}")
+                    if dl_saved is not None:
+                        picked = dict(saved)
+                        local_path = str(dl_saved)
+                        preserved_from_retry = True
+                else:
+                    picked = dict(saved)
+                    preserved_from_retry = True
+            except Exception as exc:
+                errors.append(f"saved_selection_invalid:s{idx}:{type(exc).__name__}")
+            if picked is None:
+                # Release reservation so normal fallback can re-source this slide
+                seen_ids.discard(str(saved["asset_id"]))
+                seen_urls.discard(str(saved["url"]).strip())
 
         # 1. Existing authorized Cloudinary / workspace media (strict relevance match — never unrelated)
-        ws_diag = provider_diagnostics["workspace_authorized"]
-        ws_candidates: list[dict[str, Any]] = []
-        for wa in ws_pool:
-            wa_id = str(wa.get("asset_id") or wa.get("id") or f"workspace:{wa.get('url')}")
-            wa_url = str(wa.get("url") or "").strip()
-            if wa_id in seen_ids or wa_url in seen_urls:
-                continue
-            ws_diag["attempts"] += 1
-            meta_txt = _workspace_asset_text(wa)
-            best_rel = max((score_visual_relevance(q, meta_txt) for q in queries[:3]), default=0.0)
-            if best_rel >= min_rel:
-                ws_diag["hits"] += 1
-                ws_candidates.append({
-                    **wa,
-                    "asset_id": wa_id,
-                    "source": "workspace_authorized",
-                    "relevance_score": best_rel,
-                    "license_rank": 3,
-                    "license": str(wa.get("license") or "Workspace Authorized Commercial Media"),
-                    "attribution": str(wa.get("attribution") or "Authorized workspace asset"),
-                    "provenance": "Workspace Cloudinary Media Library",
-                    "commercial_use_allowed": True,
-                    "query": queries[0] if queries else category,
-                })
-            else:
-                ws_diag["rejected_relevance"] += 1
-        if ws_candidates:
-            picked, local_path = _try_pick_and_download(ws_candidates, idx)
+        if picked is None:
+            ws_diag = provider_diagnostics["workspace_authorized"]
+            ws_candidates: list[dict[str, Any]] = []
+            for wa in ws_pool:
+                wa_id = str(wa.get("asset_id") or wa.get("id") or f"workspace:{wa.get('url')}")
+                wa_url = str(wa.get("url") or "").strip()
+                if wa_id in seen_ids or wa_url in seen_urls:
+                    continue
+                ws_diag["attempts"] += 1
+                meta_txt = _workspace_asset_text(wa)
+                best_rel = max((score_visual_relevance(q, meta_txt) for q in queries[:3]), default=0.0)
+                if best_rel >= min_rel:
+                    ws_diag["hits"] += 1
+                    ws_candidates.append({
+                        **wa,
+                        "asset_id": wa_id,
+                        "source": "workspace_authorized",
+                        "relevance_score": best_rel,
+                        "license_rank": 3,
+                        "license": str(wa.get("license") or "Workspace Authorized Commercial Media"),
+                        "attribution": str(wa.get("attribution") or "Authorized workspace asset"),
+                        "provenance": "Workspace Cloudinary Media Library",
+                        "commercial_use_allowed": True,
+                        "query": queries[0] if queries else category,
+                    })
+                else:
+                    ws_diag["rejected_relevance"] += 1
+            if ws_candidates:
+                picked, local_path = _try_pick_and_download(ws_candidates, idx)
 
         # 2. Optional Pexels & Pixabay APIs (videos first for Reels when available, then photos)
         if picked is None and (pexels_key or pixabay_key):
@@ -1477,6 +1667,11 @@ def resolve_scene_visuals(
                 video_count += 1
             else:
                 photo_count += 1
+            mod_ok = license_allows_modification(
+                str(picked.get("license") or ""),
+                str(picked.get("license_url") or ""),
+                commercial_use_allowed=True,
+            )
             meta = {
                 "scene_index": idx,
                 "asset_id": picked["asset_id"],
@@ -1494,10 +1689,99 @@ def resolve_scene_visuals(
                 "license_url": picked.get("license_url", ""),
                 "provenance": picked.get("provenance", ""),
                 "commercial_use_allowed": True,
+                "modification_allowed": mod_ok,
                 "query": picked.get("query", ""),
+                "is_cta": cta_flag,
+                "reused_for_cta": False,
+                "crop_variant": "cta_alternate" if cta_flag else "default",
+                "preserved_from_retry": preserved_from_retry,
             }
             resolved_scenes.append(meta)
             attributions.append({k: v for k, v in meta.items() if k != "local_path"})
+            if picked.get("url"):
+                scene_selections.append({
+                    **{k: v for k, v in meta.items() if k != "local_path"},
+                    "url": str(picked["url"]).strip(),
+                })
+        elif cta_flag:
+            # 5. Closing CTA fallback: reuse a modification-permitted photo from the same carousel/reel
+            reuse_src = _select_cta_reuse_candidate()
+            if reuse_src is not None:
+                reused_local: str | None = None
+                if download and reuse_src.get("local_path"):
+                    src_file = Path(str(reuse_src["local_path"]))
+                    ext = src_file.suffix or ".jpg"
+                    dst_file = dest_dir / f"scene_{idx:02d}_cta_reuse{ext}"
+                    shutil.copy2(src_file, dst_file)
+                    reused_local = str(dst_file)
+                src_name = str(reuse_src["source"])
+                if src_name == "workspace_authorized":
+                    workspace_count += 1
+                else:
+                    stock_count += 1
+                    if src_name == "wikimedia_commons":
+                        wikimedia_count += 1
+                    elif src_name == "openverse":
+                        openverse_count += 1
+                photo_count += 1
+                cta_reused_count += 1
+                base_attr = str(reuse_src.get("attribution") or "").strip()
+                cta_attr = f"{base_attr} (re-cropped for closing CTA)".strip() if base_attr else "Re-cropped same-topic photo for closing CTA"
+                meta = {
+                    "scene_index": idx,
+                    "asset_id": reuse_src["asset_id"],
+                    "source": src_name,
+                    "kind": "image",
+                    "local_path": reused_local,
+                    "source_page_url": reuse_src.get("source_page_url", ""),
+                    "width": reuse_src.get("width"),
+                    "height": reuse_src.get("height"),
+                    "relevance_score": reuse_src.get("relevance_score", 0.0),
+                    "license_rank": reuse_src.get("license_rank", 1),
+                    "creator": reuse_src.get("creator", ""),
+                    "attribution": cta_attr,
+                    "license": reuse_src.get("license", ""),
+                    "license_url": reuse_src.get("license_url", ""),
+                    "provenance": reuse_src.get("provenance", ""),
+                    "commercial_use_allowed": True,
+                    "modification_allowed": True,
+                    "query": queries[0] if queries else category,
+                    "is_cta": True,
+                    "reused_for_cta": True,
+                    "reused_from_scene_index": reuse_src.get("scene_index"),
+                    "crop_variant": "cta_alternate",
+                    "preserved_from_retry": False,
+                }
+                resolved_scenes.append(meta)
+                attributions.append({k: v for k, v in meta.items() if k != "local_path"})
+            else:
+                illustration_count += 1
+                meta = {
+                    "scene_index": idx,
+                    "asset_id": f"illustration:{topic_key}:s{idx}",
+                    "source": "original_illustration",
+                    "kind": "illustration",
+                    "local_path": None,
+                    "source_page_url": "",
+                    "width": 1080,
+                    "height": 1920 if prefer_video else 1350,
+                    "relevance_score": 0.0,
+                    "license_rank": 3,
+                    "creator": "ISMAA Original Vector Engine",
+                    "attribution": "Original topic-specific editorial illustration (ISMAA)",
+                    "license": "Original Work (Commercial Use Permitted)",
+                    "license_url": "",
+                    "provenance": "Internal generator (no matching modifiable photo found for CTA)",
+                    "commercial_use_allowed": True,
+                    "modification_allowed": True,
+                    "query": queries[0] if queries else category,
+                    "is_cta": True,
+                    "reused_for_cta": False,
+                    "crop_variant": "default",
+                    "preserved_from_retry": False,
+                }
+                resolved_scenes.append(meta)
+                attributions.append({k: v for k, v in meta.items() if k != "local_path"})
         else:
             illustration_count += 1
             meta = {
@@ -1517,7 +1801,12 @@ def resolve_scene_visuals(
                 "license_url": "",
                 "provenance": "Internal generator (no matching licensed photo found)",
                 "commercial_use_allowed": True,
+                "modification_allowed": True,
                 "query": queries[0] if queries else category,
+                "is_cta": False,
+                "reused_for_cta": False,
+                "crop_variant": "default",
+                "preserved_from_retry": False,
             }
             resolved_scenes.append(meta)
             attributions.append({k: v for k, v in meta.items() if k != "local_path"})
@@ -1525,7 +1814,8 @@ def resolve_scene_visuals(
     return {
         "scenes": resolved_scenes,
         "attributions": attributions,
-        "used_asset_ids": [a["asset_id"] for a in attributions if not a["asset_id"].startswith("illustration:")],
+        "scene_selections": scene_selections,
+        "used_asset_ids": list(dict.fromkeys(a["asset_id"] for a in attributions if not a["asset_id"].startswith("illustration:"))),
         "counts": {
             "total": len(scenes),
             "stock": stock_count,
@@ -1534,6 +1824,7 @@ def resolve_scene_visuals(
             "openverse": openverse_count,
             "video": video_count,
             "photo": photo_count,
+            "cta_reused": cta_reused_count,
             "illustration": illustration_count,
         },
         "provider_status": get_stock_provider_status(),

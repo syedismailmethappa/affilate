@@ -1272,6 +1272,13 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     style_id = payload.get("design_style") or (
         slides_input[0].get("design_style") if isinstance(slides_input[0], dict) else None
     )
+    existing_diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    existing_v2_media = existing_diag.get("v2_media") if isinstance(existing_diag.get("v2_media"), dict) else {}
+    saved_selections = (
+        None
+        if payload.get("regenerate")
+        else (existing_v2_media.get("scene_selections") or None)
+    )
 
     started = time.monotonic()
     v2_quality: dict = {}
@@ -1302,6 +1309,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     cta_text=post.cta_text or "",
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    saved_scene_selections=saved_selections,
                     last_used_track_id=v2_ctx["last_used_track_id"],
                     require_real_visuals=True,
                 )
@@ -1335,6 +1343,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     instagram_handle=ig_handle,
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    saved_scene_selections=saved_selections,
                     require_real_visuals=True,
                 )
                 v2_quality = dict(rendered_car.get("quality") or {})
@@ -1386,17 +1395,26 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
             else OrganicContentPost.Status.PREVIEW
         )
         post.save(update_fields=["retry_count", "last_error", "status", "updated_at"])
-        _merge_post_diagnostics_atomic(
-            post,
-            {
-                "v2_renderer": {
-                    "version": renderer_version,
-                    "worker_id": worker_id,
-                    "last_failure": safe_err,
-                    "raqm_enabled": check_raqm_support(),
-                },
+        patch_diag = {
+            "v2_renderer": {
+                "version": renderer_version,
+                "worker_id": worker_id,
+                "last_failure": safe_err,
+                "raqm_enabled": check_raqm_support(),
             },
-        )
+        }
+        partial_vis = getattr(exc, "partial_visuals", None)
+        if isinstance(partial_vis, dict):
+            patch_diag["v2_media"] = {
+                "counts": partial_vis.get("counts") or {},
+                "attributions": partial_vis.get("attributions") or [],
+                "scene_selections": partial_vis.get("scene_selections") or [],
+                "used_asset_ids": partial_vis.get("used_asset_ids") or [],
+                "provider_status": partial_vis.get("provider_status") or {},
+                "provider_diagnostics": partial_vis.get("provider_diagnostics") or {},
+                "errors": partial_vis.get("errors") or [],
+            }
+        _merge_post_diagnostics_atomic(post, patch_diag)
         raise
 
     post.media_urls = urls
@@ -1443,6 +1461,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
             "v2_media": {
                 "counts": v2_media_diag.get("counts") or {},
                 "attributions": v2_media_diag.get("attributions") or [],
+                "scene_selections": v2_media_diag.get("scene_selections") or [],
                 "used_asset_ids": v2_media_diag.get("used_asset_ids") or [],
                 "provider_status": v2_media_diag.get("provider_status") or {},
                 "provider_diagnostics": v2_media_diag.get("provider_diagnostics") or {},

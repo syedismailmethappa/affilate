@@ -430,10 +430,29 @@ def validate_rendered_reel_quality(
             warnings.append(f"Mixed media: {stock_or_ws}/{total_scenes} stock/workspace scenes, {illustrations} illustrations.")
             breakdown["visuals"] -= 3
 
-        used_now = [str(a.get("asset_id") or "") for a in attributions if not str(a.get("asset_id") or "").startswith("illustration:")]
-        if len(used_now) != len(set(used_now)):
+        non_cta_ids = [
+            str(a.get("asset_id") or "")
+            for a in attributions
+            if not str(a.get("asset_id") or "").startswith("illustration:") and not a.get("reused_for_cta")
+        ]
+        cta_reused = [
+            a for a in attributions
+            if not str(a.get("asset_id") or "").startswith("illustration:") and a.get("reused_for_cta")
+        ]
+        if len(non_cta_ids) != len(set(non_cta_ids)):
             errors.append("Repeated stock footage detected within the same Reel.")
             breakdown["visuals"] -= 8
+        for ca in cta_reused:
+            if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
+                errors.append(f"CTA visual reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
+                breakdown["visuals"] -= 10
+            elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
+                errors.append(f"CTA visual reuse rejected: source photo is not from the same Reel ({ca.get('asset_id')}).")
+                breakdown["visuals"] -= 8
+            else:
+                warnings.append(f"Closing CTA scene reused authorized Reel photo ({ca.get('asset_id')}) with an alternate crop.")
+                breakdown["visuals"] -= 2
+        used_now = list(dict.fromkeys(non_cta_ids + [str(ca.get("asset_id") or "") for ca in cta_reused]))
         if recent_asset_ids:
             overlaps = set(used_now) & set(recent_asset_ids)
             if overlaps:
@@ -571,10 +590,29 @@ def validate_rendered_carousel_quality(
             errors.append(f"Unrelated slide photograph rejected ({att.get('asset_id')}, relevance={float(rel):.2f}).")
             breakdown["visuals"] -= 10
 
-    used_now = [str(a.get("asset_id") or "") for a in attributions if not str(a.get("asset_id") or "").startswith("illustration:")]
-    if len(used_now) != len(set(used_now)):
+    non_cta_ids = [
+        str(a.get("asset_id") or "")
+        for a in attributions
+        if not str(a.get("asset_id") or "").startswith("illustration:") and not a.get("reused_for_cta")
+    ]
+    cta_reused = [
+        a for a in attributions
+        if not str(a.get("asset_id") or "").startswith("illustration:") and a.get("reused_for_cta")
+    ]
+    if len(non_cta_ids) != len(set(non_cta_ids)):
         errors.append("Duplicate photograph used across multiple carousel slides (each slide requires a unique image).")
         breakdown["visuals"] -= 12
+    for ca in cta_reused:
+        if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
+            errors.append(f"CTA slide reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
+            breakdown["visuals"] -= 12
+        elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
+            errors.append(f"CTA slide reuse rejected: source photo is not from the same carousel ({ca.get('asset_id')}).")
+            breakdown["visuals"] -= 10
+        else:
+            warnings.append(f"Closing CTA slide reused authorized carousel photo ({ca.get('asset_id')}) with an alternate crop.")
+            breakdown["visuals"] -= 2
+    used_now = list(dict.fromkeys(non_cta_ids + [str(ca.get("asset_id") or "") for ca in cta_reused]))
     if recent_asset_ids:
         overlaps = set(used_now) & set(recent_asset_ids)
         if overlaps:
