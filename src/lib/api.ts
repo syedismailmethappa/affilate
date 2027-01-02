@@ -2747,6 +2747,7 @@ export interface OrganicScheduleSlot {
 }
 
 export interface OrganicV3Preferences {
+  renderer_version?: 'organic-v3' | 'organic-v2' | 'organic-v1' | string;
   enabled_weekdays: number[];
   enabled_categories: string[];
   preferred_formats: string[];
@@ -2763,6 +2764,7 @@ export interface OrganicV3Catalog {
   categories: string[];
   v3_formats: string[];
   design_styles: string[];
+  renderer_versions?: string[];
 }
 
 export interface OrganicContentConfig {
@@ -2781,6 +2783,8 @@ export interface OrganicContentConfig {
   languages: string[];
   max_posts_per_day: number;
   max_reels_per_day: number;
+  renderer_version?: string;
+  executed_renderer_version?: string;
   preferences?: OrganicV3Preferences;
   catalog?: OrganicV3Catalog;
   notifications_enabled?: boolean;
@@ -2815,6 +2819,20 @@ export interface OrganicContentPost {
   language: 'en' | 'ta' | 'bilingual';
   content_format: 'image' | 'carousel' | 'reel';
   v3_format?: string;
+  requested_renderer_version?: string;
+  executed_renderer_version?: string;
+  style_id?: string;
+  media_source_counts?: Record<string, number>;
+  unique_media_count?: number | null;
+  duplicate_rejections?: number;
+  audio_verified?: boolean | null;
+  subtitle_verified?: boolean | null;
+  render_duration?: number | null;
+  worker_id?: string;
+  retry_reason?: string;
+  publishing_status?: string;
+  regeneration_count?: number;
+  archived_versions_count?: number;
   hook: string;
   script_slides: OrganicSlide[];
   caption: string;
@@ -2943,9 +2961,16 @@ export function generateOrganicPost(
     category?: string;
     v3_format?: string;
     design_style?: string;
+    renderer_version?: string;
     enqueue_render?: boolean;
   }
-): Promise<{ ok: boolean; created: boolean; post: OrganicContentPost; render_job_id?: string | null }> {
+): Promise<{
+  ok: boolean;
+  created: boolean;
+  post: OrganicContentPost;
+  render_job_id?: string | null;
+  renderer_version?: string;
+}> {
   return apiRequest(baseUrl, '/automation/organic/generate/', {
     method: 'POST',
     body: JSON.stringify({ workspace: workspaceId, ...payload }),
@@ -2984,17 +3009,23 @@ export function retryOrganicPost(
 export function regenerateOrganicPost(
   baseUrl: string,
   workspaceId: string,
-  postId: string
+  postId: string,
+  rendererVersion?: string
 ): Promise<{
   ok: boolean;
   error?: string;
   render_job_id?: string;
   design_style?: string;
   regeneration_count?: number;
+  renderer_version?: string;
+  executed_renderer_target?: string;
 }> {
   return apiRequest(baseUrl, `/automation/organic/posts/${encodeURIComponent(postId)}/regenerate/`, {
     method: 'POST',
-    body: JSON.stringify({ workspace: workspaceId }),
+    body: JSON.stringify({
+      workspace: workspaceId,
+      ...(rendererVersion ? { renderer_version: rendererVersion } : {}),
+    }),
   });
 }
 

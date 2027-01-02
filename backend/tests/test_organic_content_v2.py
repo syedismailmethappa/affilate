@@ -739,7 +739,7 @@ def test_regenerate_archives_media_preserves_notifications_and_sends_new_preview
     res_regen = handle_telegram_v4_command("123456789", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
     assert res_regen["ok"] is True
     job = AutomationJob.objects.get(id=res_regen["render_job_id"])
-    assert job.payload["renderer_version"] == "organic-v2"
+    assert job.payload["renderer_version"] == "organic-v3"
     assert job.payload["regenerate"] is True
 
     post.refresh_from_db()
@@ -803,7 +803,7 @@ def test_regenerate_failed_job_and_preview_attribution_line():
     res = handle_telegram_v4_command("123456789", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
     assert res["ok"] is True
     job = AutomationJob.objects.get(id=res["render_job_id"])
-    assert job.payload["renderer_version"] == "organic-v2"
+    assert job.payload["renderer_version"] == "organic-v3"
     assert job.payload["regenerate"] is True
 
     post.refresh_from_db()

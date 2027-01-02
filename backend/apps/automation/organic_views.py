@@ -78,6 +78,7 @@ class OrganicGenerateView(APIView):
             preferred_category=data.get("category") or None,
             v3_format=data.get("v3_format") or None,
             design_style=data.get("design_style") or None,
+            renderer_version=data.get("renderer_version") or None,
             enqueue_render=bool(data.get("enqueue_render", False)),
         )
         post = res["post"]
@@ -86,6 +87,7 @@ class OrganicGenerateView(APIView):
                 "ok": True,
                 "created": res["created"],
                 "render_job_id": res.get("render_job_id"),
+                "renderer_version": res.get("renderer_version"),
                 "post": serialize_organic_post(post),
             },
             status=status.HTTP_201_CREATED,
@@ -187,7 +189,13 @@ class OrganicPostRegenerateView(APIView):
         ws, _, err = _resolve_workspace(request, min_role="editor")
         if err:
             return err
-        res = regenerate_organic_post(ws, str(post_id), actor=request.user)
+        data = request.data if isinstance(request.data, dict) else {}
+        res = regenerate_organic_post(
+            ws,
+            str(post_id),
+            actor=request.user,
+            renderer_version=data.get("renderer_version") or None,
+        )
         if not res.get("ok"):
             err_msg = str(res.get("error", "")).lower()
             code = status.HTTP_404_NOT_FOUND if "not found" in err_msg else status.HTTP_400_BAD_REQUEST

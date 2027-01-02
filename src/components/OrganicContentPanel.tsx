@@ -81,6 +81,7 @@ export function OrganicContentPanel({
   const [mediaShowBlacklisted, setMediaShowBlacklisted] = useState<boolean>(true);
 
   const [prefDraft, setPrefDraft] = useState<OrganicV3Preferences>({
+    renderer_version: 'organic-v3',
     enabled_weekdays: [0, 1, 2, 3, 4, 5, 6],
     enabled_categories: [],
     preferred_formats: [],
@@ -285,7 +286,7 @@ export function OrganicContentPanel({
       setFeedback({
         tone: res.ok ? 'ok' : 'err',
         text: res.ok
-          ? `Fresh Organic V2/V3 render queued for ${post.short_id} (style: ${res.design_style || 'auto'}).`
+          ? `Fresh Organic (${res.renderer_version || cfg?.renderer_version || 'organic-v3'}) regeneration queued for ${post.short_id} (style: ${res.design_style || 'auto'}).`
           : res.error || 'Regeneration failed.',
       });
     } catch (err) {
@@ -379,7 +380,7 @@ export function OrganicContentPanel({
               · {cfg?.effective_mode ?? 'DRY_RUN'}
             </span>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              · ₹0 Strict Free Mode · {catalog?.categories.length ?? 18} categories · {catalog?.v3_formats.length ?? 12} formats · {catalog?.design_styles.length ?? 10} styles
+              · {cfg?.executed_renderer_version ?? 'organic-v3-fullbleed'} · ₹0 Strict Free Mode · {catalog?.categories.length ?? 18} categories · {catalog?.v3_formats.length ?? 12} formats · {catalog?.design_styles.length ?? 10} styles
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -588,8 +589,23 @@ export function OrganicContentPanel({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-[11px] font-medium text-slate-500">Rotation &amp; Duplicate Window</label>
+                  <label className="text-[11px] font-medium text-slate-500">Renderer, Rotation &amp; Duplicate Window</label>
                   <div className="grid grid-cols-1 gap-1.5">
+                    <select
+                      value={prefDraft.renderer_version || 'organic-v3'}
+                      onChange={(e) =>
+                        setPrefDraft((p) => ({
+                          ...p,
+                          renderer_version: e.target.value,
+                        }))
+                      }
+                      aria-label="Renderer version"
+                      className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0C1527]"
+                    >
+                      <option value="organic-v3">Organic V3 Full-Bleed (Default)</option>
+                      <option value="organic-v2">Organic V2 Legacy Full-Bleed</option>
+                      <option value="organic-v1">Organic V1 Graphic</option>
+                    </select>
                     <select
                       value={prefDraft.rotation_rule}
                       onChange={(e) =>
@@ -883,8 +899,33 @@ export function OrganicContentPanel({
                         <span className="text-xs font-medium truncate">{item.topic_title}</span>
                         <span className="text-[11px] font-mono text-slate-500 tabular-nums">
                           {item.short_id} · {item.language.toUpperCase()} · {item.status}
-                          {item.v3_format ? ` · ${humanizeSlug(item.v3_format)}` : ''}
-                          {item.media_urls.length > 0 ? ` · ${item.media_urls.length} rendered` : ''}
+                          {item.executed_renderer_version || item.requested_renderer_version
+                            ? ` · ${item.executed_renderer_version || item.requested_renderer_version}${
+                                item.requested_renderer_version &&
+                                item.executed_renderer_version &&
+                                item.requested_renderer_version !== item.executed_renderer_version
+                                  ? ` (req: ${item.requested_renderer_version})`
+                                  : ''
+                              }`
+                            : ''}
+                          {item.style_id ? ` · ${humanizeSlug(item.style_id)}` : ''}
+                          {typeof item.unique_media_count === 'number' && item.unique_media_count > 0
+                            ? ` · ${item.unique_media_count} unique media`
+                            : ''}
+                          {item.media_source_counts &&
+                          ['wikimedia_commons', 'openverse', 'pexels', 'pixabay', 'workspace'].some(
+                            (k) => Number(item.media_source_counts?.[k] || 0) > 0
+                          )
+                            ? ` · [${(['workspace', 'wikimedia_commons', 'openverse', 'pexels', 'pixabay'] as const)
+                                .filter((k) => Number(item.media_source_counts?.[k] || 0) > 0)
+                                .map((k) => `${humanizeSlug(k)}:${item.media_source_counts?.[k]}`)
+                                .join(', ')}]`
+                            : ''}
+                          {item.media_width && item.media_height ? ` · ${item.media_width}×${item.media_height}` : ''}
+                          {item.content_format === 'reel' && item.audio_verified === true ? ' · Audio OK' : ''}
+                          {item.content_format === 'reel' && item.subtitle_verified === true ? ' · Subtitles Synced' : ''}
+                          {item.retry_reason ? ` · retry: ${item.retry_reason}` : ''}
+                          {item.publishing_status ? ` · ${humanizeSlug(item.publishing_status)}` : ''}
                         </span>
                         {item.quality_passed ? (
                           <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 flex items-center gap-0.5 tabular-nums">
@@ -1102,6 +1143,62 @@ export function OrganicContentPanel({
               >
                 Close
               </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] text-[11px] font-mono tabular-nums">
+              <div>
+                <span className="text-slate-500 block">Renderer (Exec / Req)</span>
+                <span>
+                  {previewPost.executed_renderer_version || 'pending'} /{' '}
+                  {previewPost.requested_renderer_version || 'organic-v3'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Style / Size</span>
+                <span>
+                  {previewPost.style_id ? humanizeSlug(previewPost.style_id) : 'Auto'}
+                  {previewPost.media_width && previewPost.media_height
+                    ? ` · ${previewPost.media_width}×${previewPost.media_height}`
+                    : ''}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Media Sources &amp; Unique</span>
+                <span>
+                  {typeof previewPost.unique_media_count === 'number'
+                    ? `${previewPost.unique_media_count} unique`
+                    : `${previewPost.media_urls.length} media`}
+                  {previewPost.media_source_counts &&
+                  (['workspace', 'wikimedia_commons', 'openverse', 'pexels', 'pixabay'] as const).some(
+                    (k) => Number(previewPost.media_source_counts?.[k] || 0) > 0
+                  )
+                    ? ` (${(['workspace', 'wikimedia_commons', 'openverse', 'pexels', 'pixabay'] as const)
+                        .filter((k) => Number(previewPost.media_source_counts?.[k] || 0) > 0)
+                        .map((k) => `${humanizeSlug(k)}:${previewPost.media_source_counts?.[k]}`)
+                        .join(', ')})`
+                    : ''}
+                  {previewPost.duplicate_rejections ? ` · ${previewPost.duplicate_rejections} dupes blocked` : ''}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Narration / Subtitles</span>
+                <span>
+                  {previewPost.content_format === 'reel'
+                    ? `${previewPost.audio_verified === true ? 'Audio OK' : previewPost.audio_verified === false ? 'Audio Fail' : 'Pending'} · ${previewPost.subtitle_verified === true ? 'Subtitles Synced' : previewPost.subtitle_verified === false ? 'Sub Fail' : 'Pending'}`
+                    : 'Not applicable (Carousel/Image)'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Publishing Status</span>
+                <span>{humanizeSlug(previewPost.publishing_status || (previewPost.is_dry_run ? 'dry_run_preview' : previewPost.status))}</span>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Retry / Duration</span>
+                <span>
+                  {previewPost.retry_reason || 'None'}
+                  {typeof previewPost.render_duration === 'number' ? ` · ${previewPost.render_duration}s` : ''}
+                </span>
+              </div>
             </div>
 
             {previewPost.media_urls.length > 0 && (

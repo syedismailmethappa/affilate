@@ -3825,8 +3825,11 @@ def handle_telegram_v4_command(
             "ok": bool(res.get("ok")),
             "command": cmd,
             "post_id": str(post.id),
+            "render_job_id": res.get("render_job_id"),
+            "renderer_version": res.get("renderer_version"),
             "reply": (
                 f"Generated Organic {post.content_format} ({post.language}) [{str(post.id)[:8]}]\n"
+                f"Renderer: {res.get('renderer_version') or 'organic-v3'}\n"
                 f"Title: {post.topic_title[:70]}\n"
                 f"Quality: {'PASS' if post.quality_passed else 'FAIL'} ({post.quality_score}/100)\n"
                 f"Status: {post.status} | DRY_RUN={post.is_dry_run}"
@@ -3877,12 +3880,14 @@ def handle_telegram_v4_command(
         from apps.automation.organic_service import retry_organic_post
 
         res = retry_organic_post(workspace, tokens[1])
+        rv_suffix = f" [renderer={res['renderer_version']}]" if res.get("renderer_version") else ""
         return {
             "handled": True,
             "ok": bool(res.get("ok")),
             "command": cmd,
+            "renderer_version": res.get("renderer_version"),
             "reply": (
-                f"Retry ({res.get('action', 'attempt')}) for {tokens[1]}: "
+                f"Retry ({res.get('action', 'attempt')}) for {tokens[1]}{rv_suffix}: "
                 f"{'OK' if res.get('ok') else res.get('error', 'failed')}"
             ),
         }
@@ -3902,15 +3907,19 @@ def handle_telegram_v4_command(
                 "command": cmd,
                 "reply": f"Regenerate failed for {tokens[1]}: {res.get('error', 'unknown error')}",
             }
+        req_renderer = res.get("renderer_version") or "organic-v3"
+        exec_target = res.get("executed_renderer_target") or "organic-v3-fullbleed"
         return {
             "handled": True,
             "ok": True,
             "command": cmd,
             "post_id": res["post_id"],
             "render_job_id": res["render_job_id"],
+            "renderer_version": req_renderer,
+            "executed_renderer_target": exec_target,
             "reply": (
-                f"Organic V2 regeneration queued for {res['short_id']} (#{res['regeneration_count']})\n"
-                f"Style: {res['design_style']} | Archived versions: {res['archived_versions']}\n"
+                f"Organic ({req_renderer}) regeneration queued for {res['short_id']} (#{res['regeneration_count']})\n"
+                f"Target Renderer: {exec_target} | Style: {res['design_style']} | Archived versions: {res['archived_versions']}\n"
                 f"Job ID: {res['render_job_id']}\n"
                 "Previous media & records are preserved. A fresh downloadable preview will arrive after rendering."
             ),

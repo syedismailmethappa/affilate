@@ -231,7 +231,7 @@ MEDIA_API_USER_AGENT = (
 MEDIA_SEARCH_CACHE_TTL_SECONDS = max(60, int(os.environ.get("MEDIA_SEARCH_CACHE_TTL_SECONDS", "1800") or 1800))
 MEDIA_MIN_RELEVANCE_SCORE = float(os.environ.get("MEDIA_MIN_RELEVANCE_SCORE", "0.25") or 0.25)
 ORGANIC_VISUAL_MODE = os.environ.get("ORGANIC_VISUAL_MODE", "auto").strip().lower() or "auto"
-ORGANIC_RENDERER_VERSION = os.environ.get("ORGANIC_RENDERER_VERSION", "organic-v2").strip() or "organic-v2"
+ORGANIC_RENDERER_VERSION = os.environ.get("ORGANIC_RENDERER_VERSION", "organic-v3").strip() or "organic-v3"
 ORGANIC_DEFAULT_TTS_EN = (
     os.environ.get("ORGANIC_DEFAULT_TTS_EN", "en-IN-NeerjaNeural").strip() or "en-IN-NeerjaNeural"
 )

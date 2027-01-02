@@ -73,7 +73,7 @@ jobs:
           WIKIMEDIA_ENABLED: "true"
           OPENVERSE_ENABLED: "true"
           MEDIA_API_USER_AGENT: ${{ vars.MEDIA_API_USER_AGENT || 'AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)' }}
-          ORGANIC_RENDERER_VERSION: "organic-v2"
+          ORGANIC_RENDERER_VERSION: "organic-v3"
           STRICT_FREE_MODE: "true"
           MONTHLY_PAID_API_BUDGET_INR: "0"
           DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,affilate-api-zoor.onrender.com"

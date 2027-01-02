@@ -62,12 +62,18 @@ def _hex_hamming(h1: str, h2: str) -> int:
         return 64
 
 
-def _find_visual_hash_duplicates(attributions: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
-    """Detect visually duplicate or cropped-copy photographs among non-CTA attributions via dHash."""
+def _find_visual_hash_duplicates(
+    attributions: list[dict[str, Any]],
+    *,
+    include_cta: bool = False,
+) -> list[tuple[int, int, int]]:
+    """Detect visually duplicate or cropped-copy photographs among attributions via dHash."""
     indexed: list[tuple[int, str, str]] = []
     for a in attributions:
         aid = str(a.get("asset_id") or "")
-        if not aid or aid.startswith("illustration:") or a.get("reused_for_cta"):
+        if not aid or aid.startswith("illustration:"):
+            continue
+        if not include_cta and a.get("reused_for_cta"):
             continue
         ph = str(a.get("phash") or "").strip()
         if not ph:
@@ -340,6 +346,88 @@ def analyze_full_bleed_image(image_path: str | Path) -> dict[str, Any]:
     }
 
 
+def verify_subtitle_synchronization(
+    cues: list[tuple[float, float, str]] | list[dict[str, Any]],
+    *,
+    total_duration: float,
+    ass_text: str = "",
+    language: str = "en",
+    raqm_enabled: bool | None = None,
+    voice_mode: str = "voiceover",
+) -> dict[str, Any]:
+    """Verify Reel ASS caption timing cues cover narration pacing monotonically within total_duration."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    normalized: list[tuple[float, float, str]] = []
+    for c in (cues or []):
+        if isinstance(c, dict):
+            s = float(c.get("start") or 0.0)
+            e = float(c.get("end") or 0.0)
+            txt = str(c.get("text") or "").strip()
+        else:
+            s = float(c[0])
+            e = float(c[1])
+            txt = str(c[2] or "").strip()
+        if txt:
+            normalized.append((s, e, txt))
+
+    dur = max(0.0, float(total_duration or 0.0))
+    if not normalized:
+        errors.append("Subtitle synchronization failed: zero timed caption cues generated.")
+        return {
+            "ok": False,
+            "cue_count": 0,
+            "coverage_ratio": 0.0,
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    prev_start = -0.01
+    covered = 0.0
+    combined_cue_text = " ".join(txt for _, _, txt in normalized)
+    for idx, (s, e, txt) in enumerate(normalized, start=1):
+        if s < -0.01 or e <= s:
+            errors.append(f"Subtitle cue {idx} has invalid timing window ({s:.2f}s -> {e:.2f}s).")
+        if s < prev_start - 0.05:
+            errors.append(f"Subtitle cue {idx} starts before prior cue ({s:.2f}s < {prev_start:.2f}s).")
+        if dur > 0 and e > dur + 0.5:
+            errors.append(f"Subtitle cue {idx} extends past Reel duration ({e:.2f}s > {dur:.2f}s).")
+        prev_start = s
+        covered += max(0.0, min(dur or e, e) - max(0.0, s))
+        if _REPLACEMENT_RE.search(txt):
+            errors.append(f"Subtitle cue {idx} contains U+FFFD replacement character.")
+
+    coverage_ratio = round(min(1.0, covered / max(0.1, dur)), 3) if dur > 0 else 1.0
+    if dur > 0 and coverage_ratio < 0.65 and voice_mode != "music_only":
+        errors.append(
+            f"Subtitle synchronization coverage too low ({coverage_ratio:.0%} of {dur:.1f}s Reel)."
+        )
+    elif dur > 0 and coverage_ratio < 0.65:
+        warnings.append(f"Music-only subtitle coverage is {coverage_ratio:.0%}.")
+
+    has_tamil = language in ("ta", "bilingual") or bool(_TAMIL_RE.search(combined_cue_text))
+    if has_tamil and raqm_enabled is False:
+        errors.append("Tamil subtitle rendering rejected: libraqm/HarfBuzz shaping is unavailable.")
+
+    dialogue_count = sum(
+        1 for ln in (ass_text or "").splitlines()
+        if ln.startswith("Dialogue:") and ",Watermark," not in ln
+    )
+    if ass_text and dialogue_count < len(normalized):
+        errors.append(
+            f"ASS subtitle file missing rendered dialogue events ({dialogue_count}/{len(normalized)})."
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "cue_count": len(normalized),
+        "dialogue_count": dialogue_count,
+        "coverage_ratio": coverage_ratio,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def validate_rendered_reel_quality(
     video_path: str | Path,
     *,
@@ -352,6 +440,9 @@ def validate_rendered_reel_quality(
     require_audible_audio: bool = True,
     require_full_bleed: bool = True,
     layout_variety_count: int = 1,
+    allow_cta_reuse: bool = True,
+    subtitle_validation: dict[str, Any] | None = None,
+    require_subtitle_verification: bool = False,
 ) -> dict[str, Any]:
     """Run strict full-screen + audio + motion + rights validation on a rendered Instagram Reel MP4."""
     errors: list[str] = []
@@ -480,23 +571,32 @@ def validate_rendered_reel_quality(
             a for a in attributions
             if not str(a.get("asset_id") or "").startswith("illustration:") and a.get("reused_for_cta")
         ]
+        all_media_ids = [
+            str(a.get("asset_id") or "")
+            for a in attributions
+            if not str(a.get("asset_id") or "").startswith("illustration:")
+        ]
         if len(non_cta_ids) != len(set(non_cta_ids)):
             errors.append("Repeated stock footage detected within the same Reel.")
             breakdown["visuals"] -= 8
-        for si, sj, dist in _find_visual_hash_duplicates(attributions):
+        for si, sj, dist in _find_visual_hash_duplicates(attributions, include_cta=not allow_cta_reuse):
             errors.append(f"Visually duplicate/cropped footage detected across Reel scenes {si} and {sj} (dhash_dist={dist}).")
             breakdown["visuals"] -= 10
-        for ca in cta_reused:
-            if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
-                errors.append(f"CTA visual reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
-                breakdown["visuals"] -= 10
-            elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
-                errors.append(f"CTA visual reuse rejected: source photo is not from the same Reel ({ca.get('asset_id')}).")
-                breakdown["visuals"] -= 8
-            else:
-                warnings.append(f"Closing CTA scene reused authorized Reel photo ({ca.get('asset_id')}) with an alternate crop.")
-                breakdown["visuals"] -= 2
-        used_now = list(dict.fromkeys(non_cta_ids + [str(ca.get("asset_id") or "") for ca in cta_reused]))
+        if not allow_cta_reuse and (cta_reused or len(all_media_ids) != len(set(all_media_ids))):
+            errors.append("CTA visual reuse/duplication rejected (Organic V3 requires visually distinct media for every scene).")
+            breakdown["visuals"] = max(0, breakdown["visuals"] - 14)
+        else:
+            for ca in cta_reused:
+                if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
+                    errors.append(f"CTA visual reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
+                    breakdown["visuals"] -= 10
+                elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
+                    errors.append(f"CTA visual reuse rejected: source photo is not from the same Reel ({ca.get('asset_id')}).")
+                    breakdown["visuals"] -= 8
+                else:
+                    warnings.append(f"Closing CTA scene reused authorized Reel photo ({ca.get('asset_id')}) with an alternate crop.")
+                    breakdown["visuals"] -= 2
+        used_now = list(dict.fromkeys(all_media_ids))
         if recent_asset_ids:
             overlaps = set(used_now) & set(recent_asset_ids)
             if overlaps:
@@ -507,7 +607,7 @@ def validate_rendered_reel_quality(
         warnings.append("Low visual layout variety across scenes.")
         breakdown["visuals"] -= 4
 
-    # 6. Typography, clipping & Tamil shaping validation
+    # 6. Typography, subtitle synchronization, clipping & Tamil shaping validation
     has_tamil = language in ("ta", "bilingual") or bool(_TAMIL_RE.search(script_text or ""))
     if has_tamil and raqm_enabled is False:
         errors.append("Tamil complex text shaping (libraqm/HarfBuzz) is unavailable; vowel signs may break.")
@@ -519,12 +619,38 @@ def validate_rendered_reel_quality(
         warnings.extend(clipping_warnings[:4])
         breakdown["typography"] -= min(10, 3 * len(clipping_warnings))
 
+    audio_verified = bool(
+        probe.get("has_audio")
+        and probe.get("audio_codec") == "aac"
+        and not audio.get("is_silent", True)
+    )
+    sub_res = subtitle_validation if isinstance(subtitle_validation, dict) else None
+    if sub_res is not None:
+        subtitle_verified = bool(sub_res.get("ok"))
+        if not subtitle_verified:
+            for se in (sub_res.get("errors") or ["Subtitle timing verification failed."]):
+                errors.append(str(se))
+            breakdown["typography"] = max(0, breakdown["typography"] - 10)
+        for sw in (sub_res.get("warnings") or []):
+            warnings.append(str(sw))
+    elif require_subtitle_verification:
+        subtitle_verified = False
+        errors.append("Subtitle synchronization metadata is missing.")
+        breakdown["typography"] = max(0, breakdown["typography"] - 10)
+    else:
+        subtitle_verified = True
+
     for k in breakdown:
         breakdown[k] = max(0, breakdown[k])
     score = max(0, min(99 if warnings else 100, sum(breakdown.values())))
     if (stock_or_ws == 0 or warnings) and score >= 100:
         score = 94
 
+    unique_media_count = len({
+        str(a.get("asset_id") or "")
+        for a in attributions
+        if not str(a.get("asset_id") or "").startswith("illustration:")
+    })
     return {
         "passed": len(errors) == 0 and score >= 60,
         "score": score,
@@ -535,6 +661,11 @@ def validate_rendered_reel_quality(
         "audio": audio,
         "motion": motion,
         "full_bleed": full_bleed,
+        "audio_verified": audio_verified,
+        "subtitle_verified": subtitle_verified,
+        "subtitle_validation": sub_res or {},
+        "unique_media_count": unique_media_count,
+        "cta_reused_count": int(counts.get("cta_reused") or 0),
     }
 
 
@@ -547,6 +678,7 @@ def validate_rendered_carousel_quality(
     raqm_enabled: bool | None = None,
     combined_text: str = "",
     require_full_bleed: bool = True,
+    allow_cta_reuse: bool = True,
 ) -> dict[str, Any]:
     """Validate 1080x1350 full-bleed Carousel JPEGs against borders, blank space, distortion, rights & headlines."""
     errors: list[str] = []
@@ -661,23 +793,32 @@ def validate_rendered_carousel_quality(
         a for a in attributions
         if not str(a.get("asset_id") or "").startswith("illustration:") and a.get("reused_for_cta")
     ]
+    all_photo_ids = [
+        str(a.get("asset_id") or "")
+        for a in attributions
+        if not str(a.get("asset_id") or "").startswith("illustration:")
+    ]
     if len(non_cta_ids) != len(set(non_cta_ids)):
         errors.append("Duplicate photograph used across multiple carousel slides (each slide requires a unique image).")
         breakdown["visuals"] -= 12
-    for si, sj, dist in _find_visual_hash_duplicates(attributions):
+    for si, sj, dist in _find_visual_hash_duplicates(attributions, include_cta=not allow_cta_reuse):
         errors.append(f"Near-duplicate or cropped photograph detected on carousel slides {si} and {sj} (dhash_dist={dist}).")
         breakdown["visuals"] -= 12
-    for ca in cta_reused:
-        if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
-            errors.append(f"CTA slide reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
-            breakdown["visuals"] -= 12
-        elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
-            errors.append(f"CTA slide reuse rejected: source photo is not from the same carousel ({ca.get('asset_id')}).")
-            breakdown["visuals"] -= 10
-        else:
-            warnings.append(f"Closing CTA slide reused authorized carousel photo ({ca.get('asset_id')}) with an alternate crop.")
-            breakdown["visuals"] -= 2
-    used_now = list(dict.fromkeys(non_cta_ids + [str(ca.get("asset_id") or "") for ca in cta_reused]))
+    if not allow_cta_reuse and (cta_reused or len(all_photo_ids) != len(set(all_photo_ids))):
+        errors.append("CTA slide reuse/duplication rejected (Organic V3 requires visually distinct photographs for every slide including CTA).")
+        breakdown["visuals"] = max(0, breakdown["visuals"] - 14)
+    else:
+        for ca in cta_reused:
+            if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
+                errors.append(f"CTA slide reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
+                breakdown["visuals"] -= 12
+            elif str(ca.get("asset_id") or "") not in set(non_cta_ids):
+                errors.append(f"CTA slide reuse rejected: source photo is not from the same carousel ({ca.get('asset_id')}).")
+                breakdown["visuals"] -= 10
+            else:
+                warnings.append(f"Closing CTA slide reused authorized carousel photo ({ca.get('asset_id')}) with an alternate crop.")
+                breakdown["visuals"] -= 2
+    used_now = list(dict.fromkeys(all_photo_ids))
     if recent_asset_ids:
         overlaps = set(used_now) & set(recent_asset_ids)
         if overlaps:
@@ -707,4 +848,7 @@ def validate_rendered_carousel_quality(
         "layout_count": len(layouts),
         "layouts_used": list(sorted(layouts)),
         "full_bleed_reports": full_bleed_reports,
+        "full_bleed_ok": bool(all(r.get("ok", True) for r in full_bleed_reports)) if full_bleed_reports else True,
+        "unique_media_count": len(set(all_photo_ids)),
+        "cta_reused_count": int(counts.get("cta_reused") or 0),
     }

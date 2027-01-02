@@ -634,7 +634,7 @@ def get_workspace_health_report(workspace: Workspace) -> dict[str, Any]:
         ),
         _sub(
             "reel_renderer_v2",
-            "Organic Reel V2 1080x1920 Renderer",
+            "Organic Reel V3 1080x1920 Renderer",
             "Rendering & Media",
             (
                 "paused"
@@ -644,11 +644,18 @@ def get_workspace_health_report(workspace: Workspace) -> dict[str, Any]:
             last_run=last_reel.updated_at if last_reel else None,
             next_run=last_reel.next_eligible_at if last_reel else None,
             last_error=last_reel.last_error if last_reel else "",
-            details={"last_status": last_reel.status if last_reel else "none"},
+            details={
+                "last_status": last_reel.status if last_reel else "none",
+                "executed_renderer_version": (
+                    (last_reel.diagnostics or {}).get("executed_renderer_version")
+                    if last_reel and isinstance(last_reel.diagnostics, dict)
+                    else "organic-v3-fullbleed"
+                ) or "organic-v3-fullbleed",
+            },
         ),
         _sub(
             "carousel_renderer_v2",
-            "Organic Carousel V2 1080x1350 Renderer",
+            "Organic Carousel V3 1080x1350 Renderer",
             "Rendering & Media",
             (
                 "paused"
@@ -658,7 +665,14 @@ def get_workspace_health_report(workspace: Workspace) -> dict[str, Any]:
             last_run=last_carousel.updated_at if last_carousel else None,
             next_run=last_carousel.next_eligible_at if last_carousel else None,
             last_error=last_carousel.last_error if last_carousel else "",
-            details={"last_status": last_carousel.status if last_carousel else "none"},
+            details={
+                "last_status": last_carousel.status if last_carousel else "none",
+                "executed_renderer_version": (
+                    (last_carousel.diagnostics or {}).get("executed_renderer_version")
+                    if last_carousel and isinstance(last_carousel.diagnostics, dict)
+                    else "organic-v3-fullbleed"
+                ) or "organic-v3-fullbleed",
+            },
         ),
         _sub(
             "daily_campaign_scheduler",

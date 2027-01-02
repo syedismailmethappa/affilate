@@ -44,6 +44,11 @@ from .organic_planner import (
 )
 from .publisher import fetch_organic_post_insights, publish_organic_post_to_instagram
 from .queue import enqueue_job, resume_waiting_jobs
+from .renderer_selection import (
+    DEFAULT_ORGANIC_RENDERER_VERSION,
+    normalize_organic_renderer_version,
+    resolve_organic_renderer_selection,
+)
 
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -75,6 +80,7 @@ def _get_server_live_gates() -> dict[str, Any]:
 
 
 DEFAULT_ORGANIC_PREFERENCES: dict[str, Any] = {
+    "renderer_version": DEFAULT_ORGANIC_RENDERER_VERSION,
     "enabled_weekdays": [0, 1, 2, 3, 4, 5, 6],
     "enabled_categories": list(ORGANIC_CATEGORIES),
     "preferred_formats": ["tip_carousel", "comparison_carousel", "quick_explainer_reel", "bilingual_breakdown"],
@@ -91,6 +97,9 @@ DEFAULT_ORGANIC_PREFERENCES: dict[str, Any] = {
 def normalize_organic_preferences(raw: Any) -> dict[str, Any]:
     data = dict(DEFAULT_ORGANIC_PREFERENCES)
     if isinstance(raw, dict):
+        rv = normalize_organic_renderer_version(raw.get("renderer_version"), allow_none=True)
+        if rv:
+            data["renderer_version"] = rv
         if isinstance(raw.get("enabled_weekdays"), list):
             days = []
             for d in raw["enabled_weekdays"]:
@@ -145,6 +154,32 @@ def normalize_organic_preferences(raw: Any) -> dict[str, Any]:
     return data
 
 
+def ensure_effective_organic_preferences(
+    cfg: OrganicContentConfig | None,
+    *,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Normalize and backfill missing/empty OrganicContentConfig.preferences into Neon cleanly."""
+    if cfg is None:
+        return dict(DEFAULT_ORGANIC_PREFERENCES)
+    raw = getattr(cfg, "preferences", None)
+    normalized = normalize_organic_preferences(raw)
+    if persist and getattr(cfg, "pk", None):
+        needs_write = (
+            not isinstance(raw, dict)
+            or len(raw) == 0
+            or not normalize_organic_renderer_version(raw.get("renderer_version"), allow_none=True)
+            or any(k not in raw for k in DEFAULT_ORGANIC_PREFERENCES)
+        )
+        if needs_write:
+            cfg.preferences = normalized
+            try:
+                cfg.save(update_fields=["preferences", "updated_at"])
+            except Exception:
+                logger.warning("organic_config.preferences_backfill_failed cfg_id=%s", getattr(cfg, "id", ""))
+    return normalized
+
+
 def get_or_create_organic_config(workspace: Workspace) -> OrganicContentConfig:
     cfg, _ = OrganicContentConfig.objects.get_or_create(
         workspace=workspace,
@@ -161,6 +196,7 @@ def get_or_create_organic_config(workspace: Workspace) -> OrganicContentConfig:
             "preferences": dict(DEFAULT_ORGANIC_PREFERENCES),
         },
     )
+    ensure_effective_organic_preferences(cfg, persist=True)
     return cfg
 
 
@@ -239,6 +275,7 @@ def configure_organic_mode(
     if isinstance(data.get("preferences"), dict):
         pref_patch.update(data["preferences"])
     for direct_key in (
+        "renderer_version",
         "enabled_weekdays",
         "enabled_categories",
         "preferred_formats",
@@ -585,18 +622,79 @@ def _send_combined_preview_notification(workspace: Workspace, post: OrganicConte
         else "Ready for scheduled live publishing."
     )
     diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    v2_renderer = diag.get("v2_renderer") if isinstance(diag.get("v2_renderer"), dict) else {}
     v2_audio = diag.get("v2_audio") if isinstance(diag.get("v2_audio"), dict) else {}
     v2_media = diag.get("v2_media") if isinstance(diag.get("v2_media"), dict) else {}
-    score_line = f"Quality: {post.quality_score}/100"
+
+    req_renderer = str(
+        diag.get("requested_renderer_version")
+        or v2_renderer.get("requested_version")
+        or DEFAULT_ORGANIC_RENDERER_VERSION
+    )
+    exec_renderer = str(
+        diag.get("executed_renderer_version")
+        or v2_renderer.get("version")
+        or DEFAULT_ORGANIC_RENDERER_VERSION
+    )
+    style_id = str(
+        diag.get("style_id")
+        or diag.get("design_style")
+        or v2_renderer.get("style_id")
+        or ""
+    )
+    res_label = (
+        f"{post.media_width}x{post.media_height}"
+        if post.media_width and post.media_height
+        else "1080x1920" if post.content_format == OrganicContentPost.Format.REEL else "1080x1350"
+    )
+    score_line = f"Quality: {post.quality_score}/100 | {res_label}"
     if post.content_format == OrganicContentPost.Format.REEL and post.duration_seconds:
         score_line += f" | {post.duration_seconds:.1f}s"
+
+    renderer_line = f"Renderer: {exec_renderer} (requested: {req_renderer})" + (
+        f" | Style: {style_id}" if style_id else ""
+    )
+
     tts_info = v2_audio.get("tts") if isinstance(v2_audio.get("tts"), dict) else {}
+    voice_bits: list[str] = []
     if tts_info.get("provider"):
-        score_line += f" | Voice: {tts_info.get('provider')}"
-    counts = v2_media.get("counts") if isinstance(v2_media.get("counts"), dict) else {}
+        voice_bits.append(f"Voice: {tts_info.get('provider')}")
+    if diag.get("audio_verified") is True:
+        voice_bits.append("Audio OK")
+    elif diag.get("audio_verified") is False:
+        voice_bits.append("Audio Check Failed")
+    if diag.get("subtitle_verified") is True:
+        voice_bits.append("Subtitles Synced")
+    elif diag.get("subtitle_verified") is False:
+        voice_bits.append("Subtitle Sync Failed")
+
+    counts = (
+        diag.get("media_source_counts")
+        if isinstance(diag.get("media_source_counts"), dict)
+        else (v2_media.get("counts") if isinstance(v2_media.get("counts"), dict) else {})
+    )
+    unique_media = diag.get("unique_media_count")
+    if unique_media is None:
+        unique_media = counts.get("unique_media") or len(v2_media.get("used_asset_ids") or [])
     if counts:
         stock_n = int(counts.get("stock", 0)) + int(counts.get("workspace", 0))
-        score_line += f" | Visuals: {stock_n} real, {int(counts.get('illustration', 0))} illust."
+        src_parts = [
+            f"{label}:{int(counts.get(key, 0))}"
+            for key, label in (
+                ("workspace", "Workspace"),
+                ("wikimedia_commons", "Wikimedia"),
+                ("openverse", "Openverse"),
+                ("pexels", "Pexels"),
+                ("pixabay", "Pixabay"),
+            )
+            if int(counts.get(key, 0) or 0) > 0
+        ]
+        src_summary = f" [{', '.join(src_parts)}]" if src_parts else ""
+        renderer_line += f" | Visuals: {unique_media or stock_n} unique ({stock_n} real, {int(counts.get('illustration', 0))} illust.){src_summary}"
+    retry_reason = str(diag.get("retry_reason") or "").strip()
+    retry_line = f"Retry reason: {retry_reason}\n" if retry_reason else ""
+    if voice_bits:
+        score_line += " | " + " | ".join(voice_bits)
 
     credit_items: list[str] = []
     seen_credits: set[str] = set()
@@ -625,6 +723,8 @@ def _send_combined_preview_notification(workspace: Workspace, post: OrganicConte
         message=(
             f"{post.topic_title} ({post.language.upper()}) [{str(post.id)[:8]}]\n"
             f"{score_line}\n"
+            f"{renderer_line}\n"
+            f"{retry_line}"
             f"{credit_line}"
             f"{mode_line}\n"
             f"Download: {preview_url}\n"
@@ -652,6 +752,8 @@ def notify_organic_render_started(
     ).first()
     if not post:
         return False
+    diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    req_renderer = str(diag.get("requested_renderer_version") or DEFAULT_ORGANIC_RENDERER_VERSION)
     res = _send_organic_notification_once(
         post.workspace,
         event_type="render_started",
@@ -659,7 +761,7 @@ def notify_organic_render_started(
         title=f"Organic {post.content_format.title()} Rendering Started",
         message=(
             f"{post.topic_title} ({post.language.upper()})\n"
-            f"Workflow: {workflow}\n"
+            f"Renderer: {req_renderer} | Workflow: {workflow}\n"
             f"Job ID: {job_id}"
         ),
         severity="info",
@@ -671,7 +773,21 @@ def notify_organic_render_started(
     return bool(res.get("delivered"))
 
 
-def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: bool = False) -> AutomationJob | None:
+def _queue_organic_render_job(
+    post: OrganicContentPost,
+    *,
+    allow_retry_suffix: bool = False,
+    requested_renderer: str | None = None,
+    retry_reason: str = "",
+) -> AutomationJob | None:
+    cfg = OrganicContentConfig.objects.filter(workspace=post.workspace).first()
+    prefs = ensure_effective_organic_preferences(cfg, persist=bool(cfg)) if cfg else dict(DEFAULT_ORGANIC_PREFERENCES)
+    selection = resolve_organic_renderer_selection(
+        config=cfg,
+        preferences=prefs,
+        requested_renderer=requested_renderer,
+    )
+
     job_type = (
         AutomationJob.JobType.RENDER_VIDEO
         if post.content_format == OrganicContentPost.Format.REEL
@@ -686,6 +802,13 @@ def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: b
     if existing_active:
         return existing_active
 
+    diag = dict(post.diagnostics) if isinstance(post.diagnostics, dict) else {}
+    diag["requested_renderer_version"] = selection["requested_renderer_version"]
+    if retry_reason:
+        diag["retry_reason"] = retry_reason
+    post.diagnostics = diag
+    post.save(update_fields=["diagnostics", "updated_at"])
+
     idem_key = f"organic_render:{post.id}"
     if allow_retry_suffix and post.retry_count > 0:
         idem_key = f"organic_render:{post.id}:r{post.retry_count}"
@@ -699,6 +822,10 @@ def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: b
             "content_format": post.content_format,
             "language": post.language,
             "category": post.category,
+            "renderer_version": selection["requested_renderer_version"],
+            "executed_renderer_target": selection["executed_renderer_version"],
+            "rendering_preferences": prefs,
+            "retry_reason": retry_reason,
         },
         max_retries=3,
     )
@@ -708,11 +835,17 @@ def _queue_organic_render_job(post: OrganicContentPost, *, allow_retry_suffix: b
         and int(job.attempt_count or 0) < int(job.max_retries or 3)
         and allow_retry_suffix
     ):
+        updated_payload = dict(job.payload or {})
+        updated_payload["renderer_version"] = selection["requested_renderer_version"]
+        updated_payload["executed_renderer_target"] = selection["executed_renderer_version"]
+        updated_payload["rendering_preferences"] = prefs
+        updated_payload["retry_reason"] = retry_reason or updated_payload.get("retry_reason") or "manual_retry"
+        job.payload = updated_payload
         job.status = AutomationJob.Status.QUEUED
         job.scheduled_for = timezone.now() + timedelta(minutes=2 ** max(1, int(job.attempt_count or 1)))
         job.worker_id = ""
         job.lease_expires_at = None
-        job.save(update_fields=["status", "scheduled_for", "worker_id", "lease_expires_at", "updated_at"])
+        job.save(update_fields=["payload", "status", "scheduled_for", "worker_id", "lease_expires_at", "updated_at"])
     return job
 
 
@@ -724,6 +857,7 @@ def generate_organic_post(
     preferred_category: str | None = None,
     v3_format: str | None = None,
     design_style: str | None = None,
+    renderer_version: str | None = None,
     scheduled_for: datetime | None = None,
     slot_time_ist: str = "",
     idempotency_key: str | None = None,
@@ -731,12 +865,22 @@ def generate_organic_post(
 ) -> dict[str, Any]:
     """Generate a single original, duplicate-checked OrganicContentPost using V3 topic bank & preferences."""
     cfg = get_or_create_organic_config(workspace)
-    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None))
+    prefs = ensure_effective_organic_preferences(cfg, persist=True)
+    selection = resolve_organic_renderer_selection(
+        config=cfg,
+        preferences=prefs,
+        requested_renderer=renderer_version,
+    )
 
     if idempotency_key:
         existing = OrganicContentPost.objects.filter(idempotency_key=idempotency_key).first()
         if existing:
-            return {"ok": True, "created": False, "post": existing}
+            return {
+                "ok": True,
+                "created": False,
+                "post": existing,
+                "renderer_version": selection["requested_renderer_version"],
+            }
 
     lookback_days = int(prefs.get("duplicate_lookback_days", 60) or 60)
     cutoff = timezone.now() - timedelta(days=lookback_days)
@@ -821,7 +965,12 @@ def generate_organic_post(
         quality_passed=draft["quality_passed"],
         quality_errors=draft["quality_errors"],
         quality_score=draft["quality_score"],
-        diagnostics={"v3_format": draft.get("v3_format"), "design_style": draft.get("design_style")},
+        diagnostics={
+            "v3_format": draft.get("v3_format"),
+            "design_style": draft.get("design_style"),
+            "style_id": draft.get("design_style"),
+            "requested_renderer_version": selection["requested_renderer_version"],
+        },
         scheduled_for=scheduled_for,
         slot_time_ist=slot_time_ist,
         idempotency_key=final_idem,
@@ -831,13 +980,17 @@ def generate_organic_post(
 
     render_job = None
     if enqueue_render and post.quality_passed:
-        render_job = _queue_organic_render_job(post)
+        render_job = _queue_organic_render_job(
+            post,
+            requested_renderer=selection["requested_renderer_version"],
+        )
 
     return {
         "ok": True,
         "created": True,
         "post": post,
         "render_job_id": str(render_job.id) if render_job else None,
+        "renderer_version": selection["requested_renderer_version"],
     }
 
 
@@ -1016,7 +1169,11 @@ def recover_missing_organic_render_jobs(workspace: Workspace) -> dict[str, Any]:
         if post.status == OrganicContentPost.Status.RENDERING:
             post.status = OrganicContentPost.Status.PREVIEW
             post.save(update_fields=["status", "updated_at"])
-        job = _queue_organic_render_job(post, allow_retry_suffix=True)
+        job = _queue_organic_render_job(
+            post,
+            allow_retry_suffix=True,
+            retry_reason="recovery",
+        )
         if job and job.status == AutomationJob.Status.QUEUED:
             requeued.append(str(job.id))
     return {
@@ -1271,8 +1428,15 @@ def retry_organic_post(workspace: Workspace, id_or_prefix: str) -> dict[str, Any
         post.status = OrganicContentPost.Status.PREVIEW if gate["passed"] else OrganicContentPost.Status.DRAFT
         post.last_error = ""
         post.save(update_fields=["quality_passed", "quality_errors", "quality_score", "status", "last_error", "updated_at"])
-        job = _queue_organic_render_job(post) if gate["passed"] else None
-        return {"ok": True, "action": "requeued_render", "post_id": str(post.id), "render_job_id": str(job.id) if job else None}
+        job = _queue_organic_render_job(post, allow_retry_suffix=True, retry_reason="manual_retry") if gate["passed"] else None
+        job_payload = (job.payload if job and isinstance(job.payload, dict) else {})
+        return {
+            "ok": True,
+            "action": "requeued_render",
+            "post_id": str(post.id),
+            "render_job_id": str(job.id) if job else None,
+            "renderer_version": job_payload.get("renderer_version") or DEFAULT_ORGANIC_RENDERER_VERSION,
+        }
 
     post.status = OrganicContentPost.Status.READY
     post.last_error = ""
@@ -1281,8 +1445,14 @@ def retry_organic_post(workspace: Workspace, id_or_prefix: str) -> dict[str, Any
     return {"ok": bool(pub_res.get("ok")), "action": "retry_publish", "post_id": str(post.id), **pub_res}
 
 
-def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=None) -> dict[str, Any]:
-    """Queue a fresh Organic Content V2 render with rotated style/layout while archiving previous media & history."""
+def regenerate_organic_post(
+    workspace: Workspace,
+    id_or_prefix: str,
+    *,
+    actor=None,
+    renderer_version: str | None = None,
+) -> dict[str, Any]:
+    """Queue a fresh Organic Content render with rotated style/layout while archiving previous media & history."""
     token = (id_or_prefix or "").strip().lower()
     if not token:
         return {"ok": False, "error": "Provide a post ID or prefix."}
@@ -1298,6 +1468,15 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
     if post.status == OrganicContentPost.Status.PUBLISHED and post.platform_post_id:
         return {"ok": False, "error": "Cannot regenerate a post that is already live-published to Instagram."}
 
+    cfg = get_or_create_organic_config(workspace)
+    prefs = ensure_effective_organic_preferences(cfg, persist=True)
+    selection = resolve_organic_renderer_selection(
+        config=cfg,
+        preferences=prefs,
+        requested_renderer=renderer_version,
+    )
+    req_renderer = selection["requested_renderer_version"]
+
     with transaction.atomic():
         locked = OrganicContentPost.objects.select_for_update().get(pk=post.pk)
         diag = dict(locked.diagnostics) if isinstance(locked.diagnostics, dict) else {}
@@ -1311,6 +1490,18 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
                     "duration_seconds": locked.duration_seconds,
                     "quality_score": locked.quality_score,
                     "quality_passed": locked.quality_passed,
+                    "requested_renderer_version": diag.get("requested_renderer_version"),
+                    "executed_renderer_version": diag.get("executed_renderer_version") or (diag.get("v2_renderer") or {}).get("version"),
+                    "style_id": diag.get("style_id") or (diag.get("v2_renderer") or {}).get("style_id"),
+                    "media_source_counts": diag.get("media_source_counts") or (diag.get("v2_media") or {}).get("counts") or {},
+                    "unique_media_count": diag.get("unique_media_count"),
+                    "duplicate_rejections": diag.get("duplicate_rejections"),
+                    "quality_results": diag.get("quality_results") or diag.get("v2_quality") or {},
+                    "audio_verified": diag.get("audio_verified"),
+                    "subtitle_verified": diag.get("subtitle_verified"),
+                    "render_duration": diag.get("render_duration"),
+                    "worker_id": diag.get("worker_id"),
+                    "retry_reason": diag.get("retry_reason"),
                     "v2_renderer": diag.get("v2_renderer") or {},
                     "v2_media": diag.get("v2_media") or {},
                     "v2_audio": diag.get("v2_audio") or {},
@@ -1320,6 +1511,8 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
         diag["media_history"] = history[-10:]
         regen_count = int(diag.get("regeneration_count") or 0) + 1
         diag["regeneration_count"] = regen_count
+        diag["requested_renderer_version"] = req_renderer
+        diag["retry_reason"] = "regeneration"
 
         # Rotate editorial design style and slide layouts for a genuinely refreshed visual preview.
         style_ids = [s["id"] for s in DESIGN_STYLES]
@@ -1331,6 +1524,8 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
             next_style = style_ids[(style_ids.index(prev_style) + 1) % len(style_ids)]
         else:
             next_style = style_ids[regen_count % len(style_ids)]
+        diag["design_style"] = next_style
+        diag["style_id"] = next_style
 
         if slides:
             total = len(slides)
@@ -1364,9 +1559,12 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
             "language": locked.language,
             "category": locked.category,
             "design_style": next_style,
-            "renderer_version": "organic-v2",
+            "renderer_version": req_renderer,
+            "executed_renderer_target": selection["executed_renderer_version"],
+            "rendering_preferences": prefs,
             "regenerate": True,
             "regeneration_count": regen_count,
+            "retry_reason": "regeneration",
         },
         max_retries=3,
     )
@@ -1376,8 +1574,13 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
         action="automation.organic.regenerated",
         resource_type="OrganicContentPost",
         resource_id=str(locked.id),
-        summary=f"Queued V2 regeneration #{regen_count} (style={next_style}) preserving {len(history)} archived media version(s).",
-        metadata={"job_id": str(job.id), "design_style": next_style, "archived_versions": len(history)},
+        summary=f"Queued {req_renderer} regeneration #{regen_count} (style={next_style}) preserving {len(history)} archived media version(s).",
+        metadata={
+            "job_id": str(job.id),
+            "design_style": next_style,
+            "archived_versions": len(history),
+            "renderer_version": req_renderer,
+        },
     )
     return {
         "ok": True,
@@ -1387,13 +1590,16 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
         "design_style": next_style,
         "regeneration_count": regen_count,
         "archived_versions": len(history),
-        "renderer_version": "organic-v2",
+        "renderer_version": req_renderer,
+        "executed_renderer_target": selection["executed_renderer_version"],
+        "retry_reason": "regeneration",
     }
 
 
 def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
     gates = _get_server_live_gates()
-    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None))
+    prefs = ensure_effective_organic_preferences(cfg, persist=True)
+    selection = resolve_organic_renderer_selection(config=cfg, preferences=prefs)
     return {
         "id": str(cfg.id),
         "workspace_id": str(cfg.workspace_id),
@@ -1410,11 +1616,14 @@ def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
         "languages": cfg.languages or ["en", "ta"],
         "max_posts_per_day": cfg.max_posts_per_day,
         "max_reels_per_day": cfg.max_reels_per_day,
+        "renderer_version": selection["requested_renderer_version"],
+        "executed_renderer_version": selection["executed_renderer_version"],
         "preferences": prefs,
         "catalog": {
             "categories": list(ORGANIC_CATEGORIES),
             "v3_formats": list(V3_CONTENT_FORMATS),
             "design_styles": [s["id"] for s in DESIGN_STYLES],
+            "renderer_versions": ["organic-v3", "organic-v2", "organic-v1"],
         },
         "last_planned_date_ist": cfg.last_planned_date_ist.isoformat() if cfg.last_planned_date_ist else None,
         "last_run_at": cfg.last_run_at.isoformat() if cfg.last_run_at else None,
@@ -1426,6 +1635,23 @@ def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
 
 def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
     diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    v2_renderer = diag.get("v2_renderer") if isinstance(diag.get("v2_renderer"), dict) else {}
+    v2_media = diag.get("v2_media") if isinstance(diag.get("v2_media"), dict) else {}
+    media_counts = (
+        diag.get("media_source_counts")
+        if isinstance(diag.get("media_source_counts"), dict)
+        else (v2_media.get("counts") if isinstance(v2_media.get("counts"), dict) else {})
+    )
+    unique_media = diag.get("unique_media_count")
+    if unique_media is None:
+        unique_media = media_counts.get("unique_media")
+        if unique_media is None and isinstance(v2_media.get("used_asset_ids"), list):
+            unique_media = len(v2_media["used_asset_ids"])
+    publishing_status = (
+        "published_live"
+        if post.status == OrganicContentPost.Status.PUBLISHED and not post.is_dry_run
+        else ("dry_run_preview" if post.is_dry_run else post.status)
+    )
     return {
         "id": str(post.id),
         "short_id": str(post.id)[:8],
@@ -1435,6 +1661,20 @@ def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
         "language": post.language,
         "content_format": post.content_format,
         "v3_format": diag.get("v3_format") or "",
+        "requested_renderer_version": diag.get("requested_renderer_version") or DEFAULT_ORGANIC_RENDERER_VERSION,
+        "executed_renderer_version": diag.get("executed_renderer_version") or v2_renderer.get("version") or "",
+        "style_id": diag.get("style_id") or diag.get("design_style") or v2_renderer.get("style_id") or "",
+        "media_source_counts": media_counts,
+        "unique_media_count": unique_media,
+        "duplicate_rejections": diag.get("duplicate_rejections", media_counts.get("duplicate_rejections", 0)),
+        "audio_verified": diag.get("audio_verified"),
+        "subtitle_verified": diag.get("subtitle_verified"),
+        "render_duration": diag.get("render_duration", v2_renderer.get("execution_seconds")),
+        "worker_id": diag.get("worker_id") or v2_renderer.get("worker_id") or "",
+        "retry_reason": diag.get("retry_reason") or "",
+        "publishing_status": publishing_status,
+        "regeneration_count": int(diag.get("regeneration_count") or 0),
+        "archived_versions_count": len(diag.get("media_history") or []) if isinstance(diag.get("media_history"), list) else 0,
         "hook": post.hook,
         "script_slides": post.script_slides or [],
         "caption": post.caption,
