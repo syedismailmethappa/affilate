@@ -4061,7 +4061,7 @@ def handle_telegram_v4_command(
         if not slots:
             return {"handled": True, "ok": True, "command": cmd, "reply": "No publishing slots configured."}
         lines = [
-            f"- {s.time_ist.strftime('%H:%M')} IST | {'ON' if s.is_enabled else 'OFF'} | {s.label or 'Slot'} | {s.default_language.upper()}"
+            f"- {s.time_ist.strftime('%H:%M')} IST | {'ON' if s.is_active else 'OFF'} | {s.label or 'Slot'} | {(s.language or 'en').upper()}"
             for s in slots
         ]
         return {
@@ -4081,7 +4081,7 @@ def handle_telegram_v4_command(
         prefs = normalize_organic_preferences(getattr(cfg, "preferences", None) if cfg else None)
         enabled_set = set(prefs.get("enabled_categories") or [])
         lines = [
-            f"- [{'x' if c['id'] in enabled_set else ' '}] {c['label']} ({c['id']})"
+            f"- [{'x' if c in enabled_set else ' '}] {c.replace('_', ' ').title()} ({c})"
             for c in ORGANIC_CATEGORIES
         ]
         return {
@@ -4110,11 +4110,8 @@ def handle_telegram_v4_command(
         if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
             return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
         paused = cmd == "/pause"
-        workspace.automation_paused = paused
-        if paused:
-            workspace.save(update_fields=["automation_paused", "updated_at"])
-        else:
-            workspace.save(update_fields=["automation_paused", "updated_at"])
+        workspace.global_pause = paused
+        workspace.save(update_fields=["global_pause", "updated_at"])
         try:
             from apps.automation.models import OrganicContentConfig
 
@@ -4128,6 +4125,7 @@ def handle_telegram_v4_command(
             "handled": True,
             "ok": True,
             "command": cmd,
+            "global_pause": paused,
             "automation_paused": paused,
             "reply": (
                 "Workspace automation & organic autopilot PAUSED safely (live publishing disabled)."
@@ -4140,7 +4138,7 @@ def handle_telegram_v4_command(
         if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
             return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
         from apps.automation.models import OrganicContentConfig
-        from apps.automation.organic_service import LIVE_CONFIRM_PHRASE, configure_organic_mode
+        from apps.automation.organic_service import configure_organic_mode
 
         if cmd == "/dryrun_on":
             res = configure_organic_mode(
@@ -4157,12 +4155,13 @@ def handle_telegram_v4_command(
             }
         # /dryrun_off strictly requires owner role + confirmation phrase
         phrase = " ".join(tokens[1:]).strip()
-        if str(role).lower() != WorkspaceMember.Role.OWNER or phrase != LIVE_CONFIRM_PHRASE:
+        confirm_phrase = OrganicContentConfig.LIVE_CONFIRMATION_PHRASE
+        if str(role).lower() != WorkspaceMember.Role.OWNER or phrase != confirm_phrase:
             return {
                 "handled": True,
                 "ok": False,
                 "command": cmd,
-                "reply": f"Blocked: /dryrun_off requires workspace OWNER and exact phrase '{LIVE_CONFIRM_PHRASE}'.",
+                "reply": f"Blocked: /dryrun_off requires workspace OWNER and exact phrase '{confirm_phrase}'.",
             }
         res = configure_organic_mode(
             workspace,

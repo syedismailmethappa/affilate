@@ -395,15 +395,28 @@ def get_free_tier_usage_summary(
 
     # 4. Neon database footprint & external provider rate-limit telemetry
     neon_stats = _get_neon_database_usage_stats()
-    provider_states = {
-        st.provider: {
-            "calls_today": int(st.calls_today or 0),
-            "consecutive_errors": int(st.consecutive_errors or 0),
-            "cooling_down": bool(st.cooldown_until and st.cooldown_until > (now_utc or timezone.now())),
-            "cooldown_until": st.cooldown_until.astimezone(IST).isoformat() if st.cooldown_until else None,
+    ref_utc = now_utc or timezone.now()
+    grouped_rates: dict[str, list[ProviderRateLimitState]] = {}
+    for st in ProviderRateLimitState.objects.all():
+        grouped_rates.setdefault(st.provider, []).append(st)
+
+    provider_states: dict[str, dict[str, Any]] = {}
+    for prov_name, rows in grouped_rates.items():
+        active_cd = [r.cooldown_expires_at for r in rows if r.cooldown_expires_at and r.cooldown_expires_at > ref_utc]
+        latest_cd = max(active_cd, default=None)
+        calls_today = sum(
+            max(1, int((r.diagnostics or {}).get("calls_today") or 0))
+            if (r.last_request_at and r.last_request_at.astimezone(IST).date() == now_ist.date())
+            else 0
+            for r in rows
+        )
+        max_failures = max((int(r.consecutive_failures or 0) for r in rows), default=0)
+        provider_states[prov_name] = {
+            "calls_today": calls_today,
+            "consecutive_errors": max_failures,
+            "cooling_down": bool(active_cd),
+            "cooldown_until": latest_cd.astimezone(IST).isoformat() if latest_cd else None,
         }
-        for st in ProviderRateLimitState.objects.all()
-    }
     next_daily_reset_ist = datetime.combine(now_ist.date() + timedelta(days=1), time(0, 0), tzinfo=IST)
     next_month_year = now_ist.year + (1 if now_ist.month == 12 else 0)
     next_month_num = 1 if now_ist.month == 12 else now_ist.month + 1

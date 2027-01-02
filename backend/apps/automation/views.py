@@ -1130,6 +1130,7 @@ class AutomationHealthTestView(APIView):
         include_live = bool(request.data.get("include_live_probes", False))
         test_results = run_safe_connection_tests(ws, include_live_probes=include_live)
         return Response({
+            **test_results,
             "test_results": test_results,
             "health": get_workspace_health_report(ws),
         })

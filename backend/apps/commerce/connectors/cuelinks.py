@@ -1317,8 +1317,15 @@ def check_cuelinks_channel_status_and_alert(workspace, *, actor=None) -> dict[st
     )
     creds: dict[str, Any] = {}
     if acc:
-        if isinstance(acc.credentials_encrypted, dict):
-            creds.update(acc.credentials_encrypted)
+        if getattr(acc, "encrypted_credentials", ""):
+            try:
+                import json as _json
+
+                parsed_creds = _json.loads(acc.get_credentials() or "{}")
+                if isinstance(parsed_creds, dict):
+                    creds.update(parsed_creds)
+            except Exception:
+                pass
         if acc.partner_tag:
             creds["tracking_tag"] = acc.partner_tag
 
