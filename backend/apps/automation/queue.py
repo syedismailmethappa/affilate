@@ -142,6 +142,234 @@ def find_duplicate_active_render_job(workspace, job_type: str, dedupe_key: str) 
     return None
 
 
+def _is_organic_payload(payload: Any) -> bool:
+    return isinstance(payload, dict) and payload.get("mode") == "organic"
+
+
+def _get_job_generation_number(payload: Any) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in ("generation_number", "regeneration_count"):
+        raw = payload.get(key)
+        if raw is not None and raw != "":
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _generation_priority_key(job: AutomationJob) -> tuple[int, Any, str]:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    gen_num = _get_job_generation_number(payload)
+    return (int(gen_num if gen_num is not None else 0), job.created_at, str(job.id))
+
+
+def _get_job_renderer_version(job: AutomationJob) -> str:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    if _is_organic_payload(payload):
+        try:
+            from .renderer_selection import resolve_organic_renderer_selection
+
+            sel = resolve_organic_renderer_selection(payload=payload)
+            return str(sel.get("requested_renderer_version") or "organic-v3")
+        except Exception:
+            return str(payload.get("renderer_version") or "organic-v3")
+    return str(payload.get("renderer_version") or "")
+
+
+def _is_organic_preview_or_regeneration(job: AutomationJob) -> bool:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    if not _is_organic_payload(payload):
+        return False
+    if bool(payload.get("manual_render")) or bool(payload.get("regenerate")) or bool(payload.get("is_dry_run_regeneration")):
+        return True
+    retry_reason = str(payload.get("retry_reason") or "").strip().lower()
+    return retry_reason in ("regeneration", "manual_retry")
+
+
+def _mark_job_superseded(
+    job: AutomationJob,
+    *,
+    winner_job: AutomationJob | None = None,
+    winner_generation: int | None = None,
+    reason: str = "superseded_by_newer_generation",
+) -> dict[str, Any]:
+    """Cancel an older queued organic render job atomically when a newer generation exists."""
+    now = timezone.now()
+    winner_id = str(winner_job.id) if winner_job else ""
+    target_gen = winner_generation if winner_generation is not None else (
+        _get_job_generation_number(winner_job.payload) if winner_job else None
+    )
+    job_gen = _get_job_generation_number(job.payload)
+    renderer_ver = _get_job_renderer_version(job)
+    payload = dict(job.payload or {})
+    payload["stage"] = "superseded"
+    payload["skip_reason"] = reason
+    payload["last_skip_reason"] = reason
+    payload["last_skipped_at"] = now.isoformat()
+    payload["last_dispatch_result"] = "superseded_cancelled"
+    payload["superseded_at"] = now.isoformat()
+    if winner_id:
+        payload["superseded_by_job_id"] = winner_id
+    if target_gen is not None:
+        payload["superseded_by_generation"] = target_gen
+
+    job.status = AutomationJob.Status.CANCELLED
+    job.worker_id = ""
+    job.lease_expires_at = None
+    job.next_eligible_at = None
+    job.error_class = "SupersededGeneration"
+    job.failure_reason = (
+        f"Superseded by newer generation job {winner_id}."
+        if winner_id
+        else "Superseded by newer generation."
+    )
+    job.payload = payload
+    job.save(
+        update_fields=[
+            "status",
+            "worker_id",
+            "lease_expires_at",
+            "next_eligible_at",
+            "error_class",
+            "failure_reason",
+            "payload",
+            "updated_at",
+        ]
+    )
+    return {
+        "job_id": str(job.id),
+        "workspace_id": str(job.workspace_id),
+        "job_type": job.job_type,
+        "mode": "organic",
+        "organic_post_id": str(payload.get("organic_post_id") or ""),
+        "renderer_version": renderer_ver,
+        "generation_number": job_gen,
+        "superseded_by_job_id": winner_id,
+        "superseded_by_generation": target_gen,
+        "reason": reason,
+        "skip_reason": reason,
+        "dispatch_result": "superseded_cancelled",
+        "next_eligible_at": None,
+    }
+
+
+def find_newer_organic_job(job: AutomationJob) -> AutomationJob | None:
+    """Return a strictly newer non-cancelled organic render job for the same workspace & post, if any."""
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    post_id = str(payload.get("organic_post_id") or "").strip()
+    if not _is_organic_payload(payload) or not post_id or job.job_type not in RENDER_JOB_TYPES:
+        return None
+
+    peers = list(
+        AutomationJob.objects.filter(
+            workspace_id=job.workspace_id,
+            job_type__in=RENDER_JOB_TYPES,
+            status__in=[
+                AutomationJob.Status.QUEUED,
+                AutomationJob.Status.RUNNING,
+                AutomationJob.Status.COMPLETED,
+                AutomationJob.Status.WAITING_FOR_PROVIDER,
+                AutomationJob.Status.WAITING_FOR_QUOTA,
+            ],
+            payload__mode="organic",
+            payload__organic_post_id=post_id,
+        ).exclude(id=job.id)
+    )
+    if not peers:
+        return None
+
+    my_key = _generation_priority_key(job)
+    best_peer = max(peers, key=_generation_priority_key)
+    if _generation_priority_key(best_peer) > my_key:
+        return best_peer
+    return None
+
+
+def supersede_older_queued_organic_jobs(
+    *,
+    workspace=None,
+    organic_post_id: str | None = None,
+    winner_job_id: str | None = None,
+    reason: str = "superseded_by_newer_generation",
+) -> list[dict[str, Any]]:
+    """Apply latest-generation-wins to queued organic render jobs sharing a workspace + post."""
+    qs = AutomationJob.objects.filter(
+        status__in=[
+            AutomationJob.Status.QUEUED,
+            AutomationJob.Status.WAITING_FOR_PROVIDER,
+            AutomationJob.Status.WAITING_FOR_QUOTA,
+        ],
+        job_type__in=RENDER_JOB_TYPES,
+        payload__mode="organic",
+    )
+    if workspace is not None:
+        qs = qs.filter(workspace=workspace)
+    if organic_post_id:
+        qs = qs.filter(payload__organic_post_id=str(organic_post_id))
+
+    pending_jobs = list(qs.order_by("created_at"))
+    if not pending_jobs:
+        return []
+
+    grouped: dict[tuple[str, str], list[AutomationJob]] = {}
+    for j in pending_jobs:
+        pid = str((j.payload or {}).get("organic_post_id") or "").strip()
+        if not pid:
+            continue
+        grouped.setdefault((str(j.workspace_id), pid), []).append(j)
+
+    superseded_records: list[dict[str, Any]] = []
+    for (ws_id, pid), group in grouped.items():
+        # Include RUNNING / COMPLETED jobs when checking if an even newer generation already exists.
+        active_or_done = list(
+            AutomationJob.objects.filter(
+                workspace_id=ws_id,
+                job_type__in=RENDER_JOB_TYPES,
+                status__in=[AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED],
+                payload__mode="organic",
+                payload__organic_post_id=pid,
+            )
+        )
+        all_candidates = group + active_or_done
+        if len(all_candidates) <= 1:
+            continue
+
+        winner = None
+        if winner_job_id:
+            winner = next((c for c in all_candidates if str(c.id) == str(winner_job_id)), None)
+        if winner is None:
+            winner = max(all_candidates, key=_generation_priority_key)
+        winner_key = _generation_priority_key(winner)
+
+        for pending in group:
+            if str(pending.id) == str(winner.id):
+                continue
+            if winner_job_id or _generation_priority_key(pending) < winner_key:
+                with transaction.atomic():
+                    locked = (
+                        AutomationJob.objects.select_for_update()
+                        .filter(
+                            id=pending.id,
+                            status__in=[
+                                AutomationJob.Status.QUEUED,
+                                AutomationJob.Status.WAITING_FOR_PROVIDER,
+                                AutomationJob.Status.WAITING_FOR_QUOTA,
+                            ],
+                        )
+                        .first()
+                    )
+                    if locked is not None:
+                        rec = _mark_job_superseded(
+                            locked,
+                            winner_job=winner,
+                            reason=reason,
+                        )
+                        superseded_records.append(rec)
+    return superseded_records
+
+
 def claim_next_job(
     worker_id: str,
     lease_seconds: int = 180,
@@ -150,33 +378,38 @@ def claim_next_job(
 ) -> AutomationJob | None:
     """Atomically claim the next eligible queued job while honoring global pause, manual renders, and manual dry-runs."""
     now = timezone.now()
-    with transaction.atomic():
-        qs = AutomationJob.objects.filter(
-            status=AutomationJob.Status.QUEUED,
+    enabled_organic_ws_ids: list[Any] | None = None
+    if not job_types or any(jt in RENDER_JOB_TYPES for jt in job_types):
+        from .models import OrganicContentConfig
+
+        enabled_organic_ws_ids = list(
+            OrganicContentConfig.objects.filter(enabled=True).values_list("workspace_id", flat=True)
         )
-        if job_types:
-            qs = qs.filter(job_type__in=job_types)
-        if include_future_manual_dry_run:
-            qs = qs.filter(
-                Q(scheduled_for__lte=now)
+
+    for _ in range(12):
+        superseded_candidate_id: str | None = None
+        superseded_winner_id: str | None = None
+        with transaction.atomic():
+            qs = AutomationJob.objects.filter(
+                status=AutomationJob.Status.QUEUED,
+            )
+            if job_types:
+                qs = qs.filter(job_type__in=job_types)
+            if include_future_manual_dry_run:
+                qs = qs.filter(
+                    Q(scheduled_for__lte=now)
+                    | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
+                )
+            else:
+                qs = qs.filter(scheduled_for__lte=now)
+
+            visibility_q = (
+                Q(workspace__global_pause=False)
+                | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
                 | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
             )
-        else:
-            qs = qs.filter(scheduled_for__lte=now)
-
-        visibility_q = (
-            Q(workspace__global_pause=False)
-            | Q(job_type__in=RENDER_JOB_TYPES, payload__manual_render=True)
-            | Q(job_type__in=PUBLISHING_JOB_TYPES, payload__manual_dry_run=True)
-        )
-        # Pre-fetch enabled organic workspace IDs separately so PostgreSQL never
-        # performs FOR UPDATE across a LEFT OUTER JOIN on OrganicContentConfig.
-        if not job_types or any(jt in RENDER_JOB_TYPES for jt in job_types):
-            from .models import OrganicContentConfig
-
-            enabled_organic_ws_ids = list(
-                OrganicContentConfig.objects.filter(enabled=True).values_list("workspace_id", flat=True)
-            )
+            # Pre-fetch enabled organic workspace IDs separately so PostgreSQL never
+            # performs FOR UPDATE across a LEFT OUTER JOIN on OrganicContentConfig.
             if enabled_organic_ws_ids:
                 visibility_q |= Q(
                     job_type__in=RENDER_JOB_TYPES,
@@ -184,35 +417,49 @@ def claim_next_job(
                     workspace_id__in=enabled_organic_ws_ids,
                 )
 
-        qs = qs.filter(visibility_q).order_by("scheduled_for", "created_at")
-        qs = _apply_job_row_lock(qs)
+            qs = qs.filter(visibility_q).order_by("scheduled_for", "created_at")
+            qs = _apply_job_row_lock(qs)
 
-        job = qs.first()
-        if not job:
-            return None
+            job = qs.first()
+            if not job:
+                return None
 
-        payload = dict(job.payload or {})
-        payload["stage"] = "claimed"
-        payload["progress_pct"] = max(int(payload.get("progress_pct", 0) or 0), 5)
+            newer = find_newer_organic_job(job)
+            if newer is not None:
+                _mark_job_superseded(job, winner_job=newer)
+                superseded_candidate_id = str(job.id)
+                superseded_winner_id = str(newer.id)
+            else:
+                payload = dict(job.payload or {})
+                payload["stage"] = "claimed"
+                payload["progress_pct"] = max(int(payload.get("progress_pct", 0) or 0), 5)
 
-        job.status = AutomationJob.Status.RUNNING
-        job.worker_id = worker_id
-        job.attempt_count += 1
-        job.heartbeat_at = now
-        job.lease_expires_at = now + timedelta(seconds=lease_seconds)
-        job.payload = payload
-        job.save(
-            update_fields=[
-                "status",
-                "worker_id",
-                "attempt_count",
-                "heartbeat_at",
-                "lease_expires_at",
-                "payload",
-                "updated_at",
-            ]
-        )
-        return job
+                job.status = AutomationJob.Status.RUNNING
+                job.worker_id = worker_id
+                job.attempt_count += 1
+                job.heartbeat_at = now
+                job.lease_expires_at = now + timedelta(seconds=lease_seconds)
+                job.payload = payload
+                job.save(
+                    update_fields=[
+                        "status",
+                        "worker_id",
+                        "attempt_count",
+                        "heartbeat_at",
+                        "lease_expires_at",
+                        "payload",
+                        "updated_at",
+                    ]
+                )
+                return job
+
+        if superseded_candidate_id:
+            logger.info(
+                "queue.claim_next_job.superseded_older job_id=%s winner_job_id=%s",
+                superseded_candidate_id,
+                superseded_winner_id,
+            )
+    return None
 
 
 def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> AutomationJob | None:
@@ -226,6 +473,16 @@ def claim_job_by_id(job_id: str, worker_id: str, lease_seconds: int = 300) -> Au
         qs = _apply_job_row_lock(qs)
         job = qs.select_related("workspace").first()
         if not job:
+            return None
+
+        newer = find_newer_organic_job(job)
+        if newer is not None:
+            _mark_job_superseded(job, winner_job=newer)
+            logger.info(
+                "queue.claim_job_by_id.superseded job_id=%s winner_job_id=%s",
+                job.id,
+                newer.id,
+            )
             return None
 
         is_manual_render = bool(
@@ -654,9 +911,24 @@ def _parse_iso_dt(raw: Any):
     return dt
 
 
-def _check_daily_render_quota(workspace, job_type: str, *, is_organic: bool = False) -> bool:
-    """Enforce workspace daily render limits in IST separately for organic vs affiliate jobs."""
-    ref = timezone.now().astimezone(IST)
+def _is_organic_regeneration_payload(payload: Any) -> bool:
+    if not isinstance(payload, dict) or payload.get("mode") != "organic":
+        return False
+    if bool(payload.get("regenerate")) or bool(payload.get("manual_render")) or bool(payload.get("is_dry_run_regeneration")):
+        return True
+    return str(payload.get("retry_reason") or "").strip().lower() in ("regeneration", "manual_retry")
+
+
+def evaluate_daily_render_quota(
+    workspace,
+    job_type: str,
+    *,
+    is_organic: bool = False,
+    is_regeneration: bool = False,
+    now=None,
+) -> dict[str, Any]:
+    """Evaluate IST daily render quota, cleanly separating publishing slots from preview/DRY_RUN regenerations."""
+    ref = (now or timezone.now()).astimezone(IST)
     start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
     end_ist = start_ist + timedelta(days=1)
     qs = AutomationJob.objects.filter(
@@ -667,34 +939,135 @@ def _check_daily_render_quota(workspace, job_type: str, *, is_organic: bool = Fa
         status__in=[AutomationJob.Status.RUNNING, AutomationJob.Status.COMPLETED],
     ).only("id", "payload")
     jobs = list(qs)
+
     if is_organic:
         from .models import OrganicContentConfig
 
-        count = sum(1 for j in jobs if isinstance(j.payload, dict) and j.payload.get("mode") == "organic")
         cfg = OrganicContentConfig.objects.filter(workspace=workspace).first()
-        if job_type == AutomationJob.JobType.RENDER_VIDEO:
-            limit = int(cfg.max_reels_per_day) if cfg else 2
-        else:
-            limit = int(cfg.max_posts_per_day) if cfg else 3
-    else:
-        count = sum(1 for j in jobs if not (isinstance(j.payload, dict) and j.payload.get("mode") == "organic"))
-        limit = (
-            workspace.max_reels_per_day
-            if job_type == AutomationJob.JobType.RENDER_VIDEO
-            else workspace.max_images_per_day
+        base_pub_limit = (
+            int(cfg.max_reels_per_day) if (cfg and cfg.max_reels_per_day is not None) else 2
+        ) if job_type == AutomationJob.JobType.RENDER_VIDEO else (
+            int(cfg.max_posts_per_day) if (cfg and cfg.max_posts_per_day is not None) else 3
         )
-    return count < max(0, limit)
+        organic_jobs = [j for j in jobs if _is_organic_payload(j.payload)]
+
+        if is_regeneration:
+            setting_name = (
+                "ORGANIC_DAILY_PREVIEW_VIDEO_RENDER_LIMIT"
+                if job_type == AutomationJob.JobType.RENDER_VIDEO
+                else "ORGANIC_DAILY_PREVIEW_IMAGE_RENDER_LIMIT"
+            )
+            configured = getattr(settings, setting_name, None)
+            if configured is not None:
+                limit = max(0, int(configured))
+            else:
+                limit = max(6, base_pub_limit * 3) if job_type == AutomationJob.JobType.RENDER_VIDEO else max(12, base_pub_limit * 4)
+            count = sum(1 for j in organic_jobs if _is_organic_regeneration_payload(j.payload))
+            quota_scope = "organic_preview_regeneration"
+        else:
+            limit = max(0, base_pub_limit)
+            # Only count distinct non-regeneration scheduled posts toward daily publishing render slots
+            scheduled_keys: set[str] = set()
+            for j in organic_jobs:
+                jpay = j.payload if isinstance(j.payload, dict) else {}
+                if _is_organic_regeneration_payload(jpay):
+                    continue
+                pid = str(jpay.get("organic_post_id") or "").strip()
+                scheduled_keys.add(pid or str(j.id))
+            count = len(scheduled_keys)
+            quota_scope = "organic_scheduled_render"
+    else:
+        count = sum(1 for j in jobs if not _is_organic_payload(j.payload))
+        limit = max(
+            0,
+            int(
+                workspace.max_reels_per_day
+                if job_type == AutomationJob.JobType.RENDER_VIDEO
+                else workspace.max_images_per_day
+            ),
+        )
+        quota_scope = "affiliate_daily_render"
+
+    allowed = count < limit
+    return {
+        "allowed": allowed,
+        "used": int(count),
+        "limit": int(limit),
+        "quota_scope": quota_scope,
+        "next_eligible_at": end_ist if not allowed else None,
+    }
+
+
+def _check_daily_render_quota(
+    workspace,
+    job_type: str,
+    *,
+    is_organic: bool = False,
+    is_regeneration: bool = False,
+) -> bool:
+    """Enforce workspace daily render limits in IST separately for organic publishing vs preview regen vs affiliate."""
+    res = evaluate_daily_render_quota(
+        workspace,
+        job_type,
+        is_organic=is_organic,
+        is_regeneration=is_regeneration,
+    )
+    return bool(res["allowed"])
+
+
+def _persist_job_skip_diagnostics(
+    job: AutomationJob,
+    *,
+    reason: str,
+    next_eligible_at=None,
+    quota_used: int | None = None,
+    quota_limit: int | None = None,
+    quota_scope: str = "",
+    detail: str = "",
+    now=None,
+) -> None:
+    """Persist explicit skip reason, quota state, and next_eligible_at cleanly onto skipped render jobs."""
+    ref = now or timezone.now()
+    payload = dict(job.payload or {})
+    payload["last_skip_reason"] = reason
+    payload["last_skipped_at"] = ref.isoformat()
+    payload["last_dispatch_result"] = f"skipped:{reason}"
+    if quota_used is not None:
+        payload["quota_used"] = int(quota_used)
+    if quota_limit is not None:
+        payload["quota_limit"] = int(quota_limit)
+    if quota_scope:
+        payload["quota_scope"] = quota_scope
+    if detail:
+        payload["last_skip_detail"] = sanitize_error_message(detail, max_length=200)
+    if next_eligible_at is not None:
+        payload["next_eligible_at"] = next_eligible_at.isoformat()
+
+    update_fields = ["payload", "updated_at"]
+    job.payload = payload
+    if next_eligible_at is not None and job.next_eligible_at != next_eligible_at:
+        job.next_eligible_at = next_eligible_at
+        update_fields.append("next_eligible_at")
+    AutomationJob.objects.filter(id=job.id, status=AutomationJob.Status.QUEUED).update(
+        **{
+            "payload": job.payload,
+            "updated_at": ref,
+            **({"next_eligible_at": job.next_eligible_at} if "next_eligible_at" in update_fields else {}),
+        }
+    )
 
 
 def collect_render_dispatch_plan(
     max_dispatches: int = 5,
     cooldown_seconds: int = DISPATCH_COOLDOWN_SECONDS,
 ) -> dict[str, Any]:
-    """Discover eligible queued affiliate + organic render jobs and return full skip diagnostics."""
+    """Discover eligible queued affiliate + organic (V1/V2/V3) render jobs with latest-gen dedupe & diagnostics."""
     from .free_tier import check_free_tier_quota_for_generation
 
     now = timezone.now()
-    resume_summary = resume_waiting_jobs(now=now)
+    resume_waiting_jobs(now=now)
+    superseded_jobs = supersede_older_queued_organic_jobs(reason="superseded_by_newer_generation")
+
     cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
     queued_all = list(
         AutomationJob.objects.filter(
@@ -713,6 +1086,8 @@ def collect_render_dispatch_plan(
     }
 
     quota_cache: dict[str, dict[str, Any]] = {}
+    daily_quota_cache: dict[tuple[str, str, bool, bool], dict[str, Any]] = {}
+    batch_quota_used: dict[tuple[str, str, bool, bool], int] = {}
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     organic_queued_count = 0
@@ -720,25 +1095,77 @@ def collect_render_dispatch_plan(
     for job in queued_all:
         ws_id = str(job.workspace_id)
         payload = job.payload if isinstance(job.payload, dict) else {}
-        is_organic = payload.get("mode") == "organic"
+        is_organic = _is_organic_payload(payload)
         is_manual = bool(payload.get("manual_render", False))
+        is_regen = _is_organic_preview_or_regeneration(job)
         mode = "organic" if is_organic else ("manual" if is_manual else "affiliate")
+        renderer_version = _get_job_renderer_version(job)
+        generation_number = _get_job_generation_number(payload)
         if is_organic:
             organic_queued_count += 1
 
-        def _skip(reason: str, *, error_class: str = "", detail: str = "") -> None:
+        dq_key = (ws_id, job.job_type, is_organic, is_regen)
+        if dq_key not in daily_quota_cache:
+            daily_quota_cache[dq_key] = evaluate_daily_render_quota(
+                job.workspace,
+                job.job_type,
+                is_organic=is_organic,
+                is_regeneration=is_regen,
+                now=now,
+            )
+        dq_base = daily_quota_cache[dq_key]
+        extra_batch = batch_quota_used.get(dq_key, 0)
+        q_used = int(dq_base["used"]) + int(extra_batch)
+        q_limit = int(dq_base["limit"])
+        q_scope = str(dq_base["quota_scope"])
+
+        def _skip(
+            reason: str,
+            *,
+            error_class: str = "",
+            detail: str = "",
+            next_eligible_dt=None,
+            persist: bool = True,
+        ) -> None:
+            resolved_next = next_eligible_dt
+            if resolved_next is None and job.next_eligible_at:
+                resolved_next = job.next_eligible_at
             entry: dict[str, Any] = {
                 "job_id": str(job.id),
                 "workspace_id": ws_id,
                 "job_type": job.job_type,
                 "mode": mode,
+                "organic_post_id": str(payload.get("organic_post_id") or "") if is_organic else "",
+                "renderer_version": renderer_version,
+                "generation_number": generation_number,
+                "is_regeneration": is_regen,
                 "reason": reason,
+                "skip_reason": reason,
+                "quota_used": q_used,
+                "quota_limit": q_limit,
+                "quota_scope": q_scope,
+                "next_eligible_at": resolved_next.isoformat() if resolved_next else None,
+                "dispatch_result": "skipped",
             }
             if error_class:
                 entry["error_class"] = error_class[:80]
             if detail:
                 entry["detail"] = sanitize_error_message(detail, max_length=200)
             skipped.append(entry)
+            if persist:
+                try:
+                    _persist_job_skip_diagnostics(
+                        job,
+                        reason=reason,
+                        next_eligible_at=resolved_next,
+                        quota_used=q_used,
+                        quota_limit=q_limit,
+                        quota_scope=q_scope,
+                        detail=detail,
+                        now=now,
+                    )
+                except Exception:
+                    pass
 
         try:
             # Eligibility gate (independent for Organic Content Mode)
@@ -756,7 +1183,7 @@ def collect_render_dispatch_plan(
 
             # Backoff / scheduled_for gate
             if job.scheduled_for and job.scheduled_for > now:
-                _skip("retry_backoff_or_future_schedule")
+                _skip("retry_backoff_or_future_schedule", next_eligible_dt=job.scheduled_for)
                 continue
 
             # Bounded retry gate
@@ -772,31 +1199,53 @@ def collect_render_dispatch_plan(
                     record_alert=True,
                 )
             if not quota_cache[ws_id]["allowed"]:
+                free_next = now + timedelta(hours=2)
+                free_reason = "; ".join(quota_cache[ws_id].get("pause_reasons") or ["Free-tier quota limit reached."])
                 defer_job_for_quota(
                     job,
-                    next_eligible_at=now + timedelta(hours=2),
-                    reason="; ".join(quota_cache[ws_id].get("pause_reasons") or ["Free-tier quota limit reached."]),
+                    next_eligible_at=free_next,
+                    reason=free_reason,
+                    payload_updates={
+                        "last_skip_reason": "free_tier_quota_reached",
+                        "last_skipped_at": now.isoformat(),
+                        "last_dispatch_result": "skipped:free_tier_quota_reached",
+                        "quota_used": q_used,
+                        "quota_limit": q_limit,
+                        "quota_scope": "free_tier_quota",
+                        "next_eligible_at": free_next.isoformat(),
+                    },
                 )
-                _skip("free_tier_quota_reached")
+                _skip("free_tier_quota_reached", detail=free_reason, next_eligible_dt=free_next, persist=False)
                 continue
 
-            # Separate daily render quota (never starves organic Reels behind affiliate Reels)
-            if not is_manual and not _check_daily_render_quota(job.workspace, job.job_type, is_organic=is_organic):
-                _skip("daily_render_quota_reached")
+            # Daily quota gate:
+            # - Affiliate manual renders bypass daily workspace cap (still bounded by free-tier quota above).
+            # - Organic preview/DRY_RUN regenerations use bounded daily preview cap and are NEVER blocked
+            #   by exhausted daily Instagram publishing quotas (max_posts_per_day / max_reels_per_day).
+            # - Scheduled affiliate/organic renders enforce their respective daily limits cleanly.
+            enforce_daily = is_organic or not is_manual
+            if enforce_daily and q_used >= q_limit:
+                reset_at = dq_base.get("next_eligible_at")
+                if reset_at is None:
+                    ref_ist = now.astimezone(IST)
+                    reset_at = ref_ist.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                _skip("daily_render_quota_reached", next_eligible_dt=reset_at)
                 continue
 
             # Dispatch deduplication cooldown
             last_dispatched = _parse_iso_dt(payload.get("dispatched_at"))
             if last_dispatched and last_dispatched > cooldown_cutoff:
-                _skip("dispatch_cooldown_active")
+                cd_next = last_dispatched + timedelta(seconds=cooldown_seconds)
+                _skip("dispatch_cooldown_active", next_eligible_dt=cd_next)
                 continue
             last_err_at = _parse_iso_dt(payload.get("last_dispatch_error_at"))
             if last_err_at and last_err_at > cooldown_cutoff:
-                _skip("dispatch_error_cooldown_active")
+                err_cd_next = last_err_at + timedelta(seconds=cooldown_seconds)
+                _skip("dispatch_error_cooldown_active", next_eligible_dt=err_cd_next)
                 continue
 
             if len(candidates) >= max_dispatches:
-                _skip("max_dispatches_per_tick_reached")
+                _skip("max_dispatches_per_tick_reached", next_eligible_dt=now)
                 continue
 
             workflow = (
@@ -808,6 +1257,7 @@ def collect_render_dispatch_plan(
             if job.job_type == AutomationJob.JobType.RENDER_VIDEO and payload.get("project_id"):
                 inputs["project_id"] = str(payload["project_id"])
 
+            batch_quota_used[dq_key] = extra_batch + 1
             candidates.append(
                 {
                     "job_id": str(job.id),
@@ -815,6 +1265,13 @@ def collect_render_dispatch_plan(
                     "job_type": job.job_type,
                     "mode": mode,
                     "organic_post_id": str(payload.get("organic_post_id") or "") if is_organic else "",
+                    "renderer_version": renderer_version,
+                    "generation_number": generation_number,
+                    "is_regeneration": is_regen,
+                    "quota_used": q_used,
+                    "quota_limit": q_limit,
+                    "quota_scope": q_scope,
+                    "next_eligible_at": None,
                     "workflow": workflow,
                     "inputs": inputs,
                     "manual_render": is_manual,
@@ -836,6 +1293,7 @@ def collect_render_dispatch_plan(
         "queued_organic_render_jobs": organic_queued_count,
         "candidates": candidates,
         "skipped": skipped,
+        "superseded_jobs": superseded_jobs,
     }
 
 
@@ -856,17 +1314,31 @@ def mark_job_dispatched(job_id: str, dispatcher: str = "scheduler", error: str =
         if not job:
             return False
         payload = dict(job.payload or {})
+        update_fields = ["payload", "updated_at"]
         if error:
+            next_retry = now + timedelta(seconds=DISPATCH_COOLDOWN_SECONDS)
             payload["last_dispatch_error"] = sanitize_error_message(error)
             payload["last_dispatch_error_at"] = now.isoformat()
+            payload["last_dispatch_result"] = "failed"
+            payload["next_eligible_at"] = next_retry.isoformat()
+            job.next_eligible_at = next_retry
+            update_fields.append("next_eligible_at")
         else:
             payload["dispatched_at"] = now.isoformat()
             payload["dispatched_by"] = dispatcher[:64]
             payload["dispatch_count"] = int(payload.get("dispatch_count", 0) or 0) + 1
+            payload["last_dispatch_result"] = "dispatched"
             payload.pop("last_dispatch_error", None)
             payload.pop("last_dispatch_error_at", None)
+            payload.pop("last_skip_reason", None)
+            payload.pop("last_skipped_at", None)
+            payload.pop("last_skip_detail", None)
+            payload.pop("next_eligible_at", None)
+            if job.next_eligible_at is not None:
+                job.next_eligible_at = None
+                update_fields.append("next_eligible_at")
         job.payload = payload
-        job.save(update_fields=["payload", "updated_at"])
+        job.save(update_fields=update_fields)
         return True
 
 

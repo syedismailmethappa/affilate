@@ -79,6 +79,37 @@ jobs:
           if 200 <= status < 300:
               diag = data.get("scheduler_diagnostics") if isinstance(data.get("scheduler_diagnostics"), dict) else {}
               hb = data.get("scheduler_heartbeat") if isinstance(data.get("scheduler_heartbeat"), dict) else {}
+              raw_jobs = diag.get("jobs") if isinstance(diag.get("jobs"), list) else []
+              if not raw_jobs:
+                  for item in (data.get("dispatched_render_jobs") or []):
+                      if isinstance(item, dict):
+                          raw_jobs.append({**item, "dispatch_result": item.get("dispatch_result") or "dispatched"})
+                  for item in (diag.get("skipped_jobs") or []):
+                      if isinstance(item, dict):
+                          raw_jobs.append({**item, "dispatch_result": item.get("dispatch_result") or "skipped"})
+                  for item in (diag.get("superseded_jobs") or []):
+                      if isinstance(item, dict):
+                          raw_jobs.append({**item, "dispatch_result": item.get("dispatch_result") or "superseded_cancelled"})
+                  for item in (data.get("dispatch_candidates") or []):
+                      if isinstance(item, dict):
+                          raw_jobs.append({**item, "dispatch_result": item.get("dispatch_result") or "failed"})
+
+              safe_jobs = []
+              for item in raw_jobs[:25]:
+                  if not isinstance(item, dict):
+                      continue
+                  safe_jobs.append({
+                      "job_id": clean(item.get("job_id"), 64),
+                      "renderer_version": clean(item.get("renderer_version"), 48),
+                      "generation_number": item.get("generation_number"),
+                      "skip_reason": clean(item.get("skip_reason") or item.get("reason"), 160),
+                      "quota_used": item.get("quota_used"),
+                      "quota_limit": item.get("quota_limit"),
+                      "quota_scope": clean(item.get("quota_scope"), 48),
+                      "next_eligible_at": clean(item.get("next_eligible_at"), 64) or None,
+                      "dispatch_result": clean(item.get("dispatch_result") or item.get("dispatch_status"), 48),
+                  })
+
               safe_summary = {
                   "ok": data.get("ok", True),
                   "request_id": clean(data.get("request_id") or diag.get("request_id"), 64),
@@ -89,10 +120,24 @@ jobs:
                   "successful_dispatches": diag.get("successful_dispatches"),
                   "failed_dispatches": diag.get("failed_dispatches"),
                   "skipped_count": diag.get("skipped_count"),
+                  "superseded_count": diag.get("superseded_count", 0),
                   "github_dispatch_configured": diag.get("github_dispatch_configured"),
                   "last_tick_ist": clean(hb.get("last_tick_ist"), 48),
+                  "jobs": safe_jobs,
               }
               print(json.dumps(safe_summary))
+              for job_diag in safe_jobs:
+                  print(
+                      "JOB_DIAG",
+                      f"job_id={job_diag['job_id']}",
+                      f"renderer_version={job_diag['renderer_version'] or '-'}",
+                      f"generation_number={job_diag['generation_number'] if job_diag['generation_number'] is not None else '-'}",
+                      f"skip_reason={job_diag['skip_reason'] or '-'}",
+                      f"quota_used={job_diag['quota_used'] if job_diag['quota_used'] is not None else '-'}",
+                      f"quota_limit={job_diag['quota_limit'] if job_diag['quota_limit'] is not None else '-'}",
+                      f"next_eligible_at={job_diag['next_eligible_at'] or '-'}",
+                      f"dispatch_result={job_diag['dispatch_result'] or '-'}",
+                  )
               sys.exit(0)
 
           safe_err = {

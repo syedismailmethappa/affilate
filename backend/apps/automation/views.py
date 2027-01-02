@@ -526,9 +526,16 @@ class WorkerTickView(APIView):
             dispatch_plan = (
                 collect_render_dispatch_plan(max_dispatches=max_dispatches)
                 if auto_dispatch
-                else {"queued_render_jobs": 0, "queued_organic_render_jobs": 0, "candidates": [], "skipped": []}
+                else {
+                    "queued_render_jobs": 0,
+                    "queued_organic_render_jobs": 0,
+                    "candidates": [],
+                    "skipped": [],
+                    "superseded_jobs": [],
+                }
             )
             candidates = dispatch_plan["candidates"]
+            superseded_jobs = list(dispatch_plan.get("superseded_jobs") or [])
             dispatched: list[dict] = []
             deferred_candidates: list[dict] = []
             failed_dispatches: list[dict] = []
@@ -539,7 +546,14 @@ class WorkerTickView(APIView):
                     ok, reason = dispatch_github_workflow(cand["workflow"], cand["inputs"])
                     if ok:
                         mark_job_dispatched(cand["job_id"], dispatcher=worker_id)
-                        dispatched.append({**cand, "dispatch_status": "dispatched"})
+                        dispatched.append(
+                            {
+                                **cand,
+                                "dispatch_status": "dispatched",
+                                "dispatch_result": "dispatched",
+                                "skip_reason": "",
+                            }
+                        )
                         if cand.get("mode") == "organic" and cand.get("organic_post_id"):
                             try:
                                 from .organic_service import notify_organic_render_started
@@ -559,10 +573,13 @@ class WorkerTickView(APIView):
                                 )
                     else:
                         mark_job_dispatched(cand["job_id"], dispatcher=worker_id, error=reason)
+                        safe_fail = sanitize_error_message(reason, max_length=240)
                         entry = {
                             **cand,
-                            "reason": sanitize_error_message(reason, max_length=240),
+                            "reason": safe_fail,
+                            "skip_reason": safe_fail,
                             "dispatch_status": "failed",
+                            "dispatch_result": "failed",
                         }
                         deferred_candidates.append(entry)
                         failed_dispatches.append(entry)
@@ -583,10 +600,36 @@ class WorkerTickView(APIView):
                         **cand,
                         "error_class": type(cand_exc).__name__,
                         "reason": safe_cand_err,
+                        "skip_reason": safe_cand_err,
                         "dispatch_status": "failed",
+                        "dispatch_result": "failed",
                     }
                     deferred_candidates.append(entry)
                     failed_dispatches.append(entry)
+
+            per_job_diagnostics: list[dict] = []
+            for item in [*dispatched, *failed_dispatches, *dispatch_plan["skipped"], *superseded_jobs]:
+                if not isinstance(item, dict):
+                    continue
+                per_job_diagnostics.append(
+                    {
+                        "job_id": str(item.get("job_id") or ""),
+                        "job_type": str(item.get("job_type") or ""),
+                        "mode": str(item.get("mode") or ""),
+                        "organic_post_id": str(item.get("organic_post_id") or ""),
+                        "renderer_version": str(item.get("renderer_version") or ""),
+                        "generation_number": item.get("generation_number"),
+                        "skip_reason": sanitize_error_message(
+                            str(item.get("skip_reason") or item.get("reason") or ""),
+                            max_length=160,
+                        ),
+                        "quota_used": item.get("quota_used"),
+                        "quota_limit": item.get("quota_limit"),
+                        "quota_scope": str(item.get("quota_scope") or ""),
+                        "next_eligible_at": item.get("next_eligible_at"),
+                        "dispatch_result": str(item.get("dispatch_result") or item.get("dispatch_status") or ""),
+                    }
+                )
 
             scheduler_diagnostics = {
                 "request_id": request_id,
@@ -596,7 +639,10 @@ class WorkerTickView(APIView):
                 "successful_dispatches": len(dispatched),
                 "skipped_count": len(dispatch_plan["skipped"]),
                 "skipped_jobs": dispatch_plan["skipped"],
+                "superseded_count": len(superseded_jobs),
+                "superseded_jobs": superseded_jobs,
                 "failed_dispatches": len(failed_dispatches),
+                "jobs": per_job_diagnostics,
                 "github_dispatch_configured": bool(
                     (getattr(settings, "GITHUB_ACTIONS_TOKEN", "") or "").strip()
                     and (getattr(settings, "GITHUB_REPOSITORY", "") or "").strip()

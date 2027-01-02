@@ -243,6 +243,12 @@ TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "auto").strip().lower() or "auto"
 # Default daily publishing quotas (Asia/Kolkata)
 DEFAULT_MAX_IMAGES_PER_DAY = 6
 DEFAULT_MAX_REELS_PER_DAY = 2
+ORGANIC_DAILY_PREVIEW_IMAGE_RENDER_LIMIT = max(
+    1, int(os.environ.get("ORGANIC_DAILY_PREVIEW_IMAGE_RENDER_LIMIT", "12") or 12)
+)
+ORGANIC_DAILY_PREVIEW_VIDEO_RENDER_LIMIT = max(
+    1, int(os.environ.get("ORGANIC_DAILY_PREVIEW_VIDEO_RENDER_LIMIT", "6") or 6)
+)
 DEFAULT_PREP_LEAD_MINUTES = 35
 
 # Production Logging — surface Django/Gunicorn tracebacks in Render logs while DEBUG=False

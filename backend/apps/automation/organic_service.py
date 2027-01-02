@@ -43,7 +43,7 @@ from .organic_planner import (
     select_next_organic_topic,
 )
 from .publisher import fetch_organic_post_insights, publish_organic_post_to_instagram
-from .queue import enqueue_job, resume_waiting_jobs
+from .queue import enqueue_job, resume_waiting_jobs, supersede_older_queued_organic_jobs
 from .renderer_selection import (
     DEFAULT_ORGANIC_RENDERER_VERSION,
     normalize_organic_renderer_version,
@@ -800,6 +800,14 @@ def _queue_organic_render_job(
         payload__organic_post_id=str(post.id),
     ).order_by("-created_at").first()
     if existing_active:
+        if existing_active.status == AutomationJob.Status.QUEUED:
+            cur_pay = dict(existing_active.payload or {})
+            if cur_pay.get("renderer_version") != selection["requested_renderer_version"]:
+                cur_pay["renderer_version"] = selection["requested_renderer_version"]
+                cur_pay["executed_renderer_target"] = selection["executed_renderer_version"]
+                cur_pay["rendering_preferences"] = prefs
+                existing_active.payload = cur_pay
+                existing_active.save(update_fields=["payload", "updated_at"])
         return existing_active
 
     diag = dict(post.diagnostics) if isinstance(post.diagnostics, dict) else {}
@@ -809,24 +817,32 @@ def _queue_organic_render_job(
     post.diagnostics = diag
     post.save(update_fields=["diagnostics", "updated_at"])
 
+    regen_num = int(diag.get("regeneration_count") or 0)
+    is_dry_regen = bool(post.is_dry_run and retry_reason in ("regeneration", "manual_retry"))
     idem_key = f"organic_render:{post.id}"
     if allow_retry_suffix and post.retry_count > 0:
         idem_key = f"organic_render:{post.id}:r{post.retry_count}"
+    job_payload: dict[str, Any] = {
+        "mode": "organic",
+        "organic_post_id": str(post.id),
+        "content_format": post.content_format,
+        "language": post.language,
+        "category": post.category,
+        "renderer_version": selection["requested_renderer_version"],
+        "executed_renderer_target": selection["executed_renderer_version"],
+        "rendering_preferences": prefs,
+        "retry_reason": retry_reason,
+        "is_dry_run_regeneration": is_dry_regen,
+    }
+    if regen_num > 0:
+        job_payload["regeneration_count"] = regen_num
+        job_payload["generation_number"] = regen_num
+
     job, _ = enqueue_job(
         workspace=post.workspace,
         job_type=job_type,
         idempotency_key=idem_key,
-        payload={
-            "mode": "organic",
-            "organic_post_id": str(post.id),
-            "content_format": post.content_format,
-            "language": post.language,
-            "category": post.category,
-            "renderer_version": selection["requested_renderer_version"],
-            "executed_renderer_target": selection["executed_renderer_version"],
-            "rendering_preferences": prefs,
-            "retry_reason": retry_reason,
-        },
+        payload=job_payload,
         max_retries=3,
     )
     # If an old failed/cancelled job matched the exact same idempotency_key, re-queue only if within retry bounds.
@@ -840,6 +856,12 @@ def _queue_organic_render_job(
         updated_payload["executed_renderer_target"] = selection["executed_renderer_version"]
         updated_payload["rendering_preferences"] = prefs
         updated_payload["retry_reason"] = retry_reason or updated_payload.get("retry_reason") or "manual_retry"
+        updated_payload["is_dry_run_regeneration"] = bool(
+            post.is_dry_run and updated_payload["retry_reason"] in ("regeneration", "manual_retry")
+        )
+        if regen_num > 0:
+            updated_payload["regeneration_count"] = regen_num
+            updated_payload["generation_number"] = regen_num
         job.payload = updated_payload
         job.status = AutomationJob.Status.QUEUED
         job.scheduled_for = timezone.now() + timedelta(minutes=2 ** max(1, int(job.attempt_count or 1)))
@@ -1564,9 +1586,17 @@ def regenerate_organic_post(
             "rendering_preferences": prefs,
             "regenerate": True,
             "regeneration_count": regen_count,
+            "generation_number": regen_count,
             "retry_reason": "regeneration",
+            "is_dry_run_regeneration": bool(locked.is_dry_run),
         },
         max_retries=3,
+    )
+    superseded_jobs = supersede_older_queued_organic_jobs(
+        workspace=workspace,
+        organic_post_id=str(locked.id),
+        winner_job_id=str(job.id),
+        reason="superseded_by_newer_generation",
     )
     AuditLog.objects.create(
         workspace=workspace,
@@ -1580,6 +1610,8 @@ def regenerate_organic_post(
             "design_style": next_style,
             "archived_versions": len(history),
             "renderer_version": req_renderer,
+            "regeneration_count": regen_count,
+            "superseded_jobs_count": len(superseded_jobs),
         },
     )
     return {
@@ -1593,6 +1625,7 @@ def regenerate_organic_post(
         "renderer_version": req_renderer,
         "executed_renderer_target": selection["executed_renderer_version"],
         "retry_reason": "regeneration",
+        "superseded_jobs_count": len(superseded_jobs),
     }
 
 

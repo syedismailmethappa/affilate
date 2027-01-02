@@ -1236,11 +1236,43 @@ def _merge_post_diagnostics_atomic(post, updates: dict) -> dict:
         return merged
 
 
+class StaleGenerationSupersededError(RuntimeError):
+    """Raised when a newer organic regeneration job exists so an older worker never overwrites newer state."""
+
+
+def _assert_latest_organic_generation(job, post) -> int | None:
+    """Verify job has not been superseded by a newer organic generation; raise StaleGenerationSupersededError if stale."""
+    from apps.automation.queue import (
+        _get_job_generation_number,
+        find_newer_organic_job,
+    )
+
+    newer = find_newer_organic_job(job)
+    if newer is not None:
+        raise StaleGenerationSupersededError(
+            f"Organic job {job.id} superseded by newer generation job {newer.id}."
+        )
+    job_gen = _get_job_generation_number(job.payload if job else {})
+    post_diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
+    raw_post_regen = post_diag.get("regeneration_count")
+    try:
+        post_regen = int(raw_post_regen) if raw_post_regen is not None else 0
+    except (TypeError, ValueError):
+        post_regen = 0
+    expected_gen = job_gen if job_gen is not None else 0
+    if post_regen > expected_gen:
+        raise StaleGenerationSupersededError(
+            f"Organic job {job.id} (generation={expected_gen}) superseded by post regeneration #{post_regen}."
+        )
+    return job_gen
+
+
 def _execute_organic_render_job(job, worker_id: str) -> dict:
     """Render an independent OrganicContentPost via centralized renderer selection (default V3) & upload to Cloudinary."""
     import tempfile
     from pathlib import Path
     from datetime import datetime, timedelta, timezone as dt_timezone
+    from django.db import transaction
     from apps.automation.models import OrganicContentConfig, OrganicContentPost
     from apps.automation.organic_planner import evaluate_organic_quality_gate
     from apps.automation.organic_service import ensure_effective_organic_preferences, normalize_organic_preferences
@@ -1280,6 +1312,8 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     post = OrganicContentPost.objects.filter(id=post_id, workspace=job.workspace).first()
     if not post:
         raise ValueError(f"OrganicContentPost {post_id} not found.")
+
+    job_generation = _assert_latest_organic_generation(job, post)
 
     cfg = OrganicContentConfig.objects.filter(workspace=job.workspace).first()
     brand_name = cfg.brand_name if cfg else "ISMAA"
@@ -1505,6 +1539,8 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                         folder="affiliatepilot/organic",
                     )
                     urls = [uploaded["secure_url"]]
+    except StaleGenerationSupersededError:
+        raise
     except Exception as exc:
         from apps.core.security import sanitize_error_message
 
@@ -1617,40 +1653,44 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
         _merge_post_diagnostics_atomic(post, patch_diag)
         raise
 
-    post.media_urls = urls
-    post.media_format = media_format
-    post.media_width = width
-    post.media_height = height
-    post.duration_seconds = duration_seconds
-    gate = evaluate_organic_quality_gate(
-        post,
-        require_media=True,
-        v2_validation=v2_quality if requested_renderer != ORGANIC_RENDERER_V1 else None,
-    )
-    post.quality_passed = gate["passed"]
-    post.quality_errors = gate["errors"]
-    post.quality_score = gate["score"]
-    post.status = OrganicContentPost.Status.READY if gate["passed"] else OrganicContentPost.Status.FAILED
-    post.failure_classification = "" if gate["passed"] else "media_validation_failed"
-    post.next_eligible_at = None
-    post.last_error = "" if gate["passed"] else "; ".join(gate["errors"])[:400]
-    post.save(
-        update_fields=[
-            "media_urls",
-            "media_format",
-            "media_width",
-            "media_height",
-            "duration_seconds",
-            "quality_passed",
-            "quality_errors",
-            "quality_score",
-            "status",
-            "failure_classification",
-            "next_eligible_at",
-            "last_error",
-            "updated_at",
-        ]
-    )
+    with transaction.atomic():
+        locked_post = OrganicContentPost.objects.select_for_update().get(pk=post.pk)
+        _assert_latest_organic_generation(job, locked_post)
+        locked_post.media_urls = urls
+        locked_post.media_format = media_format
+        locked_post.media_width = width
+        locked_post.media_height = height
+        locked_post.duration_seconds = duration_seconds
+        gate = evaluate_organic_quality_gate(
+            locked_post,
+            require_media=True,
+            v2_validation=v2_quality if requested_renderer != ORGANIC_RENDERER_V1 else None,
+        )
+        locked_post.quality_passed = gate["passed"]
+        locked_post.quality_errors = gate["errors"]
+        locked_post.quality_score = gate["score"]
+        locked_post.status = OrganicContentPost.Status.READY if gate["passed"] else OrganicContentPost.Status.FAILED
+        locked_post.failure_classification = "" if gate["passed"] else "media_validation_failed"
+        locked_post.next_eligible_at = None
+        locked_post.last_error = "" if gate["passed"] else "; ".join(gate["errors"])[:400]
+        locked_post.save(
+            update_fields=[
+                "media_urls",
+                "media_format",
+                "media_width",
+                "media_height",
+                "duration_seconds",
+                "quality_passed",
+                "quality_errors",
+                "quality_score",
+                "status",
+                "failure_classification",
+                "next_eligible_at",
+                "last_error",
+                "updated_at",
+            ]
+        )
+        post = locked_post
     elapsed = round(time.monotonic() - started, 2)
     counts = v2_media_diag.get("counts") or {}
     unique_media_count = int(
@@ -1796,6 +1836,21 @@ def main(argv: list[str] | None = None) -> int:
             result.get("used_text_only_fallback", ""),
             result.get("duration_seconds", ""),
             result.get("execution_seconds", ""),
+        )
+        return 0
+    except StaleGenerationSupersededError as stale_exc:
+        if job:
+            from apps.automation.queue import _mark_job_superseded, find_newer_organic_job
+
+            newer = find_newer_organic_job(job)
+            job.refresh_from_db()
+            if job.status in (AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING):
+                _mark_job_superseded(job, winner_job=newer)
+        logger.info(
+            "worker.superseded mode=%s job_id=%s reason=%s",
+            args.mode,
+            job_id or "",
+            sanitize_error_message(str(stale_exc), max_length=240),
         )
         return 0
     except Exception as exc:
