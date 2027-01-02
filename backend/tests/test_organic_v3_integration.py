@@ -78,7 +78,7 @@ def _make_workspace_with_owner(slug: str) -> tuple[Workspace, User]:
         workspace=ws,
         channel_type=NotificationChannel.ChannelType.TELEGRAM,
         destination_id="123456789",
-        is_active=True,
+        is_enabled=True,
     )
     return ws, owner
 

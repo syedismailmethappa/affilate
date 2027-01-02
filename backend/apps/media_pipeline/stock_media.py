@@ -2372,6 +2372,7 @@ def resolve_scene_visuals(
     topic_title: str = "",
     workspace_id: str | None = None,
     post_id: str | None = None,
+    allow_cta_reuse: bool = True,
 ) -> dict[str, Any]:
     """Source unique, relevant, commercially reusable visuals for every scene.
 
@@ -2892,7 +2893,7 @@ def resolve_scene_visuals(
                 )
         elif cta_flag:
             # 5. Closing CTA fallback (LAST RESORT ONLY): reuse a modification-permitted same-topic photo
-            reuse_src = _select_cta_reuse_candidate()
+            reuse_src = _select_cta_reuse_candidate() if allow_cta_reuse else None
             if reuse_src is not None:
                 reused_local: str | None = None
                 if download and reuse_src.get("local_path"):

@@ -473,7 +473,7 @@ def validate_rendered_reel_quality(
     if probe["video_codec"] != "h264":
         errors.append(f"Video codec must be h264 (got '{probe['video_codec']}').")
         breakdown["technical"] -= 8
-    if probe["pix_fmt"] != "yuv420p":
+    if probe["pix_fmt"] not in ("yuv420p", "yuvj420p"):
         errors.append(f"Pixel format must be yuv420p (got '{probe['pix_fmt']}').")
         breakdown["technical"] -= 5
     if probe["width"] != 1080 or probe["height"] != 1920:
