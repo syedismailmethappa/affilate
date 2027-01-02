@@ -580,7 +580,7 @@ def test_quality_validator_rejects_bad_tamil_shaping_and_never_auto_100(tmp_path
         require_full_bleed=True,
     )
     assert res_ta["passed"] is False
-    assert any("RAQM" in e for e in res_ta["errors"])
+    assert any("raqm" in e.lower() for e in res_ta["errors"])
 
     visuals_illust = {
         "counts": {"total": 1, "stock": 0, "workspace": 0, "illustration": 1},
