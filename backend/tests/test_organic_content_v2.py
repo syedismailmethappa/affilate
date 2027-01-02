@@ -21,7 +21,7 @@ from apps.analytics.models import NotificationChannel
 from apps.automation.models import AutomationJob, OrganicContentPost, OrganicNotificationDelivery
 from apps.automation.organic_planner import (
     DESIGN_STYLES,
-    TOPIC_BANK,
+    ORGANIC_TOPIC_LIBRARY,
     TOPIC_VISUAL_METADATA,
     build_organic_post_draft,
     evaluate_organic_quality_gate,
@@ -657,15 +657,15 @@ def test_quality_validator_rejects_silent_static_or_stretched_reel(tmp_path: Pat
 
 def test_planner_v2_covers_all_topics_and_rotates_styles():
     assert len(DESIGN_STYLES) >= 6
-    for topic in TOPIC_BANK:
+    for topic in ORGANIC_TOPIC_LIBRARY:
         meta = TOPIC_VISUAL_METADATA.get(topic["topic_key"])
         assert meta is not None, f"Missing visual metadata for {topic['topic_key']}"
         assert meta.get("diagram_type")
         assert len(meta.get("scene_keywords") or []) >= 2
         assert len(meta.get("comparison_pair") or ()) == 2
 
-    d1 = build_organic_post_draft(topic=TOPIC_BANK[0], language="en", content_format="carousel", variation_index=0)
-    d2 = build_organic_post_draft(topic=TOPIC_BANK[0], language="en", content_format="carousel", variation_index=1)
+    d1 = build_organic_post_draft(topic=ORGANIC_TOPIC_LIBRARY[0], language="en", content_format="carousel", variation_index=0)
+    d2 = build_organic_post_draft(topic=ORGANIC_TOPIC_LIBRARY[0], language="en", content_format="carousel", variation_index=1)
     assert d1["design_style"] != d2["design_style"]
     assert len({s["layout"] for s in d1["script_slides"]}) >= 3
     assert all(s.get("voiceover_text") for s in d1["script_slides"])
