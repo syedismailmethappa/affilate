@@ -18,12 +18,15 @@ Safety & Quality Guarantees:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import tempfile
@@ -60,26 +63,40 @@ MIN_ASPECT_RATIO = 0.38   # Reject ultra-narrow strips
 MAX_ASPECT_RATIO = 2.60   # Reject ultra-wide panoramas that lose subject on vertical crop
 MIN_RELEVANCE_DEFAULT = 0.25
 
-# Default honest User-Agent (Wikimedia Commons requires a descriptive User-Agent header)
-DEFAULT_USER_AGENT = "AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)"
+# Default descriptive User-Agent (compliant with Wikimedia Foundation & Openverse policies)
+DEFAULT_USER_AGENT = "AffiliatePilotAI/2.0 (https://ismaa.in; contact@ismaa.in; OrganicContentV2)"
 
-# Caching & rate limiting defaults
-DEFAULT_CACHE_TTL_SECONDS = 1800  # 30 minutes
+# Caching, retry & rate-limiting defaults
+DEFAULT_CACHE_TTL_SECONDS = 1800  # 30 minutes (search cache)
+DEFAULT_DOWNLOAD_CACHE_TTL_SECONDS = 86400  # 24 hours (authorized downloaded assets across retries)
 MAX_RETRIES_PER_REQUEST = 2
+MAX_DOWNLOAD_ATTEMPTS = 2
 MAX_RETRY_AFTER_SECONDS = 8.0
+MAX_DOWNLOAD_RETRY_AFTER_SECONDS = 5.0
 PROVIDER_COOLDOWN_SECONDS = 300.0  # Skip provider for 5m after 429/401/403 in same process
+HOST_COOLDOWN_SECONDS = 180.0  # Skip rate-limited media host for 3m after 429/403
+DEFAULT_HOST_MIN_INTERVAL_SECONDS = 0.50
 
 _PROVIDER_MIN_INTERVAL: dict[str, float] = {
-    "wikimedia_commons": 0.40,
+    "wikimedia_commons": 0.45,
     "openverse": 1.25,
     "pexels": 0.25,
     "pixabay": 0.30,
+}
+
+_HOST_MIN_INTERVAL: dict[str, float] = {
+    "upload.wikimedia.org": 1.35,
+    "commons.wikimedia.org": 0.90,
+    "api.openverse.org": 1.25,
 }
 
 _STATE_LOCK = threading.Lock()
 _MEMORY_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _LAST_REQUEST_TS: dict[str, float] = {}
 _COOLDOWN_UNTIL: dict[str, float] = {}
+_HOST_LAST_REQUEST_TS: dict[str, float] = {}
+_HOST_COOLDOWN_UNTIL: dict[str, float] = {}
+_DOWNLOAD_EVENT_TLS = threading.local()
 
 _BLOCKED_HOSTS = (
     "amazon.",
@@ -242,12 +259,25 @@ def _get_cache_dir() -> Path:
     return d
 
 
+def _get_download_cache_ttl() -> int:
+    return max(300, _get_int_setting("MEDIA_DOWNLOAD_CACHE_TTL_SECONDS", DEFAULT_DOWNLOAD_CACHE_TTL_SECONDS))
+
+
+def _get_download_cache_dir() -> Path:
+    d = _get_cache_dir() / "downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def reset_provider_runtime_state() -> None:
     """Clear in-process caches, cooldowns, and rate-limit timestamps (useful for tests)."""
     with _STATE_LOCK:
         _MEMORY_CACHE.clear()
         _LAST_REQUEST_TS.clear()
         _COOLDOWN_UNTIL.clear()
+        _HOST_LAST_REQUEST_TS.clear()
+        _HOST_COOLDOWN_UNTIL.clear()
+    _DOWNLOAD_EVENT_TLS.last = {}
 
 
 def get_stock_provider_status() -> dict[str, Any]:
@@ -259,6 +289,7 @@ def get_stock_provider_status() -> dict[str, Any]:
     now = time.monotonic()
     with _STATE_LOCK:
         cooldowns = {k: round(max(0.0, v - now), 1) for k, v in _COOLDOWN_UNTIL.items() if v > now}
+        host_cooldowns = {k: round(max(0.0, v - now), 1) for k, v in _HOST_COOLDOWN_UNTIL.items() if v > now}
     return {
         "wikimedia_commons_enabled": wikimedia_ok,
         "openverse_enabled": openverse_ok,
@@ -267,6 +298,7 @@ def get_stock_provider_status() -> dict[str, Any]:
         "keyless_providers_enabled": wikimedia_ok or openverse_ok,
         "any_configured": wikimedia_ok or openverse_ok or pexels_ok or pixabay_ok,
         "active_cooldowns_seconds": cooldowns,
+        "active_host_cooldowns_seconds": host_cooldowns,
     }
 
 
@@ -285,8 +317,14 @@ def summarize_provider_diagnostics(provider_diagnostics: dict[str, Any] | None) 
         details: list[str] = []
         if d.get("cache_hits"):
             details.append(f"cache={int(d['cache_hits'])}")
+        if d.get("download_cache_hits"):
+            details.append(f"dl_cache={int(d['download_cache_hits'])}")
         if d.get("rate_limited"):
             details.append("429")
+        if d.get("download_429"):
+            details.append(f"dl_429={int(d['download_429'])}")
+        if d.get("skipped_cooldown"):
+            details.append(f"cooldown_skip={int(d['skipped_cooldown'])}")
         if d.get("last_status"):
             details.append(f"http={int(d['last_status'])}")
         if d.get("rejected_license"):
@@ -616,6 +654,10 @@ def _new_provider_diag(configured: bool = True) -> dict[str, Any]:
         "attempts": 0,
         "hits": 0,
         "cache_hits": 0,
+        "download_cache_hits": 0,
+        "download_429": 0,
+        "download_failed": 0,
+        "skipped_cooldown": 0,
         "rejected_license": 0,
         "rejected_low_res": 0,
         "rejected_watermark": 0,
@@ -663,6 +705,44 @@ def _cache_set(key: str, items: list[dict[str, Any]]) -> None:
         pass
 
 
+def _parse_retry_after(header_value: Any) -> float:
+    """Parse numeric seconds or HTTP-date Retry-After headers safely."""
+    raw = str(header_value or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except Exception:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return 0.0
+
+
+def _compute_backoff_seconds(
+    attempt: int,
+    *,
+    base: float = 0.75,
+    cap: float = 6.0,
+    retry_after: float = 0.0,
+) -> float:
+    """Bounded exponential backoff with jitter, always respecting small Retry-After waits."""
+    exp = min(cap, base * (2 ** max(0, attempt - 1)))
+    jitter = random.uniform(0.15, max(0.30, exp * 0.45))
+    return round(min(cap, max(retry_after, exp + jitter)), 3)
+
+
+def _host_from_url(url: str) -> str:
+    try:
+        return (urlparse(str(url or "").strip()).hostname or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _is_provider_cooling_down(provider: str) -> bool:
     with _STATE_LOCK:
         until = _COOLDOWN_UNTIL.get(provider, 0.0)
@@ -674,15 +754,154 @@ def _mark_provider_cooldown(provider: str, seconds: float = PROVIDER_COOLDOWN_SE
         _COOLDOWN_UNTIL[provider] = max(_COOLDOWN_UNTIL.get(provider, 0.0), time.monotonic() + seconds)
 
 
+def _is_host_cooling_down(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    with _STATE_LOCK:
+        until = _HOST_COOLDOWN_UNTIL.get(h, 0.0)
+        return time.monotonic() < until
+
+
+def _mark_host_cooldown(host: str, seconds: float = HOST_COOLDOWN_SECONDS) -> None:
+    h = (host or "").strip().lower()
+    if not h:
+        return
+    with _STATE_LOCK:
+        _HOST_COOLDOWN_UNTIL[h] = max(_HOST_COOLDOWN_UNTIL.get(h, 0.0), time.monotonic() + seconds)
+
+
 def _respect_rate_limit(provider: str) -> None:
     min_gap = _PROVIDER_MIN_INTERVAL.get(provider, 0.3)
+    wait = 0.0
     with _STATE_LOCK:
-        last = _LAST_REQUEST_TS.get(provider, 0.0)
         now = time.monotonic()
-        wait = (last + min_gap) - now
-        if wait > 0:
-            time.sleep(min(wait, 2.0))
-        _LAST_REQUEST_TS[provider] = time.monotonic()
+        last = _LAST_REQUEST_TS.get(provider, 0.0)
+        next_slot = max(now, last + min_gap)
+        wait = max(0.0, next_slot - now)
+        _LAST_REQUEST_TS[provider] = next_slot
+    if wait > 0:
+        time.sleep(min(wait, 2.5))
+
+
+def _respect_host_rate_limit(host: str) -> None:
+    h = (host or "").strip().lower()
+    if not h:
+        return
+    min_gap = _HOST_MIN_INTERVAL.get(h, DEFAULT_HOST_MIN_INTERVAL_SECONDS)
+    if h == "upload.wikimedia.org":
+        try:
+            min_gap = max(0.2, float(_get_env_setting("WIKIMEDIA_DOWNLOAD_MIN_INTERVAL_SECONDS", str(min_gap)) or min_gap))
+        except Exception:
+            pass
+    wait = 0.0
+    with _STATE_LOCK:
+        now = time.monotonic()
+        last = _HOST_LAST_REQUEST_TS.get(h, 0.0)
+        next_slot = max(now, last + min_gap)
+        wait = max(0.0, next_slot - now)
+        _HOST_LAST_REQUEST_TS[h] = next_slot
+    if wait > 0:
+        time.sleep(min(wait, 3.0))
+
+
+def _asset_allows_download_cache(asset: dict[str, Any]) -> bool:
+    """Permit cross-retry asset caching only when commercial license and policy permit it."""
+    if not asset or not asset.get("commercial_use_allowed"):
+        return False
+    if asset.get("cache_allowed") is False:
+        return False
+    lic = f"{asset.get('license') or ''} {asset.get('license_url') or ''}".lower()
+    if any(tok in lic for tok in ("by-nc", "noncommercial", "non-commercial", "all rights reserved", "no-cache")):
+        return False
+    if str(asset.get("source") or "") == "workspace_authorized":
+        return True
+    ok_lic, _, _ = classify_commercial_license(
+        str(asset.get("license") or ""),
+        str(asset.get("license_url") or ""),
+    )
+    return ok_lic
+
+
+def _download_cache_key(safe_url: str) -> str:
+    return hashlib.sha256(safe_url.strip().encode("utf-8")).hexdigest()[:32]
+
+
+def _download_cache_lookup_file(safe_url: str, max_bytes: int) -> tuple[Path, str] | None:
+    try:
+        cdir = _get_download_cache_dir()
+        key = _download_cache_key(safe_url)
+        meta_fp = cdir / f"{key}.json"
+        if not meta_fp.exists():
+            return None
+        meta = json.loads(meta_fp.read_text(encoding="utf-8"))
+        cached_at = float(meta.get("cached_at") or meta_fp.stat().st_mtime)
+        if (time.time() - cached_at) > _get_download_cache_ttl():
+            return None
+        ext = str(meta.get("ext") or ".jpg")
+        if not ext.startswith(".") or len(ext) > 6:
+            ext = ".jpg"
+        data_fp = cdir / f"{key}{ext}"
+        if not data_fp.exists():
+            return None
+        size = data_fp.stat().st_size
+        if size <= 0 or size > max_bytes:
+            return None
+        return data_fp, ext
+    except Exception:
+        return None
+
+
+def _download_cache_get(
+    safe_url: str,
+    dest_dir: Path,
+    filename_stem: str,
+    max_bytes: int,
+) -> Path | None:
+    found = _download_cache_lookup_file(safe_url, max_bytes)
+    if found is None:
+        return None
+    data_fp, ext = found
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{filename_stem}{ext}"
+        shutil.copy2(data_fp, dest)
+        return dest
+    except Exception:
+        return None
+
+
+def _download_cache_set(safe_url: str, file_path: Path, ext: str, asset: dict[str, Any]) -> None:
+    if not _asset_allows_download_cache(asset):
+        return
+    try:
+        if not file_path.exists() or file_path.stat().st_size <= 0:
+            return
+        cdir = _get_download_cache_dir()
+        key = _download_cache_key(safe_url)
+        data_fp = cdir / f"{key}{ext}"
+        tmp_data = cdir / f"{key}.{os.getpid()}.tmp"
+        shutil.copy2(file_path, tmp_data)
+        tmp_data.replace(data_fp)
+        meta_fp = cdir / f"{key}.json"
+        tmp_meta = cdir / f"{key}.{os.getpid()}.meta.tmp"
+        tmp_meta.write_text(
+            json.dumps(
+                {
+                    "url": safe_url,
+                    "ext": ext,
+                    "bytes": data_fp.stat().st_size,
+                    "source": str(asset.get("source") or ""),
+                    "license": str(asset.get("license") or ""),
+                    "cached_at": time.time(),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        tmp_meta.replace(meta_fp)
+    except Exception:
+        pass
 
 
 def _http_get_json_with_retry(
@@ -694,7 +913,7 @@ def _http_get_json_with_retry(
     timeout: int = 12,
     diag: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Perform a rate-limit-aware HTTP GET with bounded retries and 429/403 cooldown."""
+    """Perform a rate-limit-aware HTTP GET with Retry-After, jittered backoff, and 429/403 cooldown."""
     if requests is None:
         if diag is not None:
             diag["errors"].append("requests_not_installed")
@@ -705,17 +924,19 @@ def _http_get_json_with_retry(
             diag["errors"].append("cooldown_active")
         return None
 
+    req_headers = {"User-Agent": _get_user_agent(), **(headers or {})}
+
     for attempt in range(1, MAX_RETRIES_PER_REQUEST + 1):
         _respect_rate_limit(provider)
         if diag is not None:
             diag["attempts"] += 1
         try:
-            resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+            resp = requests.get(url, params=params, headers=req_headers, timeout=timeout)
         except Exception as exc:
             if diag is not None:
                 diag["errors"].append(f"network:{type(exc).__name__}")
             if attempt < MAX_RETRIES_PER_REQUEST:
-                time.sleep(0.5 * attempt)
+                time.sleep(_compute_backoff_seconds(attempt, base=0.5, cap=3.0))
                 continue
             return None
 
@@ -731,14 +952,10 @@ def _http_get_json_with_retry(
                 return None
 
         if status == 429:
-            retry_after_raw = (getattr(resp, "headers", None) or {}).get("Retry-After", "")
-            retry_wait = 0.0
-            try:
-                retry_wait = float(retry_after_raw)
-            except Exception:
-                retry_wait = 0.0
-            if attempt < MAX_RETRIES_PER_REQUEST and 0 < retry_wait <= MAX_RETRY_AFTER_SECONDS:
-                time.sleep(retry_wait)
+            retry_wait = _parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After", ""))
+            if attempt < MAX_RETRIES_PER_REQUEST and retry_wait <= MAX_RETRY_AFTER_SECONDS:
+                wait = _compute_backoff_seconds(attempt, base=0.8, cap=MAX_RETRY_AFTER_SECONDS, retry_after=retry_wait)
+                time.sleep(wait)
                 continue
             cooldown = max(60.0, min(PROVIDER_COOLDOWN_SECONDS, retry_wait or PROVIDER_COOLDOWN_SECONDS))
             _mark_provider_cooldown(provider, cooldown)
@@ -756,7 +973,7 @@ def _http_get_json_with_retry(
             return None
 
         if status >= 500 and attempt < MAX_RETRIES_PER_REQUEST:
-            time.sleep(0.6 * attempt)
+            time.sleep(_compute_backoff_seconds(attempt, base=0.6, cap=4.0))
             continue
 
         if diag is not None:
@@ -1307,9 +1524,8 @@ def _search_pixabay_photos(
 
 
 def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: str) -> Path | None:
-    """Safely download a validated photo/video with SSRF checks, User-Agent, and strict byte limits."""
-    if requests is None:
-        return None
+    """Download a validated photo/video with SSRF checks, licensed caching, host throttling, and 429 backoff."""
+    _DOWNLOAD_EVENT_TLS.last = {"cache_hit": False, "status": None, "cooldown_active": False, "host": ""}
     url = str(asset.get("url") or "").strip()
     kind = str(asset.get("kind") or "image").lower()
     if not url:
@@ -1323,46 +1539,111 @@ def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: s
     max_bytes = MAX_STOCK_VIDEO_BYTES if kind == "video" else MAX_STOCK_IMAGE_BYTES
     allowed_types = ALLOWED_VIDEO_TYPES if kind == "video" else ALLOWED_IMAGE_TYPES
     default_ext = ".mp4" if kind == "video" else ".jpg"
+    host = _host_from_url(safe_url)
+    _DOWNLOAD_EVENT_TLS.last["host"] = host
 
-    try:
-        with requests.get(
-            safe_url,
-            headers={"User-Agent": _get_user_agent()},
-            stream=True,
-            timeout=25,
-            allow_redirects=True,
-        ) as resp:
-            final_url = str(resp.url or safe_url)
-            if not final_url.lower().startswith("https://") or _is_blocked_host(final_url):
-                logger.warning("stock.download.unsafe_redirect")
-                return None
-            if resp.status_code != 200:
-                logger.warning("stock.download.http status=%s", resp.status_code)
-                return None
-            ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if ctype and ctype not in allowed_types and not ctype.startswith(f"{kind}/"):
-                logger.warning("stock.download.bad_content_type type=%s", ctype)
-                return None
-            ext = {"image/png": ".png", "image/webp": ".webp", "video/quicktime": ".mov"}.get(ctype, default_ext)
-            dest = dest_dir / f"{filename_stem}{ext}"
-            total = 0
-            with dest.open("wb") as fh:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        dest.unlink(missing_ok=True)
-                        logger.warning("stock.download.too_large bytes=%s", total)
-                        return None
-                    fh.write(chunk)
-            if total == 0:
-                dest.unlink(missing_ok=True)
-                return None
-            return dest
-    except Exception as exc:
-        logger.warning("stock.download.failed error=%s", type(exc).__name__)
+    # 1. Serve licensed, non-expired cached downloads immediately (zero HTTP calls across retries)
+    if _asset_allows_download_cache(asset):
+        cached = _download_cache_get(safe_url, dest_dir, filename_stem, max_bytes)
+        if cached is not None:
+            _DOWNLOAD_EVENT_TLS.last = {"cache_hit": True, "status": 200, "cooldown_active": False, "host": host}
+            return cached
+
+    if requests is None:
         return None
+
+    if _is_host_cooling_down(host):
+        _DOWNLOAD_EVENT_TLS.last = {"cache_hit": False, "status": 429, "cooldown_active": True, "host": host}
+        logger.info("stock.download.skipped_cooldown host=%s", host)
+        return None
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    req_headers = {"User-Agent": _get_user_agent()}
+
+    for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
+        if _is_host_cooling_down(host):
+            _DOWNLOAD_EVENT_TLS.last = {"cache_hit": False, "status": 429, "cooldown_active": True, "host": host}
+            return None
+
+        _respect_host_rate_limit(host)
+        try:
+            with requests.get(
+                safe_url,
+                headers=req_headers,
+                stream=True,
+                timeout=25,
+                allow_redirects=True,
+            ) as resp:
+                final_url = str(getattr(resp, "url", None) or safe_url)
+                if not final_url.lower().startswith("https://") or _is_blocked_host(final_url):
+                    logger.warning("stock.download.unsafe_redirect")
+                    return None
+                status = int(getattr(resp, "status_code", 0) or 0)
+                _DOWNLOAD_EVENT_TLS.last["status"] = status
+
+                if status == 429:
+                    retry_wait = _parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After", ""))
+                    if attempt < MAX_DOWNLOAD_ATTEMPTS and retry_wait <= MAX_DOWNLOAD_RETRY_AFTER_SECONDS:
+                        wait = _compute_backoff_seconds(
+                            attempt,
+                            base=1.0,
+                            cap=MAX_DOWNLOAD_RETRY_AFTER_SECONDS,
+                            retry_after=retry_wait,
+                        )
+                        logger.warning("stock.download.http_429_retry host=%s wait=%ss", host, wait)
+                        time.sleep(wait)
+                        continue
+                    cooldown = max(60.0, min(600.0, retry_wait or HOST_COOLDOWN_SECONDS))
+                    _mark_host_cooldown(host, cooldown)
+                    _DOWNLOAD_EVENT_TLS.last["cooldown_active"] = True
+                    logger.warning("stock.download.host_cooldown host=%s status=429 cooldown=%ss", host, int(cooldown))
+                    return None
+
+                if status in (401, 403):
+                    _mark_host_cooldown(host, HOST_COOLDOWN_SECONDS)
+                    _DOWNLOAD_EVENT_TLS.last["cooldown_active"] = True
+                    logger.warning("stock.download.host_blocked host=%s status=%s", host, status)
+                    return None
+
+                if status >= 500 and attempt < MAX_DOWNLOAD_ATTEMPTS:
+                    time.sleep(_compute_backoff_seconds(attempt, base=0.75, cap=4.0))
+                    continue
+
+                if status != 200:
+                    logger.warning("stock.download.http status=%s host=%s", status, host)
+                    return None
+
+                headers_obj = getattr(resp, "headers", None) or {}
+                ctype = str(headers_obj.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype and ctype not in allowed_types and not ctype.startswith(f"{kind}/"):
+                    logger.warning("stock.download.bad_content_type type=%s", ctype)
+                    return None
+
+                ext = {"image/png": ".png", "image/webp": ".webp", "video/quicktime": ".mov"}.get(ctype, default_ext)
+                dest = dest_dir / f"{filename_stem}{ext}"
+                total = 0
+                with dest.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            dest.unlink(missing_ok=True)
+                            logger.warning("stock.download.too_large bytes=%s", total)
+                            return None
+                        fh.write(chunk)
+                if total == 0:
+                    dest.unlink(missing_ok=True)
+                    return None
+                _download_cache_set(safe_url, dest, ext, asset)
+                return dest
+        except Exception as exc:
+            logger.warning("stock.download.failed host=%s error=%s", host, type(exc).__name__)
+            if attempt < MAX_DOWNLOAD_ATTEMPTS:
+                time.sleep(_compute_backoff_seconds(attempt, base=0.6, cap=3.0))
+                continue
+            return None
+    return None
 
 
 def _workspace_asset_text(wa: dict[str, Any]) -> str:
@@ -1465,14 +1746,27 @@ def resolve_scene_visuals(
             curl = str(cand.get("url") or "").strip()
             if cid in seen_ids or (curl and curl in seen_urls):
                 continue
+            src_diag = provider_diagnostics.get(str(cand.get("source") or ""))
             if download:
+                cand_host = _host_from_url(curl)
+                # Fast-path skip rate-limited hosts (unless already cached locally by a prior slide/retry)
+                max_b = MAX_STOCK_VIDEO_BYTES if str(cand.get("kind") or "image").lower() == "video" else MAX_STOCK_IMAGE_BYTES
+                if cand_host and _is_host_cooling_down(cand_host) and _download_cache_lookup_file(curl, max_b) is None:
+                    if isinstance(src_diag, dict):
+                        src_diag["skipped_cooldown"] = int(src_diag.get("skipped_cooldown") or 0) + 1
+                    continue
                 dl = download_stock_asset(cand, dest_dir, f"scene_{scene_idx:02d}_{cand['source']}")
+                ev = getattr(_DOWNLOAD_EVENT_TLS, "last", None) or {}
                 if dl is None:
                     errors.append(f"download_failed:{cid}")
-                    src_diag = provider_diagnostics.get(str(cand.get("source") or ""))
                     if isinstance(src_diag, dict):
                         src_diag["download_failed"] = int(src_diag.get("download_failed") or 0) + 1
+                        if ev.get("status") == 429:
+                            src_diag["download_429"] = int(src_diag.get("download_429") or 0) + 1
+                            src_diag["rate_limited"] = True
                     continue
+                if isinstance(src_diag, dict) and ev.get("cache_hit"):
+                    src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
                 return cand, str(dl)
             return cand, None
         return None, None
@@ -1535,10 +1829,14 @@ def resolve_scene_visuals(
                 _safe_validate_url(str(saved["url"]))
                 if download:
                     dl_saved = download_stock_asset(saved, dest_dir, f"scene_{idx:02d}_saved_{saved.get('source', 'media')}")
+                    ev_saved = getattr(_DOWNLOAD_EVENT_TLS, "last", None) or {}
                     if dl_saved is not None:
                         picked = dict(saved)
                         local_path = str(dl_saved)
                         preserved_from_retry = True
+                        src_diag = provider_diagnostics.get(str(saved.get("source") or ""))
+                        if isinstance(src_diag, dict) and ev_saved.get("cache_hit"):
+                            src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
                 else:
                     picked = dict(saved)
                     preserved_from_retry = True

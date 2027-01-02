@@ -45,9 +45,12 @@ from apps.media_pipeline.quality_validator import (
 )
 from apps.media_pipeline.stock_media import (
     _check_resolution_and_aspect,
+    _parse_retry_after,
     _safe_validate_url,
     build_scene_search_queries,
     classify_commercial_license,
+    download_stock_asset,
+    get_stock_provider_status,
     has_watermark_or_nonphoto_markers,
     is_cta_scene,
     license_allows_modification,
@@ -1197,5 +1200,213 @@ def test_cta_fallback_never_reuses_non_modifiable_nd_photo(tmp_path: Path):
 
     assert r_nd["scenes"][1]["reused_for_cta"] is False
     assert r_nd["scenes"][1]["source"] == "original_illustration"
+
+
+def test_download_respects_retry_after_backoff_and_caches_authorized_media(tmp_path: Path):
+    reset_provider_runtime_state()
+    assert _parse_retry_after("3") == 3.0
+    assert _parse_retry_after("invalid-date") == 0.0
+
+    captured_headers: list[dict[str, str]] = []
+    calls = {"count": 0}
+    sample_url = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Test_battery.jpg"
+
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str], body: bytes):
+            self.status_code = status_code
+            self.headers = headers
+            self.url = sample_url
+            self._body = body
+
+        def iter_content(self, chunk_size: int = 65536):
+            if self._body:
+                yield self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_get(url, headers=None, **kwargs):
+        captured_headers.append(dict(headers or {}))
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return _FakeResp(429, {"Retry-After": "0.1"}, b"")
+        return _FakeResp(200, {"Content-Type": "image/jpeg"}, b"\xff\xd8\xff\xe0" + b"x" * 1024)
+
+    asset = {
+        "asset_id": "wikimedia:101",
+        "kind": "image",
+        "source": "wikimedia_commons",
+        "url": sample_url,
+        "license": "CC0 1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "commercial_use_allowed": True,
+    }
+
+    cache_dir = tmp_path / "cache"
+    with patch.dict(
+        "os.environ",
+        {"MEDIA_SEARCH_CACHE_DIR": str(cache_dir), "WIKIMEDIA_DOWNLOAD_MIN_INTERVAL_SECONDS": "0.2"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.requests.get", side_effect=_fake_get), \
+         patch("apps.media_pipeline.stock_media.time.sleep") as mock_sleep:
+        out1 = download_stock_asset(asset, tmp_path / "run1", "slide_01")
+        assert out1 is not None and out1.exists()
+        assert calls["count"] == 2
+        assert mock_sleep.called
+        assert any("AffiliatePilotAI/2.0" in h.get("User-Agent", "") for h in captured_headers)
+
+        # Worker retry serves the authorized cached photo with zero additional HTTP calls
+        out2 = download_stock_asset(asset, tmp_path / "run2", "slide_01_retry")
+        assert out2 is not None and out2.exists()
+        assert calls["count"] == 2
+
+        # Non-cacheable asset never reads or stores cached copy even with same URL
+        no_cache_asset = {**asset, "cache_allowed": False}
+        out3 = download_stock_asset(no_cache_asset, tmp_path / "run3", "slide_01_nocache")
+        assert out3 is not None and out3.exists()
+        assert calls["count"] == 3
+
+
+def test_download_host_cooldown_stops_repeated_429s_and_recovers_cta_slide(tmp_path: Path):
+    reset_provider_runtime_state()
+    scenes = [
+        {"kind": "cover", "heading": "Protect Phone Battery", "scene_keywords": ["smartphone charging desk"]},
+        {"kind": "tip", "heading": "Avoid Overheating", "scene_keywords": ["smartphone battery heat"]},
+        {"kind": "tip", "heading": "Lower Brightness", "scene_keywords": ["smartphone screen brightness"]},
+        {"kind": "tip", "heading": "Use Certified Adapter", "scene_keywords": ["usb charging adapter"]},
+        {"kind": "tip", "heading": "Unplug Overnight", "scene_keywords": ["smartphone nightstand charging"]},
+        {"kind": "cta", "heading": "Follow ISMAA", "body": "Save & follow daily.", "scene_keywords": ["Follow ISMAA"]},
+    ]
+    saved_1_to_5 = [
+        {
+            "scene_index": i,
+            "asset_id": f"wikimedia:s{i}",
+            "source": "wikimedia_commons",
+            "kind": "image",
+            "url": f"https://upload.wikimedia.org/wikipedia/commons/p{i}.jpg",
+            "width": 1200,
+            "height": 1500,
+            "relevance_score": 0.9,
+            "license_rank": 3,
+            "license": "CC0 1.0",
+            "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            "commercial_use_allowed": True,
+            "modification_allowed": True,
+        }
+        for i in range(1, 6)
+    ]
+
+    # Pre-seed download cache for slides 1-5 from initial render attempt before retry
+    class _OkResp:
+        def __init__(self, url: str):
+            self.status_code = 200
+            self.headers = {"Content-Type": "image/jpeg"}
+            self.url = url
+
+        def iter_content(self, chunk_size: int = 65536):
+            yield b"\xff\xd8\xff\xe0" + b"img" * 400
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _429Resp:
+        def __init__(self, url: str):
+            self.status_code = 429
+            self.headers = {"Retry-After": "120"}
+            self.url = url
+
+        def iter_content(self, chunk_size: int = 65536):
+            return iter(())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    wiki_dl_calls = {"count": 0}
+
+    def _seed_get(url, **kwargs):
+        return _OkResp(url)
+
+    cache_dir = tmp_path / "cache"
+    with patch.dict(
+        "os.environ",
+        {"MEDIA_SEARCH_CACHE_DIR": str(cache_dir), "WIKIMEDIA_DOWNLOAD_MIN_INTERVAL_SECONDS": "0.2"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media.requests.get", side_effect=_seed_get):
+        for item in saved_1_to_5:
+            assert download_stock_asset(item, tmp_path / "seed", f"s{item['scene_index']}") is not None
+
+    # On retry, Wikimedia API returns HTTP 200 candidates on upload.wikimedia.org, which throws HTTP 429.
+    # Host cooldown should stop hammering upload.wikimedia.org after the first 429 and let slide 6 recover cleanly via CTA reuse.
+    wiki_candidates = [
+        {
+            "asset_id": f"wikimedia:cta_{k}",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": f"https://upload.wikimedia.org/wikipedia/commons/cta_{k}.jpg",
+            "width": 1200,
+            "height": 1500,
+            "portrait": True,
+            "relevance_score": 0.9,
+            "license_rank": 3,
+            "creator": "Public",
+            "attribution": "Public (CC0)",
+            "license": "CC0 1.0",
+            "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            "provenance": "Wikimedia Commons MediaWiki API",
+            "commercial_use_allowed": True,
+            "query": "smartphone charging desk",
+        }
+        for k in range(1, 5)
+    ]
+
+    def _retry_get(url, **kwargs):
+        wiki_dl_calls["count"] += 1
+        return _429Resp(url)
+
+    with patch.dict(
+        "os.environ",
+        {
+            "MEDIA_SEARCH_CACHE_DIR": str(cache_dir),
+            "WIKIMEDIA_DOWNLOAD_MIN_INTERVAL_SECONDS": "0.2",
+            "PEXELS_API_KEY": "",
+            "PIXABAY_API_KEY": "",
+            "WIKIMEDIA_ENABLED": "true",
+            "OPENVERSE_ENABLED": "false",
+        },
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media._search_wikimedia_commons_photos", return_value=wiki_candidates), \
+         patch("apps.media_pipeline.stock_media.requests.get", side_effect=_retry_get):
+        res = resolve_scene_visuals(
+            scenes=scenes,
+            category="smartphone_tips",
+            topic_key="phone_battery_care_basics",
+            prefer_video=False,
+            dest_dir=tmp_path / "retry_run",
+            saved_scene_selections=saved_1_to_5,
+            download=True,
+        )
+
+    # Zero HTTP calls for cached slides 1-5, and ONLY 1 HTTP 429 call to upload.wikimedia.org before cooldown blocks the rest!
+    assert wiki_dl_calls["count"] == 1
+    status = get_stock_provider_status()
+    assert status["active_host_cooldowns_seconds"].get("upload.wikimedia.org", 0) > 0
+    assert res["provider_diagnostics"]["wikimedia_commons"]["download_cache_hits"] == 5
+    assert res["provider_diagnostics"]["wikimedia_commons"]["download_429"] == 1
+    assert res["provider_diagnostics"]["wikimedia_commons"]["skipped_cooldown"] >= 1
+    assert len(res["scenes"]) == 6
+    assert [s["asset_id"] for s in res["scenes"][:5]] == [f"wikimedia:s{i}" for i in range(1, 6)]
+    assert res["scenes"][5]["reused_for_cta"] is True
+    assert res["scenes"][5]["crop_variant"] == "cta_alternate"
+    assert res["counts"]["illustration"] == 0
+
 
 

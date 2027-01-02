@@ -296,8 +296,14 @@ class OrganicNotificationDelivery(TimeStampedUUIDModel):
     class Meta:
         ordering = ["-created_at"]
         indexes = [
-            models.Index(fields=["workspace", "event_type", "created_at"]),
-            models.Index(fields=["organic_post", "event_type"]),
+            models.Index(
+                fields=["workspace", "event_type", "created_at"],
+                name="automation__ws_ev_cr_orgnotif",
+            ),
+            models.Index(
+                fields=["organic_post", "event_type"],
+                name="automation__post_ev_orgnotif",
+            ),
         ]
 
     def __str__(self) -> str:

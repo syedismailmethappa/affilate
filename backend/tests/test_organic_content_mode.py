@@ -899,3 +899,25 @@ def test_publish_organic_post_preserves_existing_notification_markers_even_with_
     post.refresh_from_db()
     assert post.diagnostics.get("mode") == "dry_run"
     assert post.diagnostics.get("notifications", {}).get("render_completed_preview") == "2027-01-01T00:00:00+00:00"
+
+
+@pytest.mark.django_db
+def test_organic_notification_delivery_indexes_match_migration_0004():
+    from django.db import connection
+    from django.db.migrations.autodetector import MigrationAutodetector
+    from django.db.migrations.loader import MigrationLoader
+    from django.db.migrations.state import ProjectState
+    from apps.automation.models import OrganicNotificationDelivery
+
+    idx_map = {tuple(idx.fields): idx.name for idx in OrganicNotificationDelivery._meta.indexes}
+    assert idx_map[("workspace", "event_type", "created_at")] == "automation__ws_ev_cr_orgnotif"
+    assert idx_map[("organic_post", "event_type")] == "automation__post_ev_orgnotif"
+
+    loader = MigrationLoader(connection)
+    autodetector = MigrationAutodetector(
+        loader.project_state(),
+        ProjectState.from_apps(OrganicNotificationDelivery._meta.apps),
+    )
+    changes = autodetector.changes(graph=loader.graph)
+    assert "automation" not in changes, f"Unexpected pending automation migrations: {changes.get('automation')}"
+
