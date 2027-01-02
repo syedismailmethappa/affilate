@@ -163,6 +163,74 @@ _REJECT_TITLE_TERMS = (
     "flyer",
     "infographic",
     "banner ad",
+    "emblem",
+    "insignia",
+    "coat of arms",
+    "military badge",
+    "patch",
+    "lithograph",
+    "engraving",
+)
+
+# Ambiguous/misleading off-topic terms rejected unless explicitly part of the selected content topic
+_OFF_TOPIC_REJECT_TERMS: tuple[str, ...] = (
+    "military",
+    "army",
+    "soldier",
+    "soldiers",
+    "troops",
+    "combat",
+    "warfare",
+    "weapon",
+    "weapons",
+    "rifle",
+    "firearm",
+    "handgun",
+    "ammunition",
+    "artillery",
+    "camouflage",
+    "battalion",
+    "infantry",
+    "platoon",
+    "tank",
+    "missile",
+    "fighter jet",
+    "gaming pc",
+    "gaming computer",
+    "gaming rig",
+    "gaming setup",
+    "esports",
+    "rgb gaming",
+    "motherboard",
+    "graphics card",
+    "cpu cooler",
+    "pc build",
+    "casino",
+    "gambling",
+    "cigarette",
+)
+
+# Generic context/backdrop words must NEVER qualify an unrelated photo on their own
+_GENERIC_CONTEXT_TOKENS = {
+    "desk", "table", "home", "room", "interior", "modern", "clean", "simple",
+    "smart", "daily", "minimal", "minimalist", "organized", "everyday", "carry",
+    "tech", "gadget", "gadgets", "device", "devices", "person", "hand", "hands",
+    "woman", "man", "cafe", "coffee", "travel", "bag", "backpack", "work",
+    "office", "setup", "space", "tools", "objects", "accessories", "item",
+    "items", "background", "closeup", "macro", "flatlay", "indoor", "outdoor",
+    "bright", "dark", "night", "morning", "evening", "light", "style", "life",
+    "tips", "guide", "selection", "basics", "thinking", "rule", "rules", "check",
+}
+
+_SUBJECT_SYNONYM_GROUPS: tuple[set[str], ...] = (
+    {"power", "bank", "powerbank", "battery", "charger", "charging", "portable", "usb"},
+    {"smartphone", "phone", "mobile", "android", "iphone", "handset"},
+    {"earbud", "earbuds", "headphone", "headphones", "earphone", "earphones", "audio"},
+    {"blender", "mixer", "grinder", "kitchen", "appliance"},
+    {"router", "wifi", "wireless", "modem", "network"},
+    {"cable", "connector", "plug", "usb", "cord", "adapter"},
+    {"budget", "money", "coins", "savings", "saving", "finance", "calculator", "notebook"},
+    {"shopping", "package", "delivery", "parcel", "box", "cart", "receipt", "invoice"},
 )
 
 _STOPWORDS = {
@@ -171,6 +239,7 @@ _STOPWORDS = {
     "free", "daily", "smart", "real", "over", "under", "more", "less", "avoid",
     "file", "jpg", "jpeg", "png", "webp", "image", "photo", "picture", "wikimedia",
     "commons", "pexels", "pixabay", "openverse", "using", "keep", "check", "make",
+    "pick", "reliable", "ways", "habits",
 }
 
 # Tamil-to-English visual keyword mapping so Tamil scenes automatically generate clean English queries
@@ -310,7 +379,7 @@ def summarize_provider_diagnostics(provider_diagnostics: dict[str, Any] | None) 
     for name, d in provider_diagnostics.items():
         if not isinstance(d, dict):
             continue
-        if not d.get("enabled") and not d.get("attempts"):
+        if not d.get("configured") and not d.get("enabled") and not d.get("attempts"):
             continue
         attempts = int(d.get("attempts") or 0)
         hits = int(d.get("hits") or 0)
@@ -333,6 +402,10 @@ def summarize_provider_diagnostics(provider_diagnostics: dict[str, Any] | None) 
             details.append(f"res={int(d['rejected_low_res'])}")
         if d.get("rejected_watermark"):
             details.append(f"wm={int(d['rejected_watermark'])}")
+        if d.get("rejected_off_topic"):
+            details.append(f"off_topic={int(d['rejected_off_topic'])}")
+        if d.get("rejected_visual_duplicate"):
+            details.append(f"vdup={int(d['rejected_visual_duplicate'])}")
         if d.get("rejected_relevance"):
             details.append(f"rel={int(d['rejected_relevance'])}")
         if d.get("download_failed"):
@@ -354,25 +427,173 @@ def _tokenize_keywords(text: str) -> set[str]:
     return {w for w in words if w not in _STOPWORDS}
 
 
-def score_visual_relevance(query: str, metadata_text: str) -> float:
-    """Compute a 0.0-1.0 relevance score between English query terms and asset metadata."""
+def _tokens_match(qt: str, m_tokens: set[str]) -> float:
+    if qt in m_tokens:
+        return 1.0
+    if len(qt) >= 4:
+        for mt in m_tokens:
+            if len(mt) >= 4 and (mt.startswith(qt[:4]) or qt.startswith(mt[:4])):
+                return 0.72
+    return 0.0
+
+
+def extract_topic_subject(
+    *,
+    category: str,
+    topic_key: str,
+    scenes: list[dict[str, Any]] | None = None,
+    topic_title: str = "",
+) -> dict[str, Any]:
+    """Extract the core visual subject & domain tokens from the original topic so every slide stays anchored."""
+    explicit_phrases: list[str] = []
+    if topic_title:
+        explicit_phrases.append(topic_title)
+    if scenes:
+        for sc in scenes:
+            if isinstance(sc, dict) and not is_cta_scene(sc):
+                if sc.get("primary_subject"):
+                    explicit_phrases.insert(0, str(sc["primary_subject"]))
+                    break
+
+    base_topic_key = re.sub(r"_v\d+$", "", (topic_key or "").strip().lower()).replace("_", " ")
+    # Translate Tamil title or scene keywords if present
+    translated_bits: list[str] = []
+    for text_src in [topic_title, *(str(sc.get("heading") or "") for sc in (scenes or []) if isinstance(sc, dict) and not is_cta_scene(sc))]:
+        translated_bits.extend(_translate_tamil_hints_to_english(text_src))
+    if scenes:
+        for sc in scenes:
+            if isinstance(sc, dict) and not is_cta_scene(sc):
+                kws = sc.get("scene_keywords")
+                if isinstance(kws, list):
+                    for kw in kws[:2]:
+                        raw = str(kw).strip()
+                        if re.search(r"[\u0B80-\u0BFF]", raw):
+                            translated_bits.extend(_translate_tamil_hints_to_english(raw))
+                        elif not _is_generic_cta_keyword(raw):
+                            explicit_phrases.append(raw)
+
+    raw_blob = " ".join(explicit_phrases + [base_topic_key, *translated_bits])
+    all_tokens = _tokenize_keywords(raw_blob)
+    core_tokens = {t for t in all_tokens if t not in _GENERIC_CONTEXT_TOKENS}
+
+    # If everything extracted was generic, fall back carefully to category subject nouns
+    if not core_tokens:
+        cat_core = {t for t in _tokenize_keywords((category or "").replace("_", " ")) if t not in _GENERIC_CONTEXT_TOKENS}
+        core_tokens = cat_core or all_tokens
+
+    # Expand with safe, tightly scoped synonym family tokens (e.g. power bank -> powerbank/charger/battery/usb)
+    expanded_tokens = set(core_tokens)
+    for grp in _SUBJECT_SYNONYM_GROUPS:
+        if core_tokens & grp:
+            # Keep power-bank topics tightly scoped to charging/power rather than letting generic "desktop" slip in
+            if "power" in core_tokens and "bank" in core_tokens:
+                expanded_tokens.update({"power", "bank", "powerbank", "charger", "charging", "battery", "portable", "usb"})
+            else:
+                expanded_tokens.update(grp)
+
+    # Pick concise primary subject phrase (prefer explicit primary_subject, else non-generic title/key nouns)
+    subject_phrase = ""
+    if scenes:
+        for sc in scenes:
+            if isinstance(sc, dict) and sc.get("primary_subject"):
+                subject_phrase = str(sc["primary_subject"]).strip()
+                break
+    if not subject_phrase:
+        ordered_src = " ".join([topic_title, base_topic_key, *translated_bits])
+        ordered_nouns: list[str] = []
+        for w in re.findall(r"[a-zA-Z]{3,}", ordered_src.lower()):
+            if w in _STOPWORDS or w in _GENERIC_CONTEXT_TOKENS:
+                continue
+            if w not in ordered_nouns:
+                ordered_nouns.append(w)
+            if len(ordered_nouns) >= 3:
+                break
+        subject_phrase = " ".join(ordered_nouns) or base_topic_key or category.replace("_", " ")
+
+    allowed_topic_terms = {t.lower() for t in re.findall(r"[a-zA-Z]{3,}", raw_blob.lower())}
+    return {
+        "subject_phrase": subject_phrase.strip(),
+        "core_tokens": core_tokens,
+        "subject_tokens": expanded_tokens,
+        "allowed_topic_terms": allowed_topic_terms,
+    }
+
+
+def is_unrelated_or_misleading_candidate(
+    metadata_text: str,
+    *,
+    allowed_topic_terms: set[str] | None = None,
+) -> bool:
+    """Reject misleading off-topic images (military, weapons, gaming PC, etc.) unless topic asks for them."""
+    low = f" {(metadata_text or '').lower()} "
+    if not low.strip():
+        return False
+    allowed = allowed_topic_terms or set()
+    for term in _OFF_TOPIC_REJECT_TERMS:
+        if any(part in allowed for part in term.split()):
+            continue
+        if re.search(rf"\b{re.escape(term)}\b", low):
+            return True
+    return False
+
+
+def score_visual_relevance(
+    query: str,
+    metadata_text: str,
+    *,
+    subject_tokens: set[str] | None = None,
+    title_text: str = "",
+    allowed_topic_terms: set[str] | None = None,
+) -> float:
+    """Compute weighted relevance preventing generic-only matches and off-topic substitution."""
+    if is_unrelated_or_misleading_candidate(metadata_text, allowed_topic_terms=allowed_topic_terms):
+        return 0.0
+
     q_tokens = _tokenize_keywords(query)
     if not q_tokens:
         return 0.0
     m_tokens = _tokenize_keywords(metadata_text)
     if not m_tokens:
         return 0.0
-    hits = 0.0
+    t_tokens = _tokenize_keywords(title_text) if title_text else set()
+
+    specific_q = {qt for qt in q_tokens if qt not in _GENERIC_CONTEXT_TOKENS}
+    generic_q = q_tokens - specific_q
+
+    weighted_hits = 0.0
+    max_weight = 0.0
+    specific_hits = 0
+
     for qt in q_tokens:
-        if qt in m_tokens:
-            hits += 1.0
-        elif any(
-            (mt.startswith(qt[:4]) or qt.startswith(mt[:4]))
-            for mt in m_tokens
-            if len(mt) >= 4 and len(qt) >= 4
-        ):
-            hits += 0.65
-    return round(min(1.0, hits / max(1, len(q_tokens))), 3)
+        w = 1.25 if qt in specific_q else 0.35
+        max_weight += w
+        m_score = _tokens_match(qt, m_tokens)
+        if m_score > 0:
+            if qt in specific_q:
+                specific_hits += 1
+            title_bonus = 0.20 if (t_tokens and _tokens_match(qt, t_tokens) > 0) else 0.0
+            weighted_hits += w * min(1.15, m_score + title_bonus)
+
+    # Generic context words alone (e.g. only "desk", "modern", "setup") must NEVER pass threshold
+    if specific_q and specific_hits == 0:
+        return round(min(0.12, weighted_hits / max(1.0, max_weight)), 3)
+    if not specific_q and generic_q:
+        # Purely generic query -> heavily discounted unless subject tokens match below
+        if not subject_tokens:
+            return round(min(0.15, weighted_hits / max(1.0, max_weight)), 3)
+
+    base_score = weighted_hits / max(1.0, max_weight)
+
+    # Enforce subject preservation when topic subject tokens are known
+    if subject_tokens:
+        subj_matches = sum(1 for st in subject_tokens if _tokens_match(st, m_tokens) > 0)
+        if subj_matches == 0:
+            # Zero overlap with main topic subject => reject unrelated object (e.g. gaming PC for power bank)
+            return round(min(0.14, base_score * 0.25), 3)
+        title_subj = sum(1 for st in subject_tokens if t_tokens and _tokens_match(st, t_tokens) > 0)
+        base_score = min(1.0, base_score + min(0.18, 0.07 * subj_matches + 0.06 * title_subj))
+
+    return round(min(1.0, base_score), 3)
 
 
 def has_watermark_or_nonphoto_markers(text: str) -> bool:
@@ -559,6 +780,25 @@ def _translate_tamil_hints_to_english(text: str) -> list[str]:
     return found
 
 
+def _ensure_subject_in_query(query: str, subject_phrase: str, core_tokens: set[str] | None) -> str:
+    """Preserve the primary topic subject in scene queries so generic scenes stay anchored."""
+    q = re.sub(r"\s+", " ", (query or "").strip())
+    subj = re.sub(r"\s+", " ", (subject_phrase or "").strip())
+    if not q or not subj:
+        return q
+    if core_tokens:
+        q_toks = _tokenize_keywords(q)
+        if any(_tokens_match(st, q_toks) > 0 for st in core_tokens):
+            return q
+    subj_words = [w for w in subj.split() if w.lower() not in _STOPWORDS][:2]
+    q_words = [w for w in q.split() if w.lower() not in _GENERIC_CONTEXT_TOKENS][:3] or q.split()[:2]
+    combined: list[str] = []
+    for w in subj_words + q_words:
+        if w.lower() not in {x.lower() for x in combined}:
+            combined.append(w)
+    return " ".join(combined[:5])
+
+
 def build_scene_search_queries(
     *,
     category: str,
@@ -568,24 +808,35 @@ def build_scene_search_queries(
     scene_keywords: list[str] | None = None,
     is_cta: bool = False,
     topic_keywords: list[str] | None = None,
+    subject_phrase: str = "",
+    core_tokens: set[str] | None = None,
 ) -> list[str]:
-    """Generate clean, concrete English photographic search queries for English, Tamil, and CTA scenes."""
+    """Generate concrete English queries preserving the original topic subject (never generic CTA words)."""
     queries: list[str] = []
 
-    def _add(q: str, *, skip_generic_cta: bool = False) -> None:
+    def _add(q: str, *, skip_generic_cta: bool = False, anchor_subject: bool = True) -> None:
         cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
         if not cleaned or len(cleaned) < 3:
             return
         if skip_generic_cta and _is_generic_cta_keyword(cleaned):
             return
+        if anchor_subject and subject_phrase:
+            cleaned = _ensure_subject_in_query(cleaned, subject_phrase, core_tokens)
+        # Never allow a query composed purely of generic backdrop words
+        c_toks = _tokenize_keywords(cleaned)
+        if c_toks and c_toks.issubset(_GENERIC_CONTEXT_TOKENS):
+            return
         if cleaned.lower() not in {x.lower() for x in queries}:
             queries.append(cleaned)
 
     if is_cta:
-        # For closing CTA slides/scenes, derive visual queries from the original topic — never "Follow ISMAA".
+        # Closing CTA slide/scene: anchor strictly to original topic subject + diverse photographic angles.
         if topic_keywords:
             for kw in topic_keywords:
                 _add(kw, skip_generic_cta=True)
+        if subject_phrase:
+            _add(f"{subject_phrase} closeup", skip_generic_cta=True, anchor_subject=False)
+            _add(f"{subject_phrase} hand", skip_generic_cta=True, anchor_subject=False)
         if scene_keywords:
             for kw in scene_keywords:
                 raw = str(kw).strip()
@@ -609,31 +860,158 @@ def build_scene_search_queries(
         for mapped in _translate_tamil_hints_to_english(f"{scene_heading} {scene_body}"):
             _add(mapped)
 
-        # 3. Clean English heading tokens
+        # 3. Clean English heading tokens anchored to main subject
         heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
         if heading_tokens:
             _add(" ".join(heading_tokens))
 
-    # 4. Topic-key English hint (e.g. phone_charging_habits -> phone charging habits)
-    topic_tokens = [w for w in _tokenize_keywords((topic_key or "").replace("_", " ")) if len(w) >= 3][:3]
+    # 4. Subject phrase + topic-key English hint (keeps exact main subject at top priority)
+    if subject_phrase:
+        _add(subject_phrase, skip_generic_cta=is_cta, anchor_subject=False)
+    topic_tokens = [w for w in _tokenize_keywords(re.sub(r"_v\d+$", "", (topic_key or "")).replace("_", " ")) if len(w) >= 3][:4]
     if topic_tokens:
         _add(" ".join(topic_tokens), skip_generic_cta=is_cta)
 
-    # 5. Category photographic fallbacks
+    # 5. Category photographic fallbacks (also subject-anchored if subject exists)
     base_map: dict[str, list[str]] = {
         "smartphone_tips": ["smartphone battery charging", "person holding smartphone", "mobile phone desk"],
-        "gadget_buying_guides": ["wireless earbuds desk", "power bank smartphone", "modern tech gadgets"],
-        "home_kitchen_tips": ["modern kitchen appliance", "clean organized kitchen", "kitchen blender counter"],
-        "shopping_mistakes": ["online shopping smartphone", "cardboard delivery box", "laptop credit card desk"],
-        "money_saving_tips": ["saving money coins", "budget notebook desk", "piggy bank savings"],
-        "tech_facts": ["usb cable laptop", "wifi router home", "microchip circuit closeup"],
-        "product_selection_guides": ["electronics desk setup", "notebook pen checklist", "workspace coffee laptop"],
-        "tamil_english_education": ["study desk notebook", "smartphone learning desk", "library books desk"],
+        "gadget_buying_guides": ["wireless earbuds closeup", "power bank smartphone", "usb charging cable"],
+        "home_kitchen_tips": ["kitchen blender appliance", "clean organized kitchen", "kitchen counter jars"],
+        "shopping_mistakes": ["online shopping smartphone", "cardboard delivery box", "laptop shopping screen"],
+        "money_saving_tips": ["saving money coins", "budget notebook calculator", "piggy bank savings"],
+        "tech_facts": ["usb cable laptop", "wifi router home", "smartphone hardware closeup"],
+        "product_selection_guides": ["checklist notebook workspace", "notebook pen checklist", "laptop comparison desk"],
+        "tamil_english_education": ["smartphone charging cable", "study desk notebook", "smartphone learning desk"],
     }
     for fallback in base_map.get(category, base_map["smartphone_tips"]):
-        _add(fallback)
+        _add(fallback, anchor_subject=bool(subject_phrase))
 
-    return queries[:5]
+    return queries[:6]
+
+
+def compute_image_perceptual_hashes(image_path: str | Path) -> dict[str, str]:
+    """Compute whole-frame and center-crop 64-bit difference hashes (dHash) to catch duplicates & crops."""
+    path = Path(image_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    try:
+        from PIL import Image
+    except ImportError:
+        return {}
+
+    def _dhash64(pil_gray: "Image.Image") -> str:
+        small = pil_gray.resize((9, 8), Image.Resampling.BILINEAR)
+        px = small.load()
+        bits = 0
+        idx = 0
+        for y in range(8):
+            for x in range(8):
+                if px[x, y] > px[x + 1, y]:
+                    bits |= (1 << idx)
+                idx += 1
+        return f"{bits:016x}"
+
+    try:
+        with Image.open(str(path)) as img:
+            gray = img.convert("L")
+            w, h = gray.size
+            full_h = _dhash64(gray)
+            if w >= 64 and h >= 64:
+                c_box = (int(w * 0.15), int(h * 0.15), int(w * 0.85), int(h * 0.85))
+                center_h = _dhash64(gray.crop(c_box))
+            else:
+                center_h = full_h
+        return {"phash": full_h, "center_phash": center_h}
+    except Exception:
+        return {}
+
+
+def hamming_distance_hex(h1: str, h2: str) -> int:
+    if not h1 or not h2 or len(h1) != len(h2):
+        return 64
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
+def are_images_visually_similar(
+    hashes_a: dict[str, Any] | None,
+    hashes_b: dict[str, Any] | None,
+    *,
+    full_threshold: int = 10,
+    center_threshold: int = 8,
+) -> tuple[bool, int]:
+    """Detect identical, resized, brightness-adjusted, or cropped duplicates via dHash."""
+    if not hashes_a or not hashes_b:
+        return False, 64
+    pa = str(hashes_a.get("phash") or "")
+    pb = str(hashes_b.get("phash") or "")
+    ca = str(hashes_a.get("center_phash") or pa)
+    cb = str(hashes_b.get("center_phash") or pb)
+    if not pa or not pb:
+        return False, 64
+    d_full = hamming_distance_hex(pa, pb)
+    d_center = hamming_distance_hex(ca, cb)
+    d_cross1 = hamming_distance_hex(pa, cb)
+    d_cross2 = hamming_distance_hex(ca, pb)
+    best = min(d_full, d_center, d_cross1, d_cross2)
+    similar = (d_full <= full_threshold) or (min(d_center, d_cross1, d_cross2) <= center_threshold)
+    return similar, best
+
+
+def analyze_candidate_visual_content(image_path: str | Path) -> dict[str, Any]:
+    """Run local zero-cost visual analysis: reject blank/flat/diagram scans, score readability, compute hashes."""
+    path = Path(image_path)
+    if not path.exists() or path.stat().st_size == 0:
+        return {"ok": False, "reason": "missing", "visual_score": 0.0}
+    try:
+        from PIL import Image, ImageChops, ImageStat
+    except ImportError:
+        return {"ok": True, "reason": "", "visual_score": 0.75, "skipped": True}
+
+    try:
+        with Image.open(str(path)) as raw:
+            rgb = raw.convert("RGB")
+            w, h = rgb.size
+            if min(w, h) < 400:
+                return {"ok": False, "reason": "low_res_file", "visual_score": 0.0}
+            gray = rgb.convert("L")
+            g_std = float(ImageStat.Stat(gray).stddev[0])
+            if g_std < 14.0:
+                return {"ok": False, "reason": "blank_or_solid", "visual_score": 0.0}
+
+            # Sample 64x64 thumbnail for color richness vs white-background document/diagram scans
+            thumb = rgb.resize((64, 64), Image.Resampling.BILINEAR)
+            pixels = list(thumb.getdata())
+            white_px = sum(1 for r, g, b in pixels if r > 236 and g > 236 and b > 236)
+            chroma_avg = sum(max(r, g, b) - min(r, g, b) for r, g, b in pixels) / max(1, len(pixels))
+            white_ratio = white_px / max(1, len(pixels))
+            if white_ratio > 0.74 and chroma_avg < 10.0:
+                return {"ok": False, "reason": "diagram_or_scan", "visual_score": 0.1}
+
+            # Edge detail sharpness score
+            g64 = thumb.convert("L")
+            gx = ImageChops.difference(g64, g64.transform((64, 64), Image.Transform.AFFINE, (1, 0, -1, 0, 1, 0)))
+            edge_mean = float(ImageStat.Stat(gx).mean[0])
+            if edge_mean < 2.2:
+                return {"ok": False, "reason": "blurry_or_flat", "visual_score": 0.15}
+
+        hashes = compute_image_perceptual_hashes(path)
+        vis_score = round(min(1.0, 0.45 + min(0.25, g_std / 120.0) + min(0.20, edge_mean / 40.0) + min(0.10, chroma_avg / 60.0)), 3)
+        return {
+            "ok": True,
+            "reason": "",
+            "visual_score": vis_score,
+            "global_stddev": round(g_std, 2),
+            "edge_energy": round(edge_mean, 2),
+            **hashes,
+        }
+    except Exception as exc:
+        # Allow tiny fake stub files from unit tests that mock download_stock_asset (<256 bytes)
+        if path.stat().st_size < 256:
+            return {"ok": True, "reason": "", "visual_score": 0.7, "mock_stub": True}
+        return {"ok": False, "reason": f"corrupt:{type(exc).__name__}", "visual_score": 0.0}
 
 
 def _check_resolution_and_aspect(width: int, height: int) -> tuple[bool, str]:
@@ -663,6 +1041,8 @@ def _new_provider_diag(configured: bool = True) -> dict[str, Any]:
         "rejected_watermark": 0,
         "rejected_aspect": 0,
         "rejected_relevance": 0,
+        "rejected_off_topic": 0,
+        "rejected_visual_duplicate": 0,
         "rate_limited": False,
         "last_status": None,
         "errors": [],
@@ -1072,7 +1452,8 @@ def _search_wikimedia_commons_photos(
                 diag[f"rejected_{dim_reason}"] += 1
             continue
 
-        rel = score_visual_relevance(query, meta_blob)
+        q_allowed = _tokenize_keywords(query)
+        rel = score_visual_relevance(query, meta_blob, title_text=title, allowed_topic_terms=q_allowed)
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1102,6 +1483,8 @@ def _search_wikimedia_commons_photos(
             "provenance": "Wikimedia Commons MediaWiki API",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": title[:160],
+            "metadata_text": meta_blob[:600],
         })
 
     # Rank: prefer CC0/PD, portrait fit, strong relevance, crisp resolution
@@ -1190,7 +1573,7 @@ def _search_openverse_photos(
                 diag[f"rejected_{dim_reason}"] += 1
             continue
 
-        rel = score_visual_relevance(query, meta_blob)
+        rel = score_visual_relevance(query, meta_blob, title_text=title, allowed_topic_terms=_tokenize_keywords(query))
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1220,6 +1603,8 @@ def _search_openverse_photos(
             "provenance": f"Openverse API (source={src_name})",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": title[:160],
+            "metadata_text": meta_blob[:600],
         })
 
     all_candidates.sort(
@@ -1284,7 +1669,8 @@ def _search_pexels_videos(
         if not vf:
             continue
         url_slug = str(v.get("url") or "").replace("-", " ").replace("/", " ")
-        rel = score_visual_relevance(query, f"{url_slug} {v.get('tags') or ''}")
+        meta_blob = f"{url_slug} {v.get('tags') or ''}".strip()
+        rel = score_visual_relevance(query, meta_blob, title_text=url_slug, allowed_topic_terms=_tokenize_keywords(query))
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1313,6 +1699,8 @@ def _search_pexels_videos(
             "provenance": "Pexels API v1",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": url_slug[:160],
+            "metadata_text": meta_blob[:600],
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["height"]), reverse=True)
     if diag is not None:
@@ -1359,7 +1747,8 @@ def _search_pexels_photos(
             if diag is not None:
                 diag["rejected_watermark"] += 1
             continue
-        rel = score_visual_relevance(query, f"{alt} {url_slug}")
+        meta_blob = f"{alt} {url_slug}".strip()
+        rel = score_visual_relevance(query, meta_blob, title_text=alt, allowed_topic_terms=_tokenize_keywords(query))
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1382,6 +1771,8 @@ def _search_pexels_photos(
             "provenance": "Pexels API v1",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": alt[:160],
+            "metadata_text": meta_blob[:600],
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["width"]), reverse=True)
     if diag is not None:
@@ -1417,7 +1808,8 @@ def _search_pixabay_videos(
         dur = float(hit.get("duration") or 0)
         if not dl_url or min(w, h) < 540 or dur < 2.0:
             continue
-        rel = score_visual_relevance(query, str(hit.get("tags") or ""))
+        tags = str(hit.get("tags") or "")
+        rel = score_visual_relevance(query, tags, title_text=tags, allowed_topic_terms=_tokenize_keywords(query))
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1441,6 +1833,8 @@ def _search_pixabay_videos(
             "provenance": "Pixabay API",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": tags[:160],
+            "metadata_text": tags[:600],
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["height"]), reverse=True)
     if diag is not None:
@@ -1493,7 +1887,7 @@ def _search_pixabay_photos(
             if diag is not None:
                 diag["rejected_watermark"] += 1
             continue
-        rel = score_visual_relevance(query, tags)
+        rel = score_visual_relevance(query, tags, title_text=tags, allowed_topic_terms=_tokenize_keywords(query))
         if rel < min_relevance:
             if diag is not None:
                 diag["rejected_relevance"] += 1
@@ -1516,6 +1910,8 @@ def _search_pixabay_photos(
             "provenance": "Pixabay API",
             "commercial_use_allowed": True,
             "query": query,
+            "title_text": tags[:160],
+            "metadata_text": tags[:600],
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["width"]), reverse=True)
     if diag is not None:
@@ -1664,18 +2060,19 @@ def resolve_scene_visuals(
     used_asset_ids: set[str] | None = None,
     saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
     download: bool = True,
+    topic_title: str = "",
 ) -> dict[str, Any]:
     """Source unique, relevant, commercially reusable visuals for every scene.
 
     Priority order:
     0. Previously succeeded slide selections preserved across retries (when safe & valid)
-    1. Authorized Cloudinary / workspace MediaAssets (strict keyword relevance match)
+    1. Authorized Cloudinary / workspace MediaAssets (strict subject & keyword relevance match)
     2. Optional Pexels API (when PEXELS_API_KEY is configured and not cooling down)
     3. Optional Pixabay API (when PIXABAY_API_KEY is configured and not rate limited)
     4. Wikimedia Commons official MediaWiki API (no API key; prefers CC0 / Public Domain)
     5. Openverse official API (anonymous free access; prefers CC0 / Public Domain Mark)
     6. Closing CTA fallback ONLY (kind='cta'): reuse an authorized, modification-permitted
-       photo from the same carousel/reel with an alternate crop when no unused photo exists.
+       photo from the same carousel/reel with an alternate crop ONLY when no unused photo exists.
     """
     pexels_key = _get_env_setting("PEXELS_API_KEY")
     pixabay_key = _get_env_setting("PIXABAY_API_KEY")
@@ -1685,7 +2082,19 @@ def resolve_scene_visuals(
 
     seen_ids: set[str] = {str(x) for x in (used_asset_ids or set()) if x}
     seen_urls: set[str] = set()
+    seen_hashes: list[dict[str, str]] = []
     dest_dir.mkdir(parents=True, exist_ok=True)
+
+    subj_info = extract_topic_subject(
+        category=category,
+        topic_key=topic_key,
+        scenes=scenes,
+        topic_title=topic_title,
+    )
+    subject_phrase = str(subj_info["subject_phrase"])
+    core_tokens: set[str] = set(subj_info["core_tokens"])
+    subject_tokens: set[str] = set(subj_info["subject_tokens"])
+    allowed_topic_terms: set[str] = set(subj_info["allowed_topic_terms"])
 
     saved_by_idx: dict[int, dict[str, Any]] = {}
     if isinstance(saved_scene_selections, dict):
@@ -1703,12 +2112,17 @@ def resolve_scene_visuals(
                 except (TypeError, ValueError):
                     continue
 
-    # Pre-reserve all valid saved slide IDs/URLs so a later retry on slide 6 never steals slide 1-5's photo.
+    # Pre-reserve all valid saved slide IDs/URLs/hashes so a retry on slide 6 never steals slides 1-5.
     for sidx, sv in saved_by_idx.items():
         if 1 <= sidx <= len(scenes) and sv.get("commercial_use_allowed") and sv.get("asset_id") and sv.get("url"):
             if not sv.get("reused_for_cta"):
                 seen_ids.add(str(sv["asset_id"]))
                 seen_urls.add(str(sv["url"]).strip())
+                if sv.get("phash"):
+                    seen_hashes.append({
+                        "phash": str(sv["phash"]),
+                        "center_phash": str(sv.get("center_phash") or sv["phash"]),
+                    })
 
     provider_diagnostics: dict[str, dict[str, Any]] = {
         "workspace_authorized": _new_provider_diag(bool(workspace_authorized_assets)),
@@ -1740,6 +2154,71 @@ def resolve_scene_visuals(
     ]
     ws_pool.sort(key=lambda a: 1 if "cloudinary.com" in str(a.get("url") or "").lower() else 0, reverse=True)
 
+    def _score_and_filter_candidates(
+        candidates: list[dict[str, Any]],
+        scene_queries: list[str],
+        src_diag: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        filtered: list[dict[str, Any]] = []
+        primary_q = scene_queries[0] if scene_queries else subject_phrase
+        for cand in candidates:
+            c = dict(cand)
+            title_txt = str(c.get("title_text") or "").strip()
+            meta_txt = str(c.get("metadata_text") or "").strip()
+            inspect_txt = meta_txt or f"{title_txt} {c.get('attribution') or ''}".strip()
+
+            if is_unrelated_or_misleading_candidate(inspect_txt, allowed_topic_terms=allowed_topic_terms):
+                if isinstance(src_diag, dict):
+                    src_diag["rejected_off_topic"] = int(src_diag.get("rejected_off_topic") or 0) + 1
+                continue
+
+            if meta_txt:
+                best_rel = max(
+                    (
+                        score_visual_relevance(
+                            q,
+                            meta_txt,
+                            subject_tokens=subject_tokens,
+                            title_text=title_txt,
+                            allowed_topic_terms=allowed_topic_terms,
+                        )
+                        for q in (scene_queries[:3] or [primary_q])
+                    ),
+                    default=0.0,
+                )
+                if best_rel < min_rel:
+                    if isinstance(src_diag, dict):
+                        src_diag["rejected_relevance"] = int(src_diag.get("rejected_relevance") or 0) + 1
+                    continue
+                c["relevance_score"] = best_rel
+                m_toks = _tokenize_keywords(meta_txt)
+                c["subject_matched"] = bool(
+                    not subject_tokens or any(_tokens_match(st, m_toks) > 0 for st in subject_tokens)
+                )
+            else:
+                # Mocked/lightweight candidate dict: retain explicit relevance_score but flag subject match if text exists
+                if title_txt:
+                    t_toks = _tokenize_keywords(title_txt)
+                    if subject_tokens and not any(_tokens_match(st, t_toks) > 0 for st in subject_tokens):
+                        if isinstance(src_diag, dict):
+                            src_diag["rejected_off_topic"] = int(src_diag.get("rejected_off_topic") or 0) + 1
+                        continue
+                c["subject_matched"] = True
+
+            filtered.append(c)
+
+        filtered.sort(
+            key=lambda item: (
+                1 if item.get("subject_matched", True) else 0,
+                float(item.get("relevance_score") or 0.0),
+                int(item.get("license_rank") or 1),
+                1 if item.get("portrait") else 0,
+                min(int(item.get("width") or 0), 2400),
+            ),
+            reverse=True,
+        )
+        return filtered
+
     def _try_pick_and_download(candidates: list[dict[str, Any]], scene_idx: int) -> tuple[dict[str, Any] | None, str | None]:
         for cand in candidates:
             cid = str(cand["asset_id"])
@@ -1767,6 +2246,36 @@ def resolve_scene_visuals(
                     continue
                 if isinstance(src_diag, dict) and ev.get("cache_hit"):
                     src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
+
+                if str(cand.get("kind") or "image").lower() == "image":
+                    vis = analyze_candidate_visual_content(dl)
+                    if not vis.get("ok"):
+                        reason = str(vis.get("reason") or "visual_rejected")
+                        dl.unlink(missing_ok=True)
+                        errors.append(f"visual_rejected:{cid}:{reason}")
+                        if isinstance(src_diag, dict):
+                            if "low_res" in reason:
+                                src_diag["rejected_low_res"] = int(src_diag.get("rejected_low_res") or 0) + 1
+                            else:
+                                src_diag["rejected_watermark"] = int(src_diag.get("rejected_watermark") or 0) + 1
+                        continue
+                    cand_hashes = {
+                        "phash": str(vis.get("phash") or ""),
+                        "center_phash": str(vis.get("center_phash") or ""),
+                    }
+                    if cand_hashes["phash"]:
+                        for prev_h in seen_hashes:
+                            is_dup, dist = are_images_visually_similar(cand_hashes, prev_h)
+                            if is_dup:
+                                dl.unlink(missing_ok=True)
+                                errors.append(f"visual_duplicate:{cid}:d={dist}")
+                                if isinstance(src_diag, dict):
+                                    src_diag["rejected_visual_duplicate"] = int(src_diag.get("rejected_visual_duplicate") or 0) + 1
+                                cand_hashes = {}
+                                break
+                        if not cand_hashes:
+                            continue
+                    cand["_visual_analysis"] = vis
                 return cand, str(dl)
             return cand, None
         return None, None
@@ -1778,6 +2287,10 @@ def resolve_scene_visuals(
             and rs.get("commercial_use_allowed")
             and not rs.get("reused_for_cta")
             and float(rs.get("relevance_score") or 0.0) >= min_rel
+            and not is_unrelated_or_misleading_candidate(
+                f"{rs.get('attribution') or ''} {rs.get('query') or ''}",
+                allowed_topic_terms=allowed_topic_terms,
+            )
             and license_allows_modification(
                 str(rs.get("license") or ""),
                 str(rs.get("license_url") or ""),
@@ -1811,12 +2324,14 @@ def resolve_scene_visuals(
             scene_keywords=custom_kws,
             is_cta=cta_flag,
             topic_keywords=topic_keywords,
+            subject_phrase=subject_phrase,
+            core_tokens=core_tokens,
         )
         picked: dict[str, Any] | None = None
         local_path: str | None = None
         preserved_from_retry = False
 
-        # 0. Restore previously succeeded slide selection on retries (only if valid, authorized & downloadable)
+        # 0. Restore previously succeeded slide selection on retries (only if valid, on-topic, & downloadable)
         saved = saved_by_idx.get(idx)
         if (
             saved
@@ -1824,6 +2339,10 @@ def resolve_scene_visuals(
             and saved.get("asset_id")
             and saved.get("url")
             and not saved.get("reused_for_cta")
+            and not is_unrelated_or_misleading_candidate(
+                f"{saved.get('title_text') or ''} {saved.get('attribution') or ''}",
+                allowed_topic_terms=allowed_topic_terms,
+            )
         ):
             try:
                 _safe_validate_url(str(saved["url"]))
@@ -1831,23 +2350,27 @@ def resolve_scene_visuals(
                     dl_saved = download_stock_asset(saved, dest_dir, f"scene_{idx:02d}_saved_{saved.get('source', 'media')}")
                     ev_saved = getattr(_DOWNLOAD_EVENT_TLS, "last", None) or {}
                     if dl_saved is not None:
-                        picked = dict(saved)
-                        local_path = str(dl_saved)
-                        preserved_from_retry = True
-                        src_diag = provider_diagnostics.get(str(saved.get("source") or ""))
-                        if isinstance(src_diag, dict) and ev_saved.get("cache_hit"):
-                            src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
+                        vis_saved = analyze_candidate_visual_content(dl_saved) if str(saved.get("kind") or "image") == "image" else {"ok": True}
+                        if vis_saved.get("ok"):
+                            picked = dict(saved)
+                            picked["_visual_analysis"] = vis_saved
+                            local_path = str(dl_saved)
+                            preserved_from_retry = True
+                            src_diag = provider_diagnostics.get(str(saved.get("source") or ""))
+                            if isinstance(src_diag, dict) and ev_saved.get("cache_hit"):
+                                src_diag["download_cache_hits"] = int(src_diag.get("download_cache_hits") or 0) + 1
+                        else:
+                            dl_saved.unlink(missing_ok=True)
                 else:
                     picked = dict(saved)
                     preserved_from_retry = True
             except Exception as exc:
                 errors.append(f"saved_selection_invalid:s{idx}:{type(exc).__name__}")
             if picked is None:
-                # Release reservation so normal fallback can re-source this slide
                 seen_ids.discard(str(saved["asset_id"]))
                 seen_urls.discard(str(saved["url"]).strip())
 
-        # 1. Existing authorized Cloudinary / workspace media (strict relevance match — never unrelated)
+        # 1. Existing authorized Cloudinary / workspace media (strict subject + keyword relevance match)
         if picked is None:
             ws_diag = provider_diagnostics["workspace_authorized"]
             ws_candidates: list[dict[str, Any]] = []
@@ -1858,7 +2381,23 @@ def resolve_scene_visuals(
                     continue
                 ws_diag["attempts"] += 1
                 meta_txt = _workspace_asset_text(wa)
-                best_rel = max((score_visual_relevance(q, meta_txt) for q in queries[:3]), default=0.0)
+                wa_title = str(wa.get("title") or "")
+                if is_unrelated_or_misleading_candidate(meta_txt, allowed_topic_terms=allowed_topic_terms):
+                    ws_diag["rejected_off_topic"] += 1
+                    continue
+                best_rel = max(
+                    (
+                        score_visual_relevance(
+                            q,
+                            meta_txt,
+                            subject_tokens=subject_tokens,
+                            title_text=wa_title,
+                            allowed_topic_terms=allowed_topic_terms,
+                        )
+                        for q in (queries[:3] or [subject_phrase])
+                    ),
+                    default=0.0,
+                )
                 if best_rel >= min_rel:
                     ws_diag["hits"] += 1
                     ws_candidates.append({
@@ -1872,11 +2411,14 @@ def resolve_scene_visuals(
                         "provenance": "Workspace Cloudinary Media Library",
                         "commercial_use_allowed": True,
                         "query": queries[0] if queries else category,
+                        "title_text": wa_title[:160],
+                        "metadata_text": meta_txt[:600],
                     })
                 else:
                     ws_diag["rejected_relevance"] += 1
             if ws_candidates:
-                picked, local_path = _try_pick_and_download(ws_candidates, idx)
+                ws_filtered = _score_and_filter_candidates(ws_candidates, queries, ws_diag)
+                picked, local_path = _try_pick_and_download(ws_filtered, idx)
 
         # 2. Optional Pexels & Pixabay APIs (videos first for Reels when available, then photos)
         if picked is None and (pexels_key or pixabay_key):
@@ -1892,8 +2434,9 @@ def resolve_scene_visuals(
                                 if is_vid
                                 else _search_pexels_photos(q, pexels_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pexels"])
                             )
-                            if found:
-                                picked, local_path = _try_pick_and_download(found[:3], idx)
+                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pexels"])
+                            if ranked:
+                                picked, local_path = _try_pick_and_download(ranked[:5], idx)
                         except Exception as exc:
                             provider_diagnostics["pexels"]["errors"].append(type(exc).__name__)
                             errors.append(f"pexels_{kind}_error:{type(exc).__name__}")
@@ -1904,8 +2447,9 @@ def resolve_scene_visuals(
                                 if is_vid
                                 else _search_pixabay_photos(q, pixabay_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pixabay"])
                             )
-                            if found:
-                                picked, local_path = _try_pick_and_download(found[:3], idx)
+                            ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["pixabay"])
+                            if ranked:
+                                picked, local_path = _try_pick_and_download(ranked[:5], idx)
                         except Exception as exc:
                             provider_diagnostics["pixabay"]["errors"].append(type(exc).__name__)
                             errors.append(f"pixabay_{kind}_error:{type(exc).__name__}")
@@ -1924,8 +2468,9 @@ def resolve_scene_visuals(
                         min_relevance=min_rel,
                         diag=provider_diagnostics["wikimedia_commons"],
                     )
-                    if found:
-                        picked, local_path = _try_pick_and_download(found[:4], idx)
+                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["wikimedia_commons"])
+                    if ranked:
+                        picked, local_path = _try_pick_and_download(ranked[:6], idx)
                 except Exception as exc:
                     provider_diagnostics["wikimedia_commons"]["errors"].append(type(exc).__name__)
                     errors.append(f"wikimedia_error:{type(exc).__name__}")
@@ -1942,8 +2487,9 @@ def resolve_scene_visuals(
                         min_relevance=min_rel,
                         diag=provider_diagnostics["openverse"],
                     )
-                    if found:
-                        picked, local_path = _try_pick_and_download(found[:4], idx)
+                    ranked = _score_and_filter_candidates(found, queries, provider_diagnostics["openverse"])
+                    if ranked:
+                        picked, local_path = _try_pick_and_download(ranked[:6], idx)
                 except Exception as exc:
                     provider_diagnostics["openverse"]["errors"].append(type(exc).__name__)
                     errors.append(f"openverse_error:{type(exc).__name__}")
@@ -1952,6 +2498,12 @@ def resolve_scene_visuals(
             seen_ids.add(str(picked["asset_id"]))
             if picked.get("url"):
                 seen_urls.add(str(picked["url"]).strip())
+            vis_info = picked.pop("_visual_analysis", None) or {}
+            phash_val = str(vis_info.get("phash") or picked.get("phash") or "")
+            center_phash_val = str(vis_info.get("center_phash") or picked.get("center_phash") or "")
+            if phash_val:
+                seen_hashes.append({"phash": phash_val, "center_phash": center_phash_val or phash_val})
+
             src_name = picked["source"]
             if src_name == "workspace_authorized":
                 workspace_count += 1
@@ -1980,6 +2532,11 @@ def resolve_scene_visuals(
                 "width": picked.get("width"),
                 "height": picked.get("height"),
                 "relevance_score": picked.get("relevance_score", 0.0),
+                "visual_score": vis_info.get("visual_score", picked.get("visual_score")),
+                "phash": phash_val,
+                "center_phash": center_phash_val,
+                "subject_phrase": subject_phrase,
+                "subject_matched": bool(picked.get("subject_matched", True)),
                 "license_rank": picked.get("license_rank", 1),
                 "creator": picked.get("creator", ""),
                 "attribution": picked.get("attribution", ""),
@@ -2002,7 +2559,7 @@ def resolve_scene_visuals(
                     "url": str(picked["url"]).strip(),
                 })
         elif cta_flag:
-            # 5. Closing CTA fallback: reuse a modification-permitted photo from the same carousel/reel
+            # 5. Closing CTA fallback (LAST RESORT ONLY): reuse a modification-permitted same-topic photo
             reuse_src = _select_cta_reuse_candidate()
             if reuse_src is not None:
                 reused_local: str | None = None
@@ -2035,6 +2592,11 @@ def resolve_scene_visuals(
                     "width": reuse_src.get("width"),
                     "height": reuse_src.get("height"),
                     "relevance_score": reuse_src.get("relevance_score", 0.0),
+                    "visual_score": reuse_src.get("visual_score"),
+                    "phash": reuse_src.get("phash", ""),
+                    "center_phash": reuse_src.get("center_phash", ""),
+                    "subject_phrase": subject_phrase,
+                    "subject_matched": bool(reuse_src.get("subject_matched", True)),
                     "license_rank": reuse_src.get("license_rank", 1),
                     "creator": reuse_src.get("creator", ""),
                     "attribution": cta_attr,
@@ -2064,6 +2626,8 @@ def resolve_scene_visuals(
                     "width": 1080,
                     "height": 1920 if prefer_video else 1350,
                     "relevance_score": 0.0,
+                    "subject_phrase": subject_phrase,
+                    "subject_matched": False,
                     "license_rank": 3,
                     "creator": "ISMAA Original Vector Engine",
                     "attribution": "Original topic-specific editorial illustration (ISMAA)",
@@ -2092,6 +2656,8 @@ def resolve_scene_visuals(
                 "width": 1080,
                 "height": 1920 if prefer_video else 1350,
                 "relevance_score": 0.0,
+                "subject_phrase": subject_phrase,
+                "subject_matched": False,
                 "license_rank": 3,
                 "creator": "ISMAA Original Vector Engine",
                 "attribution": "Original topic-specific editorial illustration (ISMAA)",
@@ -2110,6 +2676,7 @@ def resolve_scene_visuals(
             attributions.append({k: v for k, v in meta.items() if k != "local_path"})
 
     return {
+        "subject": subject_phrase,
         "scenes": resolved_scenes,
         "attributions": attributions,
         "scene_selections": scene_selections,

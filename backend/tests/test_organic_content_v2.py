@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from PIL import Image, ImageDraw
 import pytest
 from django.test import override_settings
 from rest_framework.test import APIClient
@@ -25,6 +26,8 @@ from apps.automation.organic_planner import (
     TOPIC_VISUAL_METADATA,
     build_organic_post_draft,
     evaluate_organic_quality_gate,
+    fit_magazine_supporting_text,
+    rewrite_magazine_headline,
 )
 from apps.automation.organic_service import (
     _send_combined_preview_notification,
@@ -38,7 +41,9 @@ from apps.media_pipeline.organic_audio import (
     resolve_organic_voice,
     synthesize_organic_narration,
 )
+from apps.media_pipeline.organic_renderer_v2 import render_editorial_slide_v2
 from apps.media_pipeline.quality_validator import (
+    analyze_full_bleed_image,
     detect_static_frames,
     validate_rendered_carousel_quality,
     validate_rendered_reel_quality,
@@ -47,12 +52,16 @@ from apps.media_pipeline.stock_media import (
     _check_resolution_and_aspect,
     _parse_retry_after,
     _safe_validate_url,
+    are_images_visually_similar,
     build_scene_search_queries,
     classify_commercial_license,
+    compute_image_perceptual_hashes,
     download_stock_asset,
+    extract_topic_subject,
     get_stock_provider_status,
     has_watermark_or_nonphoto_markers,
     is_cta_scene,
+    is_unrelated_or_misleading_candidate,
     license_allows_modification,
     reset_provider_runtime_state,
     resolve_scene_visuals,
@@ -1407,6 +1416,388 @@ def test_download_host_cooldown_stops_repeated_429s_and_recovers_cta_slide(tmp_p
     assert res["scenes"][5]["reused_for_cta"] is True
     assert res["scenes"][5]["crop_variant"] == "cta_alternate"
     assert res["counts"]["illustration"] == 0
+
+
+def _make_textured_photo(path: Path, *, palette: str = "blue_gold", size: tuple[int, int] = (960, 1200)) -> Path:
+    """Create a rich, high-stddev non-blank PIL test photo distinct across palettes."""
+    w, h = size
+    img = Image.new("RGB", (w, h), (18, 30, 52) if palette == "blue_gold" else (48, 26, 20))
+    draw = ImageDraw.Draw(img)
+    if palette == "blue_gold":
+        for y in range(0, h, 40):
+            shade = min(230, 35 + int(170 * (y / h)))
+            draw.rectangle([(0, y), (w, y + 32)], fill=(20 + y % 60, shade // 2, shade))
+        for i in range(6):
+            x0 = 90 + i * 130
+            y0 = 160 + (i % 3) * 210
+            draw.rectangle([(x0, y0), (x0 + 180, y0 + 260)], fill=(240, 185 - i * 15, 45))
+            draw.ellipse([(x0 + 30, y0 + 40), (x0 + 140, y0 + 150)], fill=(15, 25, 45))
+    else:
+        for x in range(0, w, 48):
+            tint = min(235, 50 + int(165 * (x / w)))
+            draw.rectangle([(x, 0), (x + 36, h)], fill=(tint, 90 + (x % 50), 65))
+        for i in range(5):
+            cx = 160 + i * 150
+            cy = 820 - (i % 2) * 380
+            draw.polygon([(cx, cy - 120), (cx + 110, cy + 90), (cx - 110, cy + 90)], fill=(235, 240, 210))
+            draw.rectangle([(cx - 45, cy + 110), (cx + 45, cy + 200)], fill=(22, 65, 55))
+    img.save(str(path), format="JPEG", quality=92)
+    return path
+
+
+def test_subject_preservation_rejects_gaming_pc_military_and_generic_only_matches(tmp_path: Path):
+    reset_provider_runtime_state()
+    pb_topic = next(t for t in ORGANIC_TOPIC_LIBRARY if t["topic_key"] == "power_bank_selection_basics")
+    draft = build_organic_post_draft(
+        topic=pb_topic,
+        language="en",
+        content_format="carousel",
+        variation_index=0,
+    )
+    subj = extract_topic_subject(
+        category="gadget_buying_guides",
+        topic_key="power_bank_selection_basics",
+        scenes=draft["script_slides"],
+        topic_title=draft["topic_title"],
+    )
+    assert "power" in subj["subject_tokens"] and "bank" in subj["subject_tokens"]
+
+    # Off-topic objects must score 0.0 (never gaming PC or military gear on a power bank topic)
+    assert is_unrelated_or_misleading_candidate("Gaming computer RGB setup esports desk", allowed_topic_terms=subj["allowed_topic_terms"]) is True
+    assert is_unrelated_or_misleading_candidate("Military soldier tactical combat gear", allowed_topic_terms=subj["allowed_topic_terms"]) is True
+    assert score_visual_relevance(
+        "power bank setup desk",
+        "Gaming computer RGB setup desk motherboard",
+        subject_tokens=subj["subject_tokens"],
+        allowed_topic_terms=subj["allowed_topic_terms"],
+    ) == 0.0
+    assert score_visual_relevance(
+        "power bank everyday carry",
+        "Military army soldier tactical weapon camouflage",
+        subject_tokens=subj["subject_tokens"],
+        allowed_topic_terms=subj["allowed_topic_terms"],
+    ) == 0.0
+
+    # Generic keyword ("desk", "organized") alone without power-bank/charger/battery must stay below threshold
+    generic_only_score = score_visual_relevance(
+        "power bank desk organized",
+        "Clean organized wooden desk in modern office",
+        subject_tokens=subj["subject_tokens"],
+        allowed_topic_terms=subj["allowed_topic_terms"],
+    )
+    assert generic_only_score < 0.25
+
+    # Full 6-slide resolution rejects gaming PC on Slide 5 and military photo on Slide 6 CTA, preferring distinct 6th power bank photo
+    def _cand(idx: int, title: str, meta: str, *, query: str) -> dict:
+        return {
+            "asset_id": f"wikimedia:pb_{idx}",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": f"https://upload.wikimedia.org/wikipedia/commons/pb_{idx}.jpg",
+            "width": 1200,
+            "height": 1500,
+            "portrait": True,
+            "relevance_score": 0.9,
+            "license_rank": 3,
+            "creator": "Photographer",
+            "attribution": f"{title} via Wikimedia Commons (CC0)",
+            "license": "CC0 1.0",
+            "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+            "provenance": "Wikimedia Commons MediaWiki API",
+            "commercial_use_allowed": True,
+            "query": query,
+            "title_text": title,
+            "metadata_text": meta,
+        }
+
+    # Build 6 visually distinct JPEG files for slides 1-6 on disk
+    file_map: dict[str, Path] = {}
+    img_dir = tmp_path / "src_imgs"
+    img_dir.mkdir()
+    for i in range(1, 7):
+        fp = _make_textured_photo(img_dir / f"src_{i}.jpg", palette="blue_gold" if i % 2 else "terracotta", size=(960 + i * 20, 1200 + i * 20))
+        # Vary pixel content per slide so perceptual hashes differ cleanly
+        with Image.open(fp) as im:
+            d = ImageDraw.Draw(im)
+            d.rectangle([(40 + i * 110, 60 + i * 130), (340 + i * 90, 420 + i * 90)], fill=(25 * i, 240 - 30 * i, 90 + 20 * i))
+            im.save(fp, format="JPEG", quality=92)
+        file_map[f"wikimedia:pb_{i}"] = fp
+
+    # Slide-specific candidate pools including poisoning gaming PC and military entries
+    good_cands = [
+        _cand(i, f"Portable power bank battery charger {i}", f"portable power bank charger battery usb charging cable smartphone {i}", query="portable power bank charger")
+        for i in range(1, 7)
+    ]
+    gaming_pc = _cand(90, "Gaming computer RGB esports desk", "Gaming computer RGB PC setup modern desk", query="power bank")
+    military = _cand(91, "Military soldiers tactical everyday carry gear", "Military soldiers army combat weapon camouflage backpack", query="power bank")
+
+    call_idx = {"n": 0}
+
+    def _mock_wiki(query, **kwargs):
+        used = kwargs.get("used_asset_ids") or set()
+        call_idx["n"] += 1
+        # Inject misleading candidates alongside real ones so ranker/filter must reject them
+        pool = [gaming_pc, military] + [c for c in good_cands if c["asset_id"] not in used]
+        return pool
+
+    def _mock_dl(cand, dest, stem):
+        src_p = file_map.get(cand["asset_id"], file_map["wikimedia:pb_1"])
+        out_p = dest / f"{stem}_{cand['asset_id'].split(':')[-1]}.jpg"
+        shutil.copy2(src_p, out_p)
+        return out_p
+
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "true", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media._search_wikimedia_commons_photos", side_effect=_mock_wiki), \
+         patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_mock_dl):
+        res = resolve_scene_visuals(
+            scenes=draft["script_slides"],
+            category="gadget_buying_guides",
+            topic_key="power_bank_selection_basics",
+            topic_title=draft["topic_title"],
+            prefer_video=False,
+            dest_dir=tmp_path / "out",
+            download=True,
+        )
+
+    picked_ids = [s["asset_id"] for s in res["scenes"]]
+    assert "wikimedia:pb_90" not in picked_ids
+    assert "wikimedia:pb_91" not in picked_ids
+    assert len(set(picked_ids)) == 6
+    assert res["counts"]["cta_reused"] == 0
+    assert res["provider_diagnostics"]["wikimedia_commons"]["rejected_off_topic"] >= 2
+    assert all(s["subject_matched"] is True for s in res["scenes"])
+
+
+def test_perceptual_hash_blocks_near_duplicate_and_cropped_photos(tmp_path: Path):
+    reset_provider_runtime_state()
+    img_dir = tmp_path / "imgs"
+    img_dir.mkdir()
+    img_a = _make_textured_photo(img_dir / "a.jpg", palette="blue_gold", size=(1000, 1250))
+    # Create cropped/resized variant of img_a (different URL & asset_id, same visual scene)
+    img_a_crop = img_dir / "a_crop.jpg"
+    with Image.open(img_a) as im:
+        w, h = im.size
+        im.crop((int(w * 0.08), int(h * 0.08), int(w * 0.92), int(h * 0.92))).resize((900, 1125), Image.Resampling.LANCZOS).save(img_a_crop, format="JPEG", quality=88)
+    img_b = _make_textured_photo(img_dir / "b.jpg", palette="terracotta", size=(1000, 1250))
+
+    h_a = compute_image_perceptual_hashes(img_a)
+    h_ac = compute_image_perceptual_hashes(img_a_crop)
+    h_b = compute_image_perceptual_hashes(img_b)
+    assert h_a and h_ac and h_b
+    sim_dup, _ = are_images_visually_similar(h_a, h_ac)
+    sim_diff, _ = are_images_visually_similar(h_a, h_b)
+    assert sim_dup is True
+    assert sim_diff is False
+
+    # Selector skips img_a_crop on Slide 2 and selects distinct img_b instead
+    cands = [
+        {
+            "asset_id": "wikimedia:a_orig",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": "https://upload.wikimedia.org/wikipedia/commons/a_orig.jpg",
+            "width": 1000,
+            "height": 1250,
+            "portrait": True,
+            "relevance_score": 0.95,
+            "license_rank": 3,
+            "license": "CC0 1.0",
+            "attribution": "Power bank A",
+            "commercial_use_allowed": True,
+            "title_text": "Portable power bank A",
+            "metadata_text": "portable power bank charger battery usb",
+        },
+        {
+            "asset_id": "wikimedia:a_reupload_crop",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": "https://upload.wikimedia.org/wikipedia/commons/a_reupload_crop.jpg",
+            "width": 900,
+            "height": 1125,
+            "portrait": True,
+            "relevance_score": 0.92,
+            "license_rank": 3,
+            "license": "CC0 1.0",
+            "attribution": "Power bank A cropped",
+            "commercial_use_allowed": True,
+            "title_text": "Portable power bank A cropped",
+            "metadata_text": "portable power bank charger battery usb",
+        },
+        {
+            "asset_id": "wikimedia:b_distinct",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": "https://upload.wikimedia.org/wikipedia/commons/b_distinct.jpg",
+            "width": 1000,
+            "height": 1250,
+            "portrait": True,
+            "relevance_score": 0.88,
+            "license_rank": 3,
+            "license": "CC0 1.0",
+            "attribution": "Power bank B",
+            "commercial_use_allowed": True,
+            "title_text": "Portable power bank B",
+            "metadata_text": "portable power bank charger usb cable",
+        },
+    ]
+    path_lookup = {
+        "wikimedia:a_orig": img_a,
+        "wikimedia:a_reupload_crop": img_a_crop,
+        "wikimedia:b_distinct": img_b,
+    }
+
+    def _dl(cand, dest, stem):
+        out = dest / f"{stem}_{cand['asset_id'].split(':')[-1]}.jpg"
+        shutil.copy2(path_lookup[cand["asset_id"]], out)
+        return out
+
+    scenes = [
+        {"kind": "cover", "heading": "Power Bank Guide", "scene_keywords": ["portable power bank charger"]},
+        {"kind": "tip", "heading": "USB-C Fast Output", "scene_keywords": ["power bank usb charger"]},
+    ]
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "true", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ), patch("apps.media_pipeline.stock_media._search_wikimedia_commons_photos", return_value=cands), \
+         patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_dl):
+        res = resolve_scene_visuals(
+            scenes=scenes,
+            category="gadget_buying_guides",
+            topic_key="power_bank_selection_basics",
+            prefer_video=False,
+            dest_dir=tmp_path / "dedupe_out",
+            download=True,
+        )
+
+    assert [s["asset_id"] for s in res["scenes"]] == ["wikimedia:a_orig", "wikimedia:b_distinct"]
+    assert res["provider_diagnostics"]["wikimedia_commons"]["rejected_visual_duplicate"] >= 1
+
+    # Quality validator must also reject forced near-duplicate slides (e.g. Slides 2 & 4)
+    slide_jpg = tmp_path / "dummy_slide.jpg"
+    slide_jpg.write_bytes(b"\x00" * 25000)
+    slide_results = [
+        {"path": str(slide_jpg), "format": "jpeg", "width": 1080, "height": 1350, "bytes": 25000, "slide_index": i, "layout": f"magazine_l{i % 3}", "has_photo": True, "headline": "Check PD output specs", "headline_word_count": 4, "supporting_font_size": 40}
+        for i in range(1, 5)
+    ]
+    forced_dup_meta = {
+        "counts": {"total": 4, "stock": 4, "workspace": 0, "illustration": 0},
+        "attributions": [
+            {"scene_index": 1, "asset_id": "wikimedia:1", "commercial_use_allowed": True, "relevance_score": 0.9, "subject_matched": True, "phash": h_b["phash"], "center_phash": h_b["center_phash"]},
+            {"scene_index": 2, "asset_id": "wikimedia:2", "commercial_use_allowed": True, "relevance_score": 0.9, "subject_matched": True, "phash": h_a["phash"], "center_phash": h_a["center_phash"]},
+            {"scene_index": 3, "asset_id": "wikimedia:3", "commercial_use_allowed": True, "relevance_score": 0.9, "subject_matched": True, "phash": "00ff00ff00ff00ff", "center_phash": "00ff00ff00ff00ff"},
+            {"scene_index": 4, "asset_id": "wikimedia:4", "commercial_use_allowed": True, "relevance_score": 0.9, "subject_matched": True, "phash": h_ac["phash"], "center_phash": h_ac["center_phash"]},
+        ],
+    }
+    with patch("apps.media_pipeline.quality_validator.analyze_full_bleed_image", return_value={"ok": True, "has_borders": False, "is_blank": False, "error": ""}):
+        q_dup = validate_rendered_carousel_quality(
+            slide_results,
+            language="en",
+            visual_meta=forced_dup_meta,
+            raqm_enabled=True,
+            combined_text="Power bank buying guide",
+            require_full_bleed=True,
+        )
+    assert q_dup["passed"] is False
+    assert any("slides 2 and 4" in e.lower() for e in q_dup["errors"])
+
+
+def test_magazine_headline_rewrite_supporting_size_and_unclipped_render(tmp_path: Path):
+    # Verbose cover title condenses cleanly without chopping "Travel" or ending on a dangling preposition
+    rewritten = rewrite_magazine_headline("How to Pick a Reliable Power Bank for Travel", max_words=8)
+    assert len(rewritten.split()) <= 8
+    assert "Travel" in rewritten
+    assert rewritten.split()[-1].lower() not in {"for", "to", "with", "of", "the"}
+
+    fitted_body = fit_magazine_supporting_text(
+        "Check USB-C PD wattage, safe battery cells, and BIS certification before buying a daily travel charger.",
+        max_words=16,
+    )
+    assert fitted_body.endswith((".", "!", "?"))
+
+    photo = _make_textured_photo(tmp_path / "bg.jpg", palette="blue_gold", size=(1200, 1500))
+    layouts = [
+        ("magazine_cover_bleed", {"kind": "cover", "layout": "magazine_cover_bleed", "heading": "How to Pick a Reliable Power Bank for Travel", "body": fitted_body}),
+        ("magazine_bottom_editorial", {"kind": "tip", "layout": "magazine_bottom_editorial", "heading": "Check PD wattage before buying", "body": "20W USB-C output charges phones rapidly without overheating."}),
+        ("magazine_side_accent", {"kind": "tip", "layout": "magazine_side_accent", "heading": "Look for BIS safety mark", "body": "Certified cells protect devices from voltage spikes and swelling."}),
+        ("magazine_cta_bleed", {"kind": "cta", "layout": "magazine_cta_bleed", "heading": "Save this charger checklist", "body": "Follow @ismaa_products24l7 for honest daily buying guides."}),
+    ]
+    rendered_slides = []
+    for idx, (_lname, sl) in enumerate(layouts, start=1):
+        out_jpg = tmp_path / f"slide_{idx:02d}.jpg"
+        res = render_editorial_slide_v2(
+            slide=sl,
+            output_path=out_jpg,
+            category="gadget_buying_guides",
+            photo_path=photo,
+            slide_index=idx,
+            total_slides=len(layouts),
+        )
+        rendered_slides.append(res)
+        assert res["width"] == 1080 and res["height"] == 1350
+        assert res["headline_truncated"] is False
+        assert res["text_clipped"] is False
+        assert res["supporting_font_size"] >= 36
+        assert analyze_full_bleed_image(out_jpg)["ok"] is True
+
+    # Quality validator must block any slide reporting truncation or broken ellipsis
+    bad_slides = [{**rendered_slides[0], "headline_truncated": True}, *rendered_slides[1:]]
+    q_bad = validate_rendered_carousel_quality(
+        bad_slides,
+        language="en",
+        visual_meta={
+            "counts": {"total": 4, "stock": 4, "workspace": 0, "illustration": 0},
+            "attributions": [
+                {"scene_index": i, "asset_id": f"wikimedia:u{i}", "commercial_use_allowed": True, "relevance_score": 0.9, "subject_matched": True}
+                for i in range(1, 5)
+            ],
+        },
+        raqm_enabled=True,
+        combined_text="Power bank buying guide",
+        require_full_bleed=True,
+    )
+    assert q_bad["passed"] is False
+    assert any("clipped or truncated" in e.lower() for e in q_bad["errors"])
+
+
+def test_reel_validator_rejects_off_topic_duplicate_and_silent_audio(tmp_path: Path):
+    fake_mp4 = tmp_path / "reel.mp4"
+    fake_mp4.write_bytes(b"mp4")
+    with patch("apps.media_pipeline.quality_validator.probe_video_streams", return_value={
+        "ok": True, "width": 1080, "height": 1920, "video_codec": "h264", "pix_fmt": "yuv420p",
+        "sar": "1:1", "sar_ratio": 1.0, "fps": 30.0, "duration_seconds": 21.0,
+        "audio_codec": "aac", "has_audio": True,
+    }), patch("apps.media_pipeline.quality_validator.analyze_audio_loudness", return_value={
+        "ok": False, "is_silent": True, "mean_volume_db": -90.0, "max_volume_db": -80.0, "error": "Silent track",
+    }), patch("apps.media_pipeline.quality_validator.detect_static_frames", return_value={
+        "ok": True, "samples": 20, "static_frames": 0, "static_ratio": 0.0, "avg_motion": 1.2, "error": "",
+    }), patch("apps.media_pipeline.quality_validator.detect_borders_and_blank_frames", return_value={
+        "ok": True, "has_borders": False, "is_blank": False, "error": "",
+    }):
+        q = validate_rendered_reel_quality(
+            fake_mp4,
+            language="en",
+            visual_meta={
+                "counts": {"total": 2, "stock": 2, "workspace": 0, "illustration": 0},
+                "attributions": [
+                    {"scene_index": 1, "asset_id": "wikimedia:r1", "commercial_use_allowed": True, "license": "CC0", "relevance_score": 0.9, "subject_matched": True, "phash": "aaaaaaaaaaaaaaaa", "center_phash": "aaaaaaaaaaaaaaaa"},
+                    {"scene_index": 2, "asset_id": "wikimedia:r2", "commercial_use_allowed": True, "license": "CC0", "relevance_score": 0.9, "subject_matched": False, "phash": "aaaaaaaaaaaaaaab", "center_phash": "aaaaaaaaaaaaaaab"},
+                ],
+            },
+            raqm_enabled=True,
+            script_text="Power bank fast charging guide.",
+            require_audible_audio=True,
+            require_full_bleed=True,
+            layout_variety_count=2,
+        )
+    assert q["passed"] is False
+    assert any("silent" in e.lower() for e in q["errors"])
+    assert any("off-topic" in e.lower() for e in q["errors"])
+    assert any("visually duplicate" in e.lower() for e in q["errors"])
+
 
 
 

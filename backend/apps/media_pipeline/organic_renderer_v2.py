@@ -28,9 +28,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageStat
 
-from apps.automation.organic_planner import DESIGN_STYLES
+from apps.automation.organic_planner import (
+    DESIGN_STYLES,
+    fit_magazine_supporting_text,
+    rewrite_magazine_headline,
+)
 from .image_renderer import (
     _draw_centered_mixed_text,
     _draw_mixed_text,
@@ -90,20 +94,13 @@ def _resolve_style(style_id: str | None) -> dict[str, str]:
 
 
 def clamp_headline_words(text: str, *, max_words: int = MAX_HEADLINE_WORDS) -> str:
-    """Keep magazine headlines punchy (5-8 words max) without breaking Unicode clusters."""
-    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
-    if len(words) <= max_words:
-        return " ".join(words)
-    return " ".join(words[:max_words]).rstrip(",.;:-—")
+    """Condense magazine headlines intelligently (5-8 words) without cutting words mid-phrase."""
+    return rewrite_magazine_headline(text, max_words=max_words)
 
 
 def clamp_supporting_words(text: str, *, max_words: int = MAX_SUPPORTING_WORDS) -> str:
-    """Keep supporting copy crisp and minimal over full-bleed photography."""
-    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
-    if len(words) <= max_words:
-        return " ".join(words)
-    clipped = " ".join(words[:max_words]).rstrip(",.;:-—")
-    return clipped if clipped.endswith((".", "!", "?")) else f"{clipped}."
+    """Condense supporting copy cleanly at complete sentence/clause boundaries."""
+    return fit_magazine_supporting_text(text, max_words=max_words)
 
 
 def detect_focal_point(img: Image.Image) -> tuple[float, float]:
@@ -213,6 +210,27 @@ def _focal_cover_crop_resize(
     }
 
 
+def _measure_zone_luminance(img: Image.Image, zone: str) -> float:
+    """Measure average & highlight luminance (0..255) in the intended text placement zone."""
+    w, h = img.size
+    gray = img.convert("L")
+    if zone == "top":
+        box = (0, 0, w, int(h * 0.42))
+    elif zone == "center":
+        box = (int(w * 0.10), int(h * 0.28), int(w * 0.90), int(h * 0.72))
+    elif zone in ("left", "left_top"):
+        top_y = 0 if zone == "left_top" else int(h * 0.50)
+        bot_y = int(h * 0.45) if zone == "left_top" else h
+        box = (0, top_y, int(w * 0.72), bot_y)
+    else:
+        box = (0, int(h * 0.54), w, h)
+    region = gray.crop(box)
+    stat = ImageStat.Stat(region)
+    mean_l = float(stat.mean[0]) if stat.mean else 110.0
+    std_l = float(stat.stddev[0]) if stat.stddev else 30.0
+    return round(min(255.0, mean_l + std_l * 0.35), 2)
+
+
 def _apply_directional_scrim(
     base: Image.Image,
     *,
@@ -221,8 +239,14 @@ def _apply_directional_scrim(
     bottom_alpha: int = 215,
     color_rgb: tuple[int, int, int] = (6, 10, 18),
 ) -> Image.Image:
-    """Apply subtle dark gradient scrim behind typography while keeping the photo's subject clear."""
+    """Apply adaptive subtle dark gradient scrim behind typography while keeping the photo's subject clear."""
     w, h = base.size
+    zone_lum = _measure_zone_luminance(base, zone)
+    # Boost scrim opacity automatically over bright highlights so white text stays crisp (>= 4.5:1 feel)
+    lum_boost = int(max(0.0, min(42.0, (zone_lum - 110.0) * 0.38)))
+    eff_top = min(244, top_alpha + lum_boost)
+    eff_bottom = min(246, bottom_alpha + lum_boost)
+
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
     steps = 135
@@ -230,34 +254,30 @@ def _apply_directional_scrim(
 
     for i in range(steps):
         t = i / max(1, steps - 1)
-        if zone == "top":
-            # Stronger darkening in upper third, clear subject below
-            if t < 0.50:
-                a = int(top_alpha * ((1.0 - t / 0.50) ** 1.1))
+        if zone in ("top", "left_top"):
+            if t < 0.52:
+                a = int(eff_top * ((1.0 - t / 0.52) ** 1.05))
             elif t > 0.80:
                 a = int(95 * ((t - 0.80) / 0.20))
             else:
                 a = 0
         elif zone == "center":
-            # Soft vignette + gentle middle band for CTA typography
-            dist = abs(t - 0.56)
-            mid_a = int(175 * max(0.0, 1.0 - dist / 0.34) ** 1.35)
-            edge_a = int(90 * max(0.0, (0.16 - min(t, 1.0 - t)) / 0.16))
+            dist = abs(t - 0.54)
+            mid_a = int(min(244, 182 + lum_boost) * max(0.0, 1.0 - dist / 0.36) ** 1.25)
+            edge_a = int(95 * max(0.0, (0.16 - min(t, 1.0 - t)) / 0.16))
             a = max(mid_a, edge_a)
         elif zone == "left":
-            # Vertical scrim handled below; keep subtle top/bottom vignette
             if t < 0.22:
                 a = int(95 * (1.0 - t / 0.22))
-            elif t > 0.58:
-                a = int(bottom_alpha * ((t - 0.58) / 0.42) ** 1.2)
+            elif t > 0.52:
+                a = int(eff_bottom * ((t - 0.52) / 0.48) ** 1.15)
             else:
                 a = 0
         else:
-            # Default bottom: crisp clear upper/center photo, smooth dark fade behind lower headline
             if t < 0.18:
-                a = int(85 * (1.0 - t / 0.18))
-            elif t > 0.48:
-                a = int(bottom_alpha * ((t - 0.48) / 0.52) ** 1.2)
+                a = int(90 * (1.0 - t / 0.18))
+            elif t > 0.46:
+                a = int(eff_bottom * ((t - 0.46) / 0.54) ** 1.15)
             else:
                 a = 0
         if a > 0:
@@ -266,13 +286,13 @@ def _apply_directional_scrim(
                 fill=(*color_rgb, max(0, min(255, a))),
             )
 
-    if zone == "left":
+    if zone in ("left", "left_top"):
         h_steps = 80
         bw = w / h_steps
         for j in range(h_steps):
             tx = j / max(1, h_steps - 1)
             if tx < 0.68:
-                ax = int(155 * ((1.0 - tx / 0.68) ** 1.35))
+                ax = int(min(200, 155 + lum_boost // 2) * ((1.0 - tx / 0.68) ** 1.35))
                 od.rectangle(
                     [(int(j * bw), 0), (int((j + 1) * bw) + 1, h)],
                     fill=(*color_rgb, max(0, min(255, ax))),
@@ -290,29 +310,55 @@ def _wrap_text_tracked(
     max_lines: int = 3,
     label: str = "text",
 ) -> tuple[list[str], list[str]]:
-    """Wrap mixed EN/TA text and emit clipping warnings when copy overflows max_lines."""
+    """Wrap mixed EN/TA text preserving every word (flags overflow warning without silently dropping words)."""
     words = (text or "").strip().split()
     if not words:
         return [], []
     lines: list[str] = []
     warnings: list[str] = []
     cur = words[0]
-    overflowed = False
     for word in words[1:]:
         trial = f"{cur} {word}"
         if _measure_mixed_width(draw, trial, latin_font, tamil_font) <= max_width:
             cur = trial
         else:
             lines.append(cur)
-            if len(lines) >= max_lines:
-                overflowed = True
-                break
             cur = word
-    if len(lines) < max_lines:
-        lines.append(cur)
-    if overflowed:
-        warnings.append(f"Possible text clipping on {label} (exceeded {max_lines} lines).")
-    return lines[:max_lines], warnings
+    lines.append(cur)
+    if len(lines) > max_lines:
+        warnings.append(f"Possible text clipping on {label} (exceeded {max_lines} lines: rendered {len(lines)}).")
+    return lines, warnings
+
+
+def _fit_text_block(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    *,
+    max_width: float,
+    start_size: int,
+    min_size: int,
+    bold: bool,
+    max_lines: int,
+    label: str,
+) -> tuple[list[str], Any, Any, int, list[str]]:
+    """Adapt font size downward so 100% of words render cleanly within max_lines (never chops words)."""
+    clean = (text or "").strip()
+    if not clean:
+        lat_f, ta_f = _load_font_pair(None, start_size, bold=bold)
+        return [], lat_f, ta_f, start_size, []
+
+    chosen: tuple[list[str], Any, Any, int, list[str]] | None = None
+    sz = start_size
+    while sz >= min_size:
+        lat_f, ta_f = _load_font_pair(None, sz, bold=bold)
+        lines, warns = _wrap_text_tracked(draw, clean, max_width, lat_f, ta_f, max_lines=max_lines, label=label)
+        chosen = (lines, lat_f, ta_f, sz, warns)
+        if not warns:
+            return chosen
+        sz -= 4
+
+    assert chosen is not None
+    return chosen
 
 
 def _draw_shadowed_mixed_text(
@@ -501,120 +547,148 @@ def render_editorial_slide_v2(
     elif layout == "magazine_cta_bleed":
         text_zone = "center"
     elif layout == "magazine_side_accent":
-        text_zone = "left"
+        text_zone = "left_top" if focal_y > 0.62 else "left"
 
-    scrim_top = 185 if (reused_for_cta or layout == "magazine_cta_bleed") else 175
-    scrim_bottom = 225 if (reused_for_cta or layout == "magazine_cta_bleed") else 215
+    scrim_top = 195 if (reused_for_cta or layout == "magazine_cta_bleed") else 185
+    scrim_bottom = 230 if (reused_for_cta or layout == "magazine_cta_bleed") else 218
     img = _apply_directional_scrim(img, zone=text_zone, top_alpha=scrim_top, bottom_alpha=scrim_bottom)
     draw = ImageDraw.Draw(img)
 
     margin_x = 64
     max_text_w = w - margin_x * 2
     accent = style["accent"]
-    kicker_lat, kicker_ta = _load_font_pair(None, 23, bold=True)
-    body_lat, body_ta = _load_font_pair(None, 32, bold=False)
+    kicker_lat, kicker_ta = _load_font_pair(None, 24, bold=True)
+
+    tip_num = max(1, slide_index - 1) if slide_index > 1 else 1
+    headline_size = 76
+    body_size = 40
+    headline_overflow_warns: list[str] = []
+    body_overflow_warns: list[str] = []
 
     if layout == "magazine_cover_bleed":
-        h_lat, h_ta = _load_font_pair(None, 80, bold=True)
-        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="cover_headline")
-        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="cover_sub")
-        warnings.extend(w1 + w2)
+        h_lines, h_lat, h_ta, headline_size, headline_overflow_warns = _fit_text_block(
+            draw, heading, max_width=max_text_w, start_size=78, min_size=56, bold=True, max_lines=3, label="cover_headline",
+        )
+        b_lines, body_lat, body_ta, body_size, body_overflow_warns = _fit_text_block(
+            draw, body, max_width=max_text_w, start_size=40, min_size=34, bold=False, max_lines=3, label="cover_sub",
+        )
+        warnings.extend(headline_overflow_warns + body_overflow_warns)
 
-        block_h = 40 + len(h_lines) * 90 + (18 + len(b_lines) * 42 if b_lines else 0)
-        start_y = 132 if text_zone == "top" else (h - 118 - block_h)
-        _draw_shadowed_mixed_text(img, (margin_x, start_y), kicker, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
-        y = start_y + 42
+        h_lead = int(round(headline_size * 1.15))
+        b_lead = int(round(body_size * 1.28))
+        block_h = 40 + len(h_lines) * h_lead + (16 + len(b_lines) * b_lead if b_lines else 0)
+        start_y = 128 if text_zone == "top" else max(128, h - 116 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), kicker, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=135)
+        y = start_y + 40
         for ln in h_lines:
-            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
-            y += 90
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=150)
+            y += h_lead
         if b_lines:
             y += 14
             for ln in b_lines:
-                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
-                y += 42
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F8FAFC", latin_font=body_lat, tamil_font=body_ta, alpha=242, shadow_alpha=140)
+                y += b_lead
 
     elif layout == "magazine_cta_bleed":
-        h_lat, h_ta = _load_font_pair(None, 72, bold=True)
-        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w - 40, h_lat, h_ta, max_lines=2, label="cta_headline")
-        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w - 60, body_lat, body_ta, max_lines=2, label="cta_body")
-        warnings.extend(w1 + w2)
-        total_h = 40 + len(h_lines) * 82 + 24 + len(b_lines) * 44 + 62
-        y = (h - total_h) // 2 + 40
-        _draw_shadowed_mixed_text(img, (w / 2, y), "SAVE & FOLLOW", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, centered=True, shadow_alpha=130)
+        h_lines, h_lat, h_ta, headline_size, headline_overflow_warns = _fit_text_block(
+            draw, heading, max_width=max_text_w - 40, start_size=72, min_size=52, bold=True, max_lines=3, label="cta_headline",
+        )
+        b_lines, body_lat, body_ta, body_size, body_overflow_warns = _fit_text_block(
+            draw, body, max_width=max_text_w - 48, start_size=40, min_size=34, bold=False, max_lines=3, label="cta_body",
+        )
+        warnings.extend(headline_overflow_warns + body_overflow_warns)
+        h_lead = int(round(headline_size * 1.15))
+        b_lead = int(round(body_size * 1.28))
+        total_h = 44 + len(h_lines) * h_lead + 28 + len(b_lines) * b_lead
+        y = max(160, (h - total_h) // 2 + 20)
+        _draw_shadowed_mixed_text(img, (w / 2, y), "SAVE & FOLLOW", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, centered=True, shadow_alpha=135)
         y += 44
         for ln in h_lines:
-            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, centered=True, shadow_alpha=145)
-            y += 82
-        # Delicate accent hairline (no box)
+            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, centered=True, shadow_alpha=150)
+            y += h_lead
         hair = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(hair).line([(w // 2 - 48, y + 10), (w // 2 + 48, y + 10)], fill=(*_hex_to_rgb(accent), 220), width=4)
+        ImageDraw.Draw(hair).line([(w // 2 - 48, y + 8), (w // 2 + 48, y + 8)], fill=(*_hex_to_rgb(accent), 225), width=4)
         img.paste(Image.alpha_composite(img.convert("RGBA"), hair).convert("RGB"))
-        y += 30
+        y += 28
         for ln in b_lines:
-            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=235, centered=True, shadow_alpha=130)
-            y += 44
+            _draw_shadowed_mixed_text(img, (w / 2, y), ln, fill="#F8FAFC", latin_font=body_lat, tamil_font=body_ta, alpha=244, centered=True, shadow_alpha=140)
+            y += b_lead
 
     elif layout == "magazine_side_accent":
-        h_lat, h_ta = _load_font_pair(None, 64, bold=True)
-        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w - 40, h_lat, h_ta, max_lines=3, label="accent_headline")
-        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w - 40, body_lat, body_ta, max_lines=2, label="accent_body")
-        warnings.extend(w1 + w2)
-        block_h = 38 + len(h_lines) * 76 + (14 + len(b_lines) * 42 if b_lines else 0)
-        start_y = h - 122 - block_h
-        # Single thin vertical hairline accent (not a box/card)
+        h_lines, h_lat, h_ta, headline_size, headline_overflow_warns = _fit_text_block(
+            draw, heading, max_width=max_text_w - 40, start_size=64, min_size=48, bold=True, max_lines=3, label="accent_headline",
+        )
+        b_lines, body_lat, body_ta, body_size, body_overflow_warns = _fit_text_block(
+            draw, body, max_width=max_text_w - 40, start_size=40, min_size=34, bold=False, max_lines=3, label="accent_body",
+        )
+        warnings.extend(headline_overflow_warns + body_overflow_warns)
+        h_lead = int(round(headline_size * 1.18))
+        b_lead = int(round(body_size * 1.28))
+        block_h = 38 + len(h_lines) * h_lead + (14 + len(b_lines) * b_lead if b_lines else 0)
+        start_y = 128 if text_zone == "left_top" else max(128, h - 118 - block_h)
         bar = Image.new("RGBA", img.size, (0, 0, 0, 0))
         ImageDraw.Draw(bar).rectangle([(margin_x, start_y + 4), (margin_x + 6, start_y + block_h - 6)], fill=(*_hex_to_rgb(accent), 235))
         img.paste(Image.alpha_composite(img.convert("RGBA"), bar).convert("RGB"))
 
         tx = margin_x + 28
-        eyebrow = f"{max(1, slide_index - 1):02d}  {kicker[:18]}"
-        _draw_shadowed_mixed_text(img, (tx, start_y), eyebrow, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        eyebrow = f"{tip_num:02d}  {kicker[:18]}"
+        _draw_shadowed_mixed_text(img, (tx, start_y), eyebrow, fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=135)
         y = start_y + 38
         for ln in h_lines:
-            _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=140)
-            y += 76
+            _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=150)
+            y += h_lead
         if b_lines:
             y += 12
             for ln in b_lines:
-                _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=125)
-                y += 42
+                _draw_shadowed_mixed_text(img, (tx, y), ln, fill="#F8FAFC", latin_font=body_lat, tamil_font=body_ta, alpha=242, shadow_alpha=135)
+                y += b_lead
 
     elif layout == "magazine_upper_editorial":
-        h_lat, h_ta = _load_font_pair(None, 66, bold=True)
-        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="upper_headline")
-        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="upper_body")
-        warnings.extend(w1 + w2)
-        block_h = 38 + len(h_lines) * 78 + (14 + len(b_lines) * 42 if b_lines else 0)
-        start_y = 126 if text_zone == "top" else (h - 120 - block_h)
-        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"INSIGHT {max(1, slide_index - 1):02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        h_lines, h_lat, h_ta, headline_size, headline_overflow_warns = _fit_text_block(
+            draw, heading, max_width=max_text_w, start_size=66, min_size=50, bold=True, max_lines=3, label="upper_headline",
+        )
+        b_lines, body_lat, body_ta, body_size, body_overflow_warns = _fit_text_block(
+            draw, body, max_width=max_text_w, start_size=40, min_size=34, bold=False, max_lines=3, label="upper_body",
+        )
+        warnings.extend(headline_overflow_warns + body_overflow_warns)
+        h_lead = int(round(headline_size * 1.18))
+        b_lead = int(round(body_size * 1.28))
+        block_h = 38 + len(h_lines) * h_lead + (14 + len(b_lines) * b_lead if b_lines else 0)
+        start_y = 126 if text_zone == "top" else max(126, h - 118 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"INSIGHT {tip_num:02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=135)
         y = start_y + 40
         for ln in h_lines:
-            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
-            y += 78
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=150)
+            y += h_lead
         if b_lines:
             y += 12
             for ln in b_lines:
-                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
-                y += 42
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F8FAFC", latin_font=body_lat, tamil_font=body_ta, alpha=242, shadow_alpha=135)
+                y += b_lead
 
     else:
         # magazine_bottom_editorial
-        h_lat, h_ta = _load_font_pair(None, 68, bold=True)
-        h_lines, w1 = _wrap_text_tracked(draw, heading, max_text_w, h_lat, h_ta, max_lines=3, label="edit_headline")
-        b_lines, w2 = _wrap_text_tracked(draw, body, max_text_w, body_lat, body_ta, max_lines=2, label="edit_body")
-        warnings.extend(w1 + w2)
-        block_h = 40 + len(h_lines) * 80 + (14 + len(b_lines) * 42 if b_lines else 0)
-        start_y = 126 if text_zone == "top" else (h - 120 - block_h)
-        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"TIP {max(1, slide_index - 1):02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=130)
+        h_lines, h_lat, h_ta, headline_size, headline_overflow_warns = _fit_text_block(
+            draw, heading, max_width=max_text_w, start_size=68, min_size=50, bold=True, max_lines=3, label="edit_headline",
+        )
+        b_lines, body_lat, body_ta, body_size, body_overflow_warns = _fit_text_block(
+            draw, body, max_width=max_text_w, start_size=40, min_size=34, bold=False, max_lines=3, label="edit_body",
+        )
+        warnings.extend(headline_overflow_warns + body_overflow_warns)
+        h_lead = int(round(headline_size * 1.18))
+        b_lead = int(round(body_size * 1.28))
+        block_h = 40 + len(h_lines) * h_lead + (14 + len(b_lines) * b_lead if b_lines else 0)
+        start_y = 126 if text_zone == "top" else max(126, h - 118 - block_h)
+        _draw_shadowed_mixed_text(img, (margin_x, start_y), f"TIP {tip_num:02d}", fill=accent, latin_font=kicker_lat, tamil_font=kicker_ta, shadow_alpha=135)
         y = start_y + 40
         for ln in h_lines:
-            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=145)
-            y += 80
+            _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#FFFFFF", latin_font=h_lat, tamil_font=h_ta, shadow_alpha=150)
+            y += h_lead
         if b_lines:
             y += 12
             for ln in b_lines:
-                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F1F5F9", latin_font=body_lat, tamil_font=body_ta, alpha=230, shadow_alpha=130)
-                y += 42
+                _draw_shadowed_mixed_text(img, (margin_x, y), ln, fill="#F8FAFC", latin_font=body_lat, tamil_font=body_ta, alpha=242, shadow_alpha=135)
+                y += b_lead
 
     _draw_transparent_watermark_and_chrome(
         img,
@@ -628,16 +702,24 @@ def render_editorial_slide_v2(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     img.convert("RGB").save(str(out), format="JPEG", quality=93, optimize=True)
+    text_clipped = bool(headline_overflow_warns or body_overflow_warns)
     return {
         "path": str(out),
         "format": "jpeg",
         "width": w,
         "height": h,
+        "slide_index": slide_index,
+        "total_slides": total_slides,
         "layout": layout,
         "style_id": style["id"],
         "has_photo": True,
         "headline": heading,
+        "supporting_text": body,
         "headline_word_count": len(heading.split()),
+        "headline_font_size": headline_size,
+        "supporting_font_size": body_size,
+        "headline_truncated": bool(headline_overflow_warns),
+        "text_clipped": text_clipped,
         "text_zone": text_zone,
         "crop_meta": crop_meta,
         "reused_for_cta": reused_for_cta,
@@ -652,6 +734,7 @@ def render_organic_carousel_v2(
     output_dir: str | Path,
     category: str = "smartphone_tips",
     topic_key: str = "general",
+    topic_title: str = "",
     language: str = "en",
     style_id: str | None = None,
     brand_name: str = "ISMAA",
@@ -669,6 +752,7 @@ def render_organic_carousel_v2(
             scenes=slides,
             category=category,
             topic_key=topic_key,
+            topic_title=topic_title or (str(slides[0].get("heading") or "") if slides else ""),
             prefer_video=False,
             dest_dir=Path(mdir),
             workspace_authorized_assets=workspace_authorized_assets,
@@ -732,6 +816,7 @@ def render_organic_carousel_v2(
     return {
         "slides": results,
         "visuals": {
+            "subject": visuals.get("subject", ""),
             "counts": visuals["counts"],
             "attributions": visuals["attributions"],
             "scene_selections": visuals.get("scene_selections") or [],
@@ -957,6 +1042,7 @@ def render_organic_reel_v2(
     output_path: str | Path,
     category: str = "smartphone_tips",
     topic_key: str = "general",
+    topic_title: str = "",
     language: str = "en",
     style_id: str | None = None,
     brand_name: str = "ISMAA",
@@ -995,6 +1081,7 @@ def render_organic_reel_v2(
             scenes=clean_slides,
             category=category,
             topic_key=topic_key,
+            topic_title=topic_title or hook_text or (str(clean_slides[0].get("heading") or "") if clean_slides else ""),
             prefer_video=True,
             dest_dir=tmp / "stock",
             workspace_authorized_assets=workspace_authorized_assets,
@@ -1158,6 +1245,7 @@ def render_organic_reel_v2(
             "max_volume_db": mix_info["max_volume_db"],
         },
         "visuals": {
+            "subject": visuals.get("subject", ""),
             "counts": visuals["counts"],
             "attributions": visuals["attributions"],
             "scene_selections": visuals.get("scene_selections") or [],

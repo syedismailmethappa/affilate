@@ -53,6 +53,43 @@ def _parse_ratio(raw: str | None) -> float | None:
     return None
 
 
+def _hex_hamming(h1: str, h2: str) -> int:
+    if not h1 or not h2 or len(h1) != len(h2):
+        return 64
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
+def _find_visual_hash_duplicates(attributions: list[dict[str, Any]]) -> list[tuple[int, int, int]]:
+    """Detect visually duplicate or cropped-copy photographs among non-CTA attributions via dHash."""
+    indexed: list[tuple[int, str, str]] = []
+    for a in attributions:
+        aid = str(a.get("asset_id") or "")
+        if not aid or aid.startswith("illustration:") or a.get("reused_for_cta"):
+            continue
+        ph = str(a.get("phash") or "").strip()
+        if not ph:
+            continue
+        ch = str(a.get("center_phash") or ph).strip()
+        sidx = int(a.get("scene_index") or (len(indexed) + 1))
+        indexed.append((sidx, ph, ch))
+
+    dups: list[tuple[int, int, int]] = []
+    for i in range(len(indexed)):
+        si, pi, ci = indexed[i]
+        for j in range(i + 1, len(indexed)):
+            sj, pj, cj = indexed[j]
+            d_full = _hex_hamming(pi, pj)
+            d_center = _hex_hamming(ci, cj)
+            d_cross = min(_hex_hamming(pi, cj), _hex_hamming(ci, pj))
+            best = min(d_full, d_center, d_cross)
+            if d_full <= 10 or min(d_center, d_cross) <= 8:
+                dups.append((si, sj, best))
+    return dups
+
+
 def probe_video_streams(video_path: str | Path) -> dict[str, Any]:
     path = Path(video_path)
     if not path.exists() or path.stat().st_size == 0:
@@ -414,6 +451,10 @@ def validate_rendered_reel_quality(
             if not att.get("license"):
                 warnings.append(f"Visual {att.get('asset_id')} missing license metadata.")
                 breakdown["visuals"] -= 2
+            aid = str(att.get("asset_id") or "")
+            if not aid.startswith("illustration:") and att.get("subject_matched") is False:
+                errors.append(f"Off-topic visual rejected for scene {att.get('scene_index')} ({aid} misses topic subject).")
+                breakdown["visuals"] -= 10
             rel = att.get("relevance_score")
             if rel is not None and float(rel) < MIN_RELEVANCE_SCORE:
                 errors.append(f"Unrelated visual rejected ({att.get('asset_id')}, relevance={float(rel):.2f}).")
@@ -442,6 +483,9 @@ def validate_rendered_reel_quality(
         if len(non_cta_ids) != len(set(non_cta_ids)):
             errors.append("Repeated stock footage detected within the same Reel.")
             breakdown["visuals"] -= 8
+        for si, sj, dist in _find_visual_hash_duplicates(attributions):
+            errors.append(f"Visually duplicate/cropped footage detected across Reel scenes {si} and {sj} (dhash_dist={dist}).")
+            breakdown["visuals"] -= 10
         for ca in cta_reused:
             if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):
                 errors.append(f"CTA visual reuse rejected: license does not permit modification ({ca.get('asset_id')}).")
@@ -550,11 +594,25 @@ def validate_rendered_carousel_quality(
                 errors.append(f"Slide {idx}: {fb.get('error')}")
                 breakdown["visuals"] -= 12
 
-        # Magazine headline brevity (5-8 words max)
-        hl_words = int(sr.get("headline_word_count") or len(str(sr.get("headline") or "").split()))
+        # Sequential slide numbering check when slide_index is recorded
+        if sr.get("slide_index") is not None and int(sr["slide_index"]) != idx:
+            errors.append(f"Slide {idx} has mismatched slide numbering ({sr.get('slide_index')}).")
+            breakdown["typography"] -= 5
+
+        # Magazine headline brevity, anti-truncation, and readable supporting text
+        hl_text = str(sr.get("headline") or "").strip()
+        hl_words = int(sr.get("headline_word_count") or len(hl_text.split()))
+        if sr.get("headline_truncated") or sr.get("text_clipped") or hl_text.endswith(("...", "\u2026")):
+            errors.append(f"Slide {idx} headline or supporting copy is clipped or truncated.")
+            breakdown["typography"] -= 10
         if hl_words > 8:
             warnings.append(f"Slide {idx} headline exceeds 8 words ({hl_words} words).")
             breakdown["typography"] -= 3
+
+        sup_sz = sr.get("supporting_font_size")
+        if sup_sz is not None and int(sup_sz) < 34:
+            warnings.append(f"Slide {idx} supporting text font size is below 34px ({sup_sz}px).")
+            breakdown["typography"] -= 4
 
         if sr.get("clipping_warnings"):
             warnings.extend([f"slide_{idx}: {w}" for w in sr["clipping_warnings"][:2]])
@@ -585,6 +643,10 @@ def validate_rendered_carousel_quality(
         if not att.get("commercial_use_allowed"):
             errors.append(f"Slide visual {att.get('asset_id')} lacks commercial rights.")
             breakdown["visuals"] -= 10
+        aid = str(att.get("asset_id") or "")
+        if not aid.startswith("illustration:") and att.get("subject_matched") is False:
+            errors.append(f"Off-topic slide photograph rejected on slide {att.get('scene_index')} ({aid} misses topic subject).")
+            breakdown["visuals"] -= 12
         rel = att.get("relevance_score")
         if rel is not None and float(rel) < MIN_RELEVANCE_SCORE:
             errors.append(f"Unrelated slide photograph rejected ({att.get('asset_id')}, relevance={float(rel):.2f}).")
@@ -601,6 +663,9 @@ def validate_rendered_carousel_quality(
     ]
     if len(non_cta_ids) != len(set(non_cta_ids)):
         errors.append("Duplicate photograph used across multiple carousel slides (each slide requires a unique image).")
+        breakdown["visuals"] -= 12
+    for si, sj, dist in _find_visual_hash_duplicates(attributions):
+        errors.append(f"Near-duplicate or cropped photograph detected on carousel slides {si} and {sj} (dhash_dist={dist}).")
         breakdown["visuals"] -= 12
     for ca in cta_reused:
         if ca.get("modification_allowed") is False or not ca.get("commercial_use_allowed"):

@@ -75,188 +75,205 @@ CATEGORY_DEFAULT_STYLES: dict[str, tuple[str, ...]] = {
     "tamil_english_education": ("amber_studio", "warm_magazine", "obsidian_editorial"),
 }
 
-# Scene-specific stock search keywords, diagram types, and comparison pairs per topic
+# Scene-specific stock search keywords, primary subject, diagram types, and comparison pairs per topic
 TOPIC_VISUAL_METADATA: dict[str, dict[str, Any]] = {
     "phone_battery_care_basics": {
+        "primary_subject": "smartphone battery charging",
         "diagram_type": "battery_curve",
         "scene_keywords": [
-            ["smartphone charging cable desk", "modern smartphone battery"],
-            ["smartphone plugged in charging nightstand"],
-            ["overheated phone sunlight desk", "hands holding smartphone warm"],
-            ["adjusting smartphone screen brightness"],
-            ["usb charging adapter clean desk"],
+            ["smartphone charging cable desk", "smartphone battery closeup"],
+            ["smartphone plugged charging cable nightstand"],
+            ["holding smartphone warm sunlight hand"],
+            ["smartphone screen display brightness hand"],
+            ["usb phone charger adapter cable"],
         ],
         "comparison_pair": ("Letting charge hit 0% & hot overnight", "Keeping charge moderate & cool"),
     },
     "phone_storage_cleanup_guide": {
+        "primary_subject": "smartphone screen storage",
         "diagram_type": "storage_bars",
         "scene_keywords": [
-            ["person using smartphone storage desk"],
-            ["smartphone app icons screen closeup"],
-            ["scrolling photos on smartphone"],
-            ["headphones phone streaming music"],
-            ["cloud backup laptop smartphone desk"],
+            ["person using smartphone hand closeup"],
+            ["smartphone apps screen icons closeup"],
+            ["viewing photos smartphone gallery screen"],
+            ["smartphone headphones music streaming"],
+            ["laptop smartphone backup cable desk"],
         ],
         "comparison_pair": ("Deleting priceless photos first", "Clearing cache, duplicates & backing up"),
     },
     "phone_privacy_permissions_check": {
+        "primary_subject": "smartphone privacy security",
         "diagram_type": "checklist_grid",
         "scene_keywords": [
-            ["smartphone security lock screen"],
-            ["person holding phone map street"],
-            ["smartphone camera lens macro"],
-            ["typing password laptop phone desk"],
+            ["smartphone security lock screen closeup"],
+            ["person holding smartphone map screen"],
+            ["smartphone camera lens closeup"],
+            ["smartphone laptop password security screen"],
         ],
         "comparison_pair": ("Leaving 'Always' access on every app", "Limiting location, mic & camera"),
     },
     "earbuds_buying_checklist": {
+        "primary_subject": "wireless earbuds case",
         "diagram_type": "comparison_bars",
         "scene_keywords": [
-            ["wireless earbuds case desk flatlay"],
-            ["person wearing wireless earbuds"],
-            ["making phone call earbuds outdoor"],
-            ["charging earbuds case closeup"],
-            ["minimal electronics box unboxing"],
+            ["wireless earbuds charging case closeup"],
+            ["person wearing wireless earbuds ear"],
+            ["wireless earbuds phone call outdoor"],
+            ["earbuds charging case usb cable"],
+            ["wireless earphones headphones table"],
         ],
         "comparison_pair": ("Buying on looks & hype alone", "Checking fit, call mic & warranty"),
     },
     "power_bank_selection_basics": {
+        "primary_subject": "portable power bank charger",
         "diagram_type": "checklist_grid",
         "scene_keywords": [
-            ["portable power bank charging phone"],
-            ["travel backpack tech gadgets"],
-            ["usb cables ports closeup"],
-            ["smartphone battery travel cafe"],
-            ["organized everyday carry desk"],
+            ["portable power bank charging smartphone"],
+            ["power bank battery charger usb cable"],
+            ["usb power bank ports charging cable"],
+            ["power bank charging smartphone travel"],
+            ["compact power bank phone battery charger"],
         ],
         "comparison_pair": ("Heaviest uncertified pack", "Compact certified match for your bag"),
     },
     "mixer_grinder_care_tips": {
+        "primary_subject": "kitchen blender appliance",
         "diagram_type": "kitchen_flow",
         "scene_keywords": [
             ["kitchen blender appliance counter"],
-            ["pouring ingredients blender jar"],
-            ["clean modern home kitchen counter"],
-            ["drying kitchenware towel clean"],
-            ["wiping kitchen appliance cloth"],
+            ["kitchen blender jar ingredients cooking"],
+            ["modern kitchen counter blender appliance"],
+            ["cleaning kitchen blender jar towel"],
+            ["kitchen appliance countertop home"],
         ],
         "comparison_pair": ("Overfilling jars nonstop", "Leaving headroom & short rests"),
     },
     "small_kitchen_organization": {
+        "primary_subject": "organized kitchen counter jars",
         "diagram_type": "kitchen_flow",
         "scene_keywords": [
-            ["organized minimalist kitchen counter"],
-            ["kitchen shelf glass jars pantry"],
-            ["wall rack kitchen utensils"],
-            ["labeled spice jars kitchen"],
-            ["bright clean evening kitchen"],
+            ["organized kitchen counter jars shelves"],
+            ["kitchen pantry glass storage jars"],
+            ["kitchen utensils shelf rack organized"],
+            ["kitchen spice jars organized shelf"],
+            ["clean modern kitchen countertop home"],
         ],
         "comparison_pair": ("Crowded countertop clutter", "Daily tools only + vertical storage"),
     },
     "avoid_impulse_checkout_mistakes": {
+        "primary_subject": "online shopping smartphone box",
         "diagram_type": "decision_flow",
         "scene_keywords": [
-            ["online shopping smartphone couch"],
-            ["measuring tape desk home room"],
-            ["opening cardboard delivery box"],
-            ["comparing laptop shopping screen"],
-            ["neat unboxing desk cables"],
+            ["online shopping smartphone screen hand"],
+            ["cardboard delivery package parcel home"],
+            ["opening delivery box parcel table"],
+            ["laptop online shopping screen comparison"],
+            ["smartphone shopping cart checkout home"],
         ],
         "comparison_pair": ("Rushing flash countdown banners", "Measuring space & checking returns"),
     },
     "reading_reviews_smartly": {
+        "primary_subject": "reading reviews laptop smartphone",
         "diagram_type": "review_bars",
         "scene_keywords": [
-            ["person reading smartphone reviews cafe"],
-            ["hands typing laptop desk"],
-            ["magnifying glass notebook checklist"],
-            ["happy shopper inspecting item"],
-            ["modern calendar desk planner"],
+            ["person reading smartphone reviews screen"],
+            ["typing product reviews laptop screen"],
+            ["checklist notebook pen research desk"],
+            ["comparing product details smartphone screen"],
+            ["notebook planner desk checklist"],
         ],
         "comparison_pair": ("Trusting one-line hype praise", "Reading detailed recurring flaws"),
     },
     "wait_48_hours_rule": {
+        "primary_subject": "mindful shopping notebook budget",
         "diagram_type": "decision_flow",
         "scene_keywords": [
-            ["minimalist notebook coffee desk"],
-            ["smartphone wishlist shopping home"],
-            ["calm morning coffee window"],
-            ["writing journal thoughts desk"],
-            ["clean organized desk drawer"],
+            ["notebook coffee desk planning"],
+            ["smartphone shopping screen home hand"],
+            ["morning coffee notebook journal desk"],
+            ["writing budget list notebook pen"],
+            ["minimalist planner notebook table"],
         ],
         "comparison_pair": ("Late-night impulse checkout", "48-hour wishlist pause"),
     },
     "cost_per_use_thinking": {
+        "primary_subject": "budget savings notebook coins",
         "diagram_type": "comparison_bars",
         "scene_keywords": [
-            ["budget planning notebook desk"],
-            ["everyday laptop coffee workspace"],
-            ["cleaning maintenance home tools"],
-            ["minimalist durable everyday objects"],
-            ["saving coins jar desk"],
+            ["budget planning notebook calculator desk"],
+            ["savings coins jar glass money"],
+            ["accounting notebook pen financial budget"],
+            ["piggy bank coins savings table"],
+            ["finance budget calculator notebook"],
         ],
         "comparison_pair": ("Cheapest fragile one-time buy", "Dependable tool used daily"),
     },
     "usb_c_cables_not_all_same": {
+        "primary_subject": "usb c cable connector",
         "diagram_type": "usbc_lanes",
         "scene_keywords": [
-            ["usb c cable closeup laptop"],
-            ["plugging usb c connector macro"],
-            ["laptop charging smartphone desk"],
-            ["organized coiled tech cables"],
-            ["minimal tech accessories flatlay"],
+            ["usb c cable connector closeup"],
+            ["plugging usb c cable port closeup"],
+            ["usb cable charging smartphone laptop"],
+            ["coiled usb charging cables closeup"],
+            ["usb c charger adapter cable"],
         ],
         "comparison_pair": ("Assuming every plug performs alike", "Matching cable rating & labeling"),
     },
     "wifi_router_placement_fact": {
+        "primary_subject": "wifi router wireless antenna",
         "diagram_type": "wifi_waves",
         "scene_keywords": [
-            ["wifi router modern living room"],
-            ["bookshelf high router home"],
-            ["modern home interior concrete wall"],
-            ["bright apartment center room"],
-            ["laptop working smoothly living room"],
+            ["wifi router wireless home table"],
+            ["wireless wifi router shelf indoor"],
+            ["wifi router ethernet cables closeup"],
+            ["laptop wifi signal living room"],
+            ["modern wireless router antennas"],
         ],
         "comparison_pair": ("Hidden inside a closed cabinet", "Elevated, central & open airflow"),
     },
     "three_step_product_selection": {
+        "primary_subject": "checklist notebook comparison laptop",
         "diagram_type": "decision_flow",
         "scene_keywords": [
-            ["checklist notebook workspace desk"],
-            ["writing notes pen paper desk"],
-            ["comparing notebooks laptop table"],
-            ["organized electronics care box"],
+            ["checklist notebook pen workspace desk"],
+            ["writing checklist notes pen paper"],
+            ["comparing options laptop notebook table"],
+            ["organized notebook electronics checklist"],
         ],
         "comparison_pair": ("Endless browsing without a plan", "3-step need, must-have & support check"),
     },
     "warranty_terms_selection_guide": {
+        "primary_subject": "electronics warranty receipt repair",
         "diagram_type": "checklist_grid",
         "scene_keywords": [
-            ["electronics warranty document desk"],
-            ["repair technician workspace"],
-            ["home appliance modern living room"],
-            ["smartphone water droplet caution"],
-            ["scanning receipt smartphone desk"],
+            ["warranty document receipt smartphone desk"],
+            ["electronics technician repair workbench"],
+            ["kitchen home appliance warranty kitchen"],
+            ["smartphone receipt invoice camera scan"],
+            ["printed invoice paper pen desk"],
         ],
         "comparison_pair": ("Throwing away bills & skipping terms", "Checking service type & digital invoice"),
     },
     "bilingual_ip_rating_explained": {
+        "primary_subject": "waterproof smartphone water droplets",
         "diagram_type": "ip_matrix",
         "scene_keywords": [
-            ["smartphone water droplets closeup"],
-            ["dust particles light macro tech"],
-            ["rain splash umbrella phone"],
-            ["wiping smartphone dry towel"],
+            ["smartphone water droplets screen closeup"],
+            ["water splash waterproof phone closeup"],
+            ["rain water droplets smartphone outdoor"],
+            ["drying wet smartphone clean cloth"],
         ],
         "comparison_pair": ("Assuming splash = underwater safe", "Checking both dust & water digits"),
     },
     "bilingual_fast_charging_myth": {
+        "primary_subject": "fast charging smartphone adapter",
         "diagram_type": "battery_curve",
         "scene_keywords": [
-            ["fast charging smartphone desk"],
-            ["power adapter outlet wall clean"],
-            ["inspecting charging cable hands"],
-            ["nightstand open airflow phone"],
+            ["fast charging smartphone usb cable"],
+            ["wall power adapter usb charger plug"],
+            ["smartphone charging cable hands closeup"],
+            ["smartphone charging nightstand table"],
         ],
         "comparison_pair": ("Charging buried under a pillow", "Certified adapter & open airflow"),
     },
@@ -268,13 +285,93 @@ CAROUSEL_CONTENT_LAYOUTS: tuple[str, ...] = (
     "magazine_side_accent",
 )
 
+_WEAK_ENDING_WORDS = {
+    "a", "an", "the", "and", "or", "but", "for", "to", "of", "in", "on", "at",
+    "by", "with", "from", "without", "before", "after", "into", "is", "are", "your",
+}
+
+
+def rewrite_magazine_headline(text: str, *, max_words: int = 8) -> str:
+    """Condense long headlines cleanly without truncating words or ending mid-phrase."""
+    cleaned = re.sub(r"\s+", " ", (text or "").replace("\n", " ")).strip()
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+
+    # Step 1: Trim verbose tutorial openers while preserving full topic meaning
+    candidate = cleaned
+    for pat in (
+        r"^(?:how\s+to\s+)",
+        r"^(?:simple\s+ways\s+to\s+)",
+        r"^(?:easy\s+ways\s+to\s+)",
+        r"^(?:simple\s+daily\s+habits\s+(?:that|to)\s+)",
+        r"^(?:what\s+to\s+check\s+before\s+)",
+        r"^(?:why\s+you\s+should\s+)",
+    ):
+        updated = re.sub(pat, "", candidate, flags=re.IGNORECASE).strip()
+        if updated and updated != candidate:
+            # Capitalize first ASCII letter if lowered
+            candidate = updated[0].upper() + updated[1:] if len(updated) > 1 else updated.upper()
+            if len(candidate.split()) <= max_words:
+                return candidate
+
+    # Step 2: Strip conversational parentheticals or subtitle suffixes after punctuation
+    no_paren = re.sub(r"\s*\([^)]*\)\s*", " ", candidate).strip()
+    no_paren = re.sub(r"\s+", " ", no_paren)
+    if 3 <= len(no_paren.split()) <= max_words:
+        return no_paren
+    candidate = no_paren or candidate
+
+    # Step 3: Trim weak filler words if just 1-2 words over
+    fillers = {"that", "really", "actually", "very", "just", "always", "worth", "checking", "today"}
+    c_words = candidate.split()
+    if len(c_words) > max_words:
+        filtered = [w for w in c_words if w.lower().strip(",.;:!?") not in fillers]
+        if 3 <= len(filtered) <= max_words:
+            return " ".join(filtered)
+
+    # Step 4: Prefer clean clause boundary (colon, dash, comma) rather than slicing mid-sentence
+    for sep in (":", "—", "–", ","):
+        if sep in candidate:
+            head = candidate.split(sep, 1)[0].strip()
+            if 3 <= len(head.split()) <= max_words:
+                return head
+
+    # Final fallback: step back from dangling prepositions/articles rather than leaving broken phrasing
+    trimmed = c_words[:max_words]
+    while len(trimmed) > 3 and trimmed[-1].lower().strip(",.;:!?") in _WEAK_ENDING_WORDS:
+        trimmed.pop()
+    return " ".join(trimmed).rstrip(",.;:-—")
+
+
+def fit_magazine_supporting_text(text: str, *, max_words: int = 18) -> str:
+    """Keep supporting text complete and readable without awkward mid-word clipping."""
+    cleaned = re.sub(r"\s+", " ", (text or "").replace("\n", " ")).strip()
+    if not cleaned:
+        return ""
+    words = cleaned.split()
+    if len(words) <= max_words:
+        return cleaned
+    # Prefer the first complete sentence if it fits within budget
+    for sep in (". ", "! ", "? ", " — ", " – "):
+        if sep in cleaned:
+            first = cleaned.split(sep, 1)[0].strip()
+            if 4 <= len(first.split()) <= max_words:
+                return first if first.endswith((".", "!", "?")) else f"{first}."
+    trimmed = words[:max_words]
+    while len(trimmed) > 4 and trimmed[-1].lower().strip(",.;:!?") in _WEAK_ENDING_WORDS:
+        trimmed.pop()
+    out = " ".join(trimmed).rstrip(",.;:-—")
+    return out if out.endswith((".", "!", "?")) else f"{out}."
+
 
 def _shorten_magazine_text(text: str, *, max_words: int = 8) -> str:
-    """Keep magazine headlines punchy (5-8 words max) without breaking Unicode clusters."""
-    words = [w for w in (text or "").replace("\n", " ").split() if w.strip()]
-    if len(words) <= max_words:
-        return " ".join(words)
-    return " ".join(words[:max_words]).rstrip(",.;:-—")
+    """Backwards-compatible wrapper that rewrites headlines or sentences cleanly without truncation."""
+    if max_words <= 10:
+        return rewrite_magazine_headline(text, max_words=max_words)
+    return fit_magazine_supporting_text(text, max_words=max_words)
 
 # Original educational topic catalog — strictly fact-safe, zero invented prices/discounts/specs.
 ORGANIC_TOPIC_LIBRARY: tuple[dict[str, Any], ...] = (
@@ -732,13 +829,14 @@ def build_organic_post_draft(
             for i, (h, b) in enumerate(chosen["slides_en"])
         ]
 
-    # Attach scene-specific keywords, strictly full-bleed magazine layouts, short 5-8 word headlines, and voiceover lines
+    # Attach scene-specific keywords anchored to the main topic subject, full-bleed layouts & clean headlines
+    primary_subject = str(vis_meta.get("primary_subject") or "").strip()
     enriched_tips: list[dict[str, Any]] = []
     for idx, s in enumerate(raw_slides):
         kw = scene_kw_list[min(idx + 1, len(scene_kw_list) - 1)] if scene_kw_list else [chosen["category"].replace("_", " ")]
         layout = CAROUSEL_CONTENT_LAYOUTS[(idx + variation_index) % len(CAROUSEL_CONTENT_LAYOUTS)]
-        short_heading = _shorten_magazine_text(str(s.get("heading") or ""), max_words=8)
-        short_body = _shorten_magazine_text(str(s.get("body") or ""), max_words=16)
+        short_heading = rewrite_magazine_headline(str(s.get("heading") or ""), max_words=8)
+        short_body = fit_magazine_supporting_text(str(s.get("body") or ""), max_words=18)
         voice_line = f"{s['heading']}. {s['body']}".strip()
         enriched_tips.append({
             "kind": "tip",
@@ -750,35 +848,39 @@ def build_organic_post_draft(
             "comparison_avoid": comp_pair[0],
             "comparison_do": comp_pair[1],
             "scene_keywords": list(kw),
+            "primary_subject": primary_subject,
             "voiceover_text": voice_line,
             "design_style": design_style_id,
         })
 
     cover_kws = scene_kw_list[0] if scene_kw_list else [chosen["category"].replace("_", " ")]
     cta_kws = scene_kw_list[-1] if scene_kw_list else [chosen["category"].replace("_", " ")]
+    cover_headline_src = chosen["title_ta"] if lang == "ta" else chosen["title"]
 
     if fmt == "image":
         slides = enriched_tips[:3]
     else:
         cover_slide = {
             "kind": "cover",
-            "heading": _shorten_magazine_text(display_title, max_words=8),
-            "body": _shorten_magazine_text(hook, max_words=14),
+            "heading": rewrite_magazine_headline(cover_headline_src, max_words=8),
+            "body": fit_magazine_supporting_text(hook, max_words=16),
             "subtitle_ta": chosen["title_ta"] if lang != "ta" else "",
             "layout": "magazine_cover_bleed",
             "diagram_type": diagram_type,
             "scene_keywords": list(cover_kws),
+            "primary_subject": primary_subject,
             "voiceover_text": f"{hook} {display_title}.",
             "design_style": design_style_id,
         }
         cta_slide = {
             "kind": "cta",
             "heading": f"Follow {clean_brand}",
-            "body": _shorten_magazine_text(cta, max_words=14),
+            "body": fit_magazine_supporting_text(cta, max_words=16),
             "subtitle_ta": f"@{clean_handle}",
             "layout": "magazine_cta_bleed",
             "diagram_type": diagram_type,
             "scene_keywords": list(cta_kws),
+            "primary_subject": primary_subject,
             "voiceover_text": cta,
             "design_style": design_style_id,
         }
