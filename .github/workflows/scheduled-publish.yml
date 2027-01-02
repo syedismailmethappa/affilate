@@ -5,6 +5,13 @@ on:
     - cron: "*/30 * * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: affiliatepilot-scheduled-publish-tick
+  cancel-in-progress: false
+
 jobs:
   tick:
     runs-on: ubuntu-24.04

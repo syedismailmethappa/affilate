@@ -893,6 +893,16 @@ def build_scene_search_queries(
                 "tech_facts": ["usb cable laptop", "wifi router home", "smartphone hardware closeup"],
                 "product_selection_guides": ["checklist notebook workspace", "notebook pen checklist", "laptop comparison desk"],
                 "tamil_english_education": ["smartphone charging cable", "study desk notebook", "smartphone learning desk"],
+                "electronics_basics": ["usb c charger adapter", "surge protector power strip", "electronics workbench desk"],
+                "audio_accessories": ["wireless earbuds case", "over ear headphones desk", "bluetooth speaker tabletop"],
+                "mobile_camera_tips": ["smartphone camera lens closeup", "mobile photography tripod", "outdoor daylight portrait"],
+                "digital_safety": ["smartphone lock screen security", "laptop keyboard privacy", "two factor mobile security"],
+                "appliance_maintenance": ["clean kitchen mixer grinder", "descaling electric kettle", "air conditioner filter cleaning"],
+                "productivity_tools": ["clean minimal laptop desk", "tablet stylus notes", "ergonomic keyboard workspace"],
+                "everyday_shortcuts": ["person typing smartphone", "mobile screen gestures", "organized workspace tools"],
+                "myth_vs_fact": ["battery charger adapter closeup", "magnifying glass notebook", "comparing two gadgets desk"],
+                "smart_home_basics": ["smart plug wall outlet", "home wifi router desk", "smart bulb warm lamp"],
+                "student_tech_guides": ["student laptop study desk", "headphones notebook backpack", "library tablet study"],
             }
             for fallback in base_map.get(category, base_map["smartphone_tips"]):
                 _add(fallback, anchor_subject=bool(subject_phrase))
@@ -1138,15 +1148,134 @@ def _host_from_url(url: str) -> str:
         return ""
 
 
+def _db_ready() -> bool:
+    try:
+        from django.conf import settings as dj_settings
+
+        return bool(getattr(dj_settings, "configured", False))
+    except Exception:
+        return False
+
+
+def _db_get_cooldown_seconds_left(provider: str, host: str = "") -> float:
+    if not _db_ready():
+        return 0.0
+    try:
+        from django.utils import timezone as dj_tz
+        from apps.automation.models import ProviderRateLimitState
+
+        row = ProviderRateLimitState.objects.filter(provider=provider, host=(host or "")).first()
+        if row and row.cooldown_expires_at:
+            now = dj_tz.now()
+            if row.cooldown_expires_at > now:
+                return max(0.0, (row.cooldown_expires_at - now).total_seconds())
+    except Exception:
+        return 0.0
+    return 0.0
+
+
+def _db_record_rate_limit(
+    provider: str,
+    *,
+    host: str = "",
+    status: int | None = None,
+    retry_after_raw: str = "",
+    cooldown_seconds: float = 0.0,
+    error_note: str = "",
+) -> None:
+    if not _db_ready():
+        return
+    try:
+        from datetime import timedelta as td
+        from django.utils import timezone as dj_tz
+        from apps.automation.models import ProviderRateLimitState
+
+        now = dj_tz.now()
+        clean_host = (host or "").strip().lower()[:160]
+        obj, created = ProviderRateLimitState.objects.get_or_create(
+            provider=provider[:48],
+            host=clean_host,
+            defaults={
+                "last_request_at": now,
+                "last_http_status": status,
+                "retry_after_raw": (retry_after_raw or "")[:80],
+            },
+        )
+        obj.last_request_at = now
+        if status is not None:
+            obj.last_http_status = int(status)
+        if retry_after_raw:
+            obj.retry_after_raw = str(retry_after_raw)[:80]
+        if cooldown_seconds > 0:
+            exp = now + td(seconds=float(cooldown_seconds))
+            if not obj.cooldown_expires_at or exp > obj.cooldown_expires_at:
+                obj.cooldown_expires_at = exp
+            # Small jitter so resumed workers don't stampede simultaneously
+            obj.next_eligible_at = exp + td(seconds=round(random.uniform(2.0, 9.0), 2))
+            obj.consecutive_failures = int(obj.consecutive_failures or 0) + 1
+        elif status and status == 200:
+            obj.consecutive_failures = 0
+            obj.cooldown_expires_at = None
+            obj.next_eligible_at = None
+        if error_note:
+            diag = dict(obj.diagnostics or {})
+            diag["last_note"] = str(error_note)[:200]
+            diag["updated_at"] = now.isoformat()
+            obj.diagnostics = diag
+        obj.save()
+    except Exception:
+        pass
+
+
+def get_earliest_provider_retry_at(providers: list[str] | None = None) -> datetime | None:
+    """Return the earliest future next_eligible_at across cooling-down providers/hosts."""
+    if not _db_ready():
+        return None
+    try:
+        from django.utils import timezone as dj_tz
+        from apps.automation.models import ProviderRateLimitState
+
+        now = dj_tz.now()
+        qs = ProviderRateLimitState.objects.filter(cooldown_expires_at__gt=now)
+        if providers:
+            qs = qs.filter(provider__in=providers)
+        row = qs.order_by("cooldown_expires_at").first()
+        if row:
+            return row.next_eligible_at or row.cooldown_expires_at
+    except Exception:
+        return None
+    return None
+
+
 def _is_provider_cooling_down(provider: str) -> bool:
     with _STATE_LOCK:
         until = _COOLDOWN_UNTIL.get(provider, 0.0)
-        return time.monotonic() < until
+        if time.monotonic() < until:
+            return True
+    db_left = _db_get_cooldown_seconds_left(provider, "")
+    if db_left > 0:
+        with _STATE_LOCK:
+            _COOLDOWN_UNTIL[provider] = max(_COOLDOWN_UNTIL.get(provider, 0.0), time.monotonic() + db_left)
+        return True
+    return False
 
 
-def _mark_provider_cooldown(provider: str, seconds: float = PROVIDER_COOLDOWN_SECONDS) -> None:
+def _mark_provider_cooldown(
+    provider: str,
+    seconds: float = PROVIDER_COOLDOWN_SECONDS,
+    *,
+    status: int | None = 429,
+    retry_after_raw: str = "",
+) -> None:
     with _STATE_LOCK:
         _COOLDOWN_UNTIL[provider] = max(_COOLDOWN_UNTIL.get(provider, 0.0), time.monotonic() + seconds)
+    _db_record_rate_limit(
+        provider,
+        host="",
+        status=status,
+        retry_after_raw=retry_after_raw,
+        cooldown_seconds=seconds,
+    )
 
 
 def _is_host_cooling_down(host: str) -> bool:
@@ -1155,15 +1284,38 @@ def _is_host_cooling_down(host: str) -> bool:
         return False
     with _STATE_LOCK:
         until = _HOST_COOLDOWN_UNTIL.get(h, 0.0)
-        return time.monotonic() < until
+        if time.monotonic() < until:
+            return True
+    prov = "wikimedia_commons" if "wikimedia.org" in h else ("openverse" if "openverse" in h else "http_host")
+    db_left = _db_get_cooldown_seconds_left(prov, h)
+    if db_left > 0:
+        with _STATE_LOCK:
+            _HOST_COOLDOWN_UNTIL[h] = max(_HOST_COOLDOWN_UNTIL.get(h, 0.0), time.monotonic() + db_left)
+        return True
+    return False
 
 
-def _mark_host_cooldown(host: str, seconds: float = HOST_COOLDOWN_SECONDS) -> None:
+def _mark_host_cooldown(
+    host: str,
+    seconds: float = HOST_COOLDOWN_SECONDS,
+    *,
+    provider: str | None = None,
+    status: int | None = 429,
+    retry_after_raw: str = "",
+) -> None:
     h = (host or "").strip().lower()
     if not h:
         return
     with _STATE_LOCK:
         _HOST_COOLDOWN_UNTIL[h] = max(_HOST_COOLDOWN_UNTIL.get(h, 0.0), time.monotonic() + seconds)
+    prov = provider or ("wikimedia_commons" if "wikimedia.org" in h else ("openverse" if "openverse" in h else "http_host"))
+    _db_record_rate_limit(
+        prov,
+        host=h,
+        status=status,
+        retry_after_raw=retry_after_raw,
+        cooldown_seconds=seconds,
+    )
 
 
 def _respect_rate_limit(provider: str) -> None:
@@ -1198,6 +1350,145 @@ def _respect_host_rate_limit(host: str) -> None:
         _HOST_LAST_REQUEST_TS[h] = next_slot
     if wait > 0:
         time.sleep(min(wait, 3.0))
+
+
+def fetch_authorized_library_assets(
+    *,
+    workspace_id: str | None = None,
+    category: str = "",
+    media_kind: str | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Load permanent commercially reusable assets from AuthorizedMediaAsset (Cloudinary prioritized)."""
+    if not _db_ready():
+        return []
+    try:
+        from django.db.models import Q
+        from django.utils import timezone as dj_tz
+        from apps.automation.models import AuthorizedMediaAsset
+
+        now = dj_tz.now()
+        qs = AuthorizedMediaAsset.objects.filter(
+            is_active=True,
+            commercial_use_allowed=True,
+        ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+        if workspace_id:
+            qs = qs.filter(Q(workspace_id=workspace_id) | Q(workspace__isnull=True))
+        if media_kind in ("image", "video"):
+            qs = qs.filter(media_kind=media_kind)
+
+        rows = list(qs.order_by("use_count", "-last_used_at", "-created_at")[:limit])
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            best_url = str(row.cloudinary_url or row.source_url or "").strip()
+            if not best_url.startswith("https://"):
+                continue
+            out.append({
+                "id": row.asset_key,
+                "asset_id": row.asset_key,
+                "library_id": str(row.id),
+                "kind": row.media_kind or "image",
+                "url": best_url,
+                "source_url": row.source_url,
+                "source_page_url": row.source_page_url or row.source_url,
+                "cloudinary_url": row.cloudinary_url,
+                "width": row.width or 1080,
+                "height": row.height or (1920 if row.media_kind == "video" else 1350),
+                "duration_seconds": row.duration_seconds,
+                "title": row.title,
+                "keywords": list(row.subject_tags or []),
+                "tags": list(row.subject_tags or []),
+                "phash": row.phash,
+                "center_phash": row.center_phash,
+                "source": "workspace_authorized",
+                "original_provider": row.provider,
+                "license": row.license_name or "Workspace Authorized Media",
+                "license_url": row.license_url,
+                "creator": row.creator,
+                "attribution": row.attribution or f"{row.title} ({row.license_name})",
+                "commercial_use_allowed": True,
+                "modification_allowed": bool(row.modification_allowed),
+                "category_match": bool(category and row.category == category),
+            })
+        # Prioritize Cloudinary-cached assets and exact category matches while keeping freshness
+        out.sort(
+            key=lambda a: (
+                1 if a.get("cloudinary_url") else 0,
+                1 if a.get("category_match") else 0,
+            ),
+            reverse=True,
+        )
+        return out
+    except Exception:
+        return []
+
+
+def save_verified_authorized_asset(
+    *,
+    workspace_id: str | None,
+    asset: dict[str, Any],
+    category: str = "",
+    subject_tags: list[str] | None = None,
+    post_id: str | None = None,
+) -> None:
+    """Persist metadata of a downloaded, quality-verified licensed visual into AuthorizedMediaAsset."""
+    if not _db_ready():
+        return
+    if not asset or not asset.get("commercial_use_allowed") or not _asset_allows_download_cache(asset):
+        return
+    src_url = str(asset.get("url") or "").strip()
+    asset_key = str(asset.get("asset_id") or "").strip()[:180]
+    if not src_url.startswith("https://") or not asset_key or asset_key.startswith("illustration:"):
+        return
+    try:
+        from django.utils import timezone as dj_tz
+        from apps.automation.models import AuthorizedMediaAsset
+
+        now = dj_tz.now()
+        tags = list(dict.fromkeys([str(t).strip()[:48] for t in (subject_tags or []) if str(t).strip()]))[:16]
+        if not tags and asset.get("query"):
+            tags = [w for w in _tokenize_keywords(str(asset["query"]))][:12]
+
+        defaults = {
+            "workspace_id": workspace_id,
+            "provider": str(asset.get("original_provider") or asset.get("source") or "openverse")[:48],
+            "media_kind": str(asset.get("kind") or "image")[:16],
+            "source_url": src_url[:1000],
+            "source_page_url": str(asset.get("source_page_url") or "")[:1000],
+            "creator": str(asset.get("creator") or "")[:160],
+            "license_name": str(asset.get("license") or "")[:160],
+            "license_url": str(asset.get("license_url") or "")[:500],
+            "attribution": str(asset.get("attribution") or "")[:320],
+            "commercial_use_allowed": True,
+            "modification_allowed": bool(asset.get("modification_allowed", True)),
+            "width": asset.get("width") or None,
+            "height": asset.get("height") or None,
+            "phash": str(asset.get("phash") or "")[:32],
+            "center_phash": str(asset.get("center_phash") or "")[:32],
+            "title": str(asset.get("title_text") or asset.get("subject_phrase") or "")[:200],
+            "subject_tags": tags,
+            "category": str(category or "")[:48],
+            "is_active": True,
+        }
+        if "cloudinary.com" in src_url.lower():
+            defaults["cloudinary_url"] = src_url[:1000]
+
+        obj, created = AuthorizedMediaAsset.objects.get_or_create(asset_key=asset_key, defaults=defaults)
+        obj.use_count = int(obj.use_count or 0) + 1
+        obj.last_used_at = now
+        if tags:
+            merged_tags = list(dict.fromkeys(list(obj.subject_tags or []) + tags))[:20]
+            obj.subject_tags = merged_tags
+        if asset.get("phash") and not obj.phash:
+            obj.phash = str(asset["phash"])[:32]
+            obj.center_phash = str(asset.get("center_phash") or obj.phash)[:32]
+        if post_id:
+            hist = list(obj.usage_history or [])
+            hist.append({"post_id": str(post_id), "used_at": now.isoformat(), "category": category})
+            obj.usage_history = hist[-25:]
+        obj.save()
+    except Exception:
+        pass
 
 
 def _asset_allows_download_cache(asset: dict[str, Any]) -> bool:
@@ -1339,6 +1630,7 @@ def _http_get_json_with_retry(
         if diag is not None:
             diag["last_status"] = status
         if status == 200:
+            _db_record_rate_limit(provider, host="", status=200, cooldown_seconds=0.0)
             try:
                 return resp.json() or {}
             except Exception:
@@ -1347,13 +1639,14 @@ def _http_get_json_with_retry(
                 return None
 
         if status == 429:
-            retry_wait = _parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After", ""))
+            raw_ra = str((getattr(resp, "headers", None) or {}).get("Retry-After", "") or "")
+            retry_wait = _parse_retry_after(raw_ra)
             if attempt < MAX_RETRIES_PER_REQUEST and retry_wait <= MAX_RETRY_AFTER_SECONDS:
                 wait = _compute_backoff_seconds(attempt, base=0.8, cap=MAX_RETRY_AFTER_SECONDS, retry_after=retry_wait)
                 time.sleep(wait)
                 continue
             cooldown = max(60.0, min(PROVIDER_COOLDOWN_SECONDS, retry_wait or PROVIDER_COOLDOWN_SECONDS))
-            _mark_provider_cooldown(provider, cooldown)
+            _mark_provider_cooldown(provider, cooldown, status=429, retry_after_raw=raw_ra)
             if diag is not None:
                 diag["rate_limited"] = True
                 diag["errors"].append(f"http_429_cooldown_{int(cooldown)}s")
@@ -1361,7 +1654,7 @@ def _http_get_json_with_retry(
             return None
 
         if status in (401, 403):
-            _mark_provider_cooldown(provider, PROVIDER_COOLDOWN_SECONDS)
+            _mark_provider_cooldown(provider, PROVIDER_COOLDOWN_SECONDS, status=status)
             if diag is not None:
                 diag["errors"].append(f"http_{status}")
             logger.warning("stock.%s.auth_or_blocked status=%s", provider, status)
@@ -1993,7 +2286,8 @@ def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: s
                 _DOWNLOAD_EVENT_TLS.last["status"] = status
 
                 if status == 429:
-                    retry_wait = _parse_retry_after((getattr(resp, "headers", None) or {}).get("Retry-After", ""))
+                    raw_ra = str((getattr(resp, "headers", None) or {}).get("Retry-After", "") or "")
+                    retry_wait = _parse_retry_after(raw_ra)
                     if attempt < MAX_DOWNLOAD_ATTEMPTS and retry_wait <= MAX_DOWNLOAD_RETRY_AFTER_SECONDS:
                         wait = _compute_backoff_seconds(
                             attempt,
@@ -2005,13 +2299,13 @@ def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: s
                         time.sleep(wait)
                         continue
                     cooldown = max(60.0, min(600.0, retry_wait or HOST_COOLDOWN_SECONDS))
-                    _mark_host_cooldown(host, cooldown)
+                    _mark_host_cooldown(host, cooldown, status=429, retry_after_raw=raw_ra)
                     _DOWNLOAD_EVENT_TLS.last["cooldown_active"] = True
                     logger.warning("stock.download.host_cooldown host=%s status=429 cooldown=%ss", host, int(cooldown))
                     return None
 
                 if status in (401, 403):
-                    _mark_host_cooldown(host, HOST_COOLDOWN_SECONDS)
+                    _mark_host_cooldown(host, HOST_COOLDOWN_SECONDS, status=status)
                     _DOWNLOAD_EVENT_TLS.last["cooldown_active"] = True
                     logger.warning("stock.download.host_blocked host=%s status=%s", host, status)
                     return None
@@ -2586,6 +2880,14 @@ def resolve_scene_visuals(
                     **{k: v for k, v in meta.items() if k != "local_path"},
                     "url": str(picked["url"]).strip(),
                 })
+            if download and not preserved_from_retry:
+                save_verified_authorized_asset(
+                    workspace_id=workspace_id,
+                    asset={**picked, **meta},
+                    category=category,
+                    subject_tags=list(core_tokens)[:10],
+                    post_id=post_id,
+                )
         elif cta_flag:
             # 5. Closing CTA fallback (LAST RESORT ONLY): reuse a modification-permitted same-topic photo
             reuse_src = _select_cta_reuse_candidate()
@@ -2703,6 +3005,11 @@ def resolve_scene_visuals(
             resolved_scenes.append(meta)
             attributions.append({k: v for k, v in meta.items() if k != "local_path"})
 
+    rate_limited_providers = [
+        pname for pname, pdiag in provider_diagnostics.items()
+        if isinstance(pdiag, dict) and (pdiag.get("rate_limited") or int(pdiag.get("skipped_cooldown") or 0) > 0 or int(pdiag.get("download_429") or 0) > 0)
+    ]
+    earliest_retry = get_earliest_provider_retry_at() if rate_limited_providers else None
     return {
         "subject": subject_phrase,
         "scenes": resolved_scenes,
@@ -2722,5 +3029,8 @@ def resolve_scene_visuals(
         },
         "provider_status": get_stock_provider_status(),
         "provider_diagnostics": provider_diagnostics,
+        "rate_limited": bool(rate_limited_providers),
+        "rate_limited_providers": rate_limited_providers,
+        "next_eligible_at": earliest_retry.isoformat() if earliest_retry else None,
         "errors": errors,
     }

@@ -45,6 +45,7 @@ from .image_renderer import (
     get_resolved_fonts_dir,
 )
 from .organic_audio import (
+    generate_music_only_track,
     mix_narration_with_background_music,
     synthesize_organic_narration,
 )
@@ -742,6 +743,8 @@ def render_organic_carousel_v2(
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     recent_asset_ids: set[str] | None = None,
     saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    workspace_id: str | None = None,
+    post_id: str | None = None,
     require_real_visuals: bool = True,
 ) -> dict[str, Any]:
     """Source unique real photographs and render a 100% full-bleed 1080x1350 editorial Carousel V2."""
@@ -758,6 +761,8 @@ def render_organic_carousel_v2(
             workspace_authorized_assets=workspace_authorized_assets,
             used_asset_ids=recent_asset_ids,
             saved_scene_selections=saved_scene_selections,
+            workspace_id=workspace_id,
+            post_id=post_id,
             download=True,
         )
         missing_slides = [
@@ -778,6 +783,9 @@ def render_organic_carousel_v2(
                 "used_asset_ids": visuals["used_asset_ids"],
                 "provider_status": visuals["provider_status"],
                 "provider_diagnostics": visuals.get("provider_diagnostics") or {},
+                "rate_limited": bool(visuals.get("rate_limited")),
+                "rate_limited_providers": visuals.get("rate_limited_providers") or [],
+                "next_eligible_at": visuals.get("next_eligible_at"),
                 "errors": visuals["errors"],
             }
             raise err
@@ -1052,13 +1060,19 @@ def render_organic_reel_v2(
     workspace_authorized_assets: list[dict[str, Any]] | None = None,
     recent_asset_ids: set[str] | None = None,
     saved_scene_selections: dict[int, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    workspace_id: str | None = None,
+    post_id: str | None = None,
     last_used_track_id: str | None = None,
     voice_name: str | None = None,
+    voice_mode: str = "voiceover",
+    voice_gender: str = "female",
+    voice_speed: float = 1.0,
+    reel_duration_target_seconds: float | None = None,
     tts_provider: str | None = None,
     custom_music_path: str | Path | None = None,
     require_real_visuals: bool = True,
 ) -> dict[str, Any]:
-    """Render a full-screen 1080x1920 H.264/AAC 30fps Reel with gradient scrims, animated text & voiceover."""
+    """Render a full-screen 1080x1920 H.264/AAC 30fps Reel with gradient scrims, animated text & voiceover or music."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("FFmpeg is not installed; Organic Reel V2 rendering requires FFmpeg.")
@@ -1072,6 +1086,7 @@ def render_organic_reel_v2(
 
     full_script, per_scene_lines = _compose_narration_script(clean_slides, hook_text, cta_text)
     raqm_ok = check_raqm_support()
+    resolved_voice_mode = "music_only" if str(voice_mode or "").strip().lower() == "music_only" else "voiceover"
 
     with tempfile.TemporaryDirectory(prefix="organic_reel_v2_") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -1087,6 +1102,8 @@ def render_organic_reel_v2(
             workspace_authorized_assets=workspace_authorized_assets,
             used_asset_ids=recent_asset_ids,
             saved_scene_selections=saved_scene_selections,
+            workspace_id=workspace_id,
+            post_id=post_id,
             download=True,
         )
         missing_scenes = [
@@ -1107,29 +1124,53 @@ def render_organic_reel_v2(
                 "used_asset_ids": visuals["used_asset_ids"],
                 "provider_status": visuals["provider_status"],
                 "provider_diagnostics": visuals.get("provider_diagnostics") or {},
+                "rate_limited": bool(visuals.get("rate_limited")),
+                "rate_limited_providers": visuals.get("rate_limited_providers") or [],
+                "next_eligible_at": visuals.get("next_eligible_at"),
                 "errors": visuals["errors"],
             }
             raise err
 
-        # 2. Natural Tamil/English voiceover + auto-ducked authorized background music
-        tts_info = synthesize_organic_narration(
-            script=full_script,
-            language=language,
-            output_path=tmp / "narration.mp3",
-            voice_name=voice_name,
-            provider=tts_provider,
-        )
-        narr_duration = float(tts_info["duration_seconds"])
-        total_duration = max(15.0, min(30.0, narr_duration + 0.6))
+        # 2. Natural Tamil/English voiceover + auto-ducked BGM, OR instrumental music-only track
+        if resolved_voice_mode == "music_only":
+            target_dur = max(15.0, min(30.0, float(reel_duration_target_seconds or 22.0)))
+            mix_info = generate_music_only_track(
+                output_path=tmp / "mixed_audio.m4a",
+                category=category,
+                duration_seconds=target_dur,
+                last_used_track_id=last_used_track_id,
+                custom_music_path=custom_music_path,
+            )
+            total_duration = target_dur
+            tts_info = {
+                "provider": "music_only",
+                "voice_name": "instrumental",
+                "duration_seconds": total_duration,
+                "mean_volume_db": mix_info.get("mean_volume_db"),
+                "max_volume_db": mix_info.get("max_volume_db"),
+            }
+        else:
+            tts_info = synthesize_organic_narration(
+                script=full_script,
+                language=language,
+                output_path=tmp / "narration.mp3",
+                voice_name=voice_name,
+                voice_gender=voice_gender,
+                voice_speed=voice_speed,
+                provider=tts_provider,
+            )
+            narr_duration = float(tts_info["duration_seconds"])
+            target_floor = float(reel_duration_target_seconds or 15.0)
+            total_duration = max(15.0, min(30.0, max(narr_duration + 0.6, min(28.0, target_floor))))
 
-        mix_info = mix_narration_with_background_music(
-            narration_path=tts_info["output_path"],
-            output_path=tmp / "mixed_audio.m4a",
-            category=category,
-            duration_seconds=total_duration,
-            last_used_track_id=last_used_track_id,
-            custom_music_path=custom_music_path,
-        )
+            mix_info = mix_narration_with_background_music(
+                narration_path=tts_info["output_path"],
+                output_path=tmp / "mixed_audio.m4a",
+                category=category,
+                duration_seconds=total_duration,
+                last_used_track_id=last_used_track_id,
+                custom_music_path=custom_music_path,
+            )
 
         # 3. Synced per-scene durations (brisk 2-5s cuts)
         weights = [max(4, len(ln)) for ln in per_scene_lines]

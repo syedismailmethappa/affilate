@@ -3972,4 +3972,241 @@ def handle_telegram_v4_command(
             ),
         }
 
+    # --- V7 Platform Operations & Health Commands ---
+    if cmd in ("/start", "/help"):
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "reply": (
+                "AffiliatePilot AI V7 Commands\n"
+                "Health & Quotas: /health | /quotas | /status | /recent\n"
+                "Organic V3: /organic | /today | /generate [carousel|reel|image] [en|ta] | /queue | /categories | /slots | /analytics | /retry <id> | /regenerate <id> | /cancel <id>\n"
+                "Controls (Admin+): /pause | /resume | /dryrun_on | /dryrun_off | /autopilot_on | /autopilot_off | /notifications_on | /notifications_off\n"
+                "Products: /pending | /addproduct <url> | /approve <id> confirm | /reject <id>"
+            ),
+        }
+
+    if cmd == "/health":
+        from apps.automation.health_v7 import get_workspace_health_report
+
+        rep = get_workspace_health_report(workspace)
+        c = rep["counts"]
+        degraded = [
+            f"- {s['name']} ({s['status']})"
+            for s in rep["subsystems"]
+            if s["status"] in ("error", "degraded", "paused")
+        ][:6]
+        extra = ("\nAttention:\n" + "\n".join(degraded)) if degraded else "\nAll subsystems operational."
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "health": rep,
+            "reply": (
+                f"V7 Health: {rep['overall_status'].upper()} ({c['healthy']}/{c['total']} healthy)\n"
+                f"Degraded: {c['degraded']} | Paused: {c['paused']} | Unconfigured: {c['unconfigured']} | Error: {c['error']}"
+                + extra
+            ),
+        }
+
+    if cmd == "/quotas":
+        from apps.automation.free_tier import get_free_tier_usage_summary
+
+        ft = get_free_tier_usage_summary(workspace)
+        q = ft["quotas"]
+        gha = q["github_actions"]
+        cld = q["cloudinary"]
+        gem = q["gemini_free_tier"]
+        neon = q["neon_database"]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "free_tier": ft,
+            "reply": (
+                f"Free-Tier Quotas (Budget ₹{ft['policy']['monthly_paid_api_budget_inr']})\n"
+                f"GitHub Actions: {gha['used']}/{gha['limit']} min ({gha['usage_pct']}%)\n"
+                f"Cloudinary: {cld['storage_mb']} MB, {cld['monthly_uploads']}/{cld['monthly_uploads_limit']} uploads ({cld['usage_pct']}%)\n"
+                f"Gemini Today: {gem['used']}/{gem['limit']} req ({gem['usage_pct']}%)\n"
+                f"Neon DB: {neon['storage_mb'] if neon['storage_mb'] is not None else 'N/A'} MB\n"
+                f"Generation Paused: {'YES' if ft['generation_paused'] else 'NO'}"
+            ),
+        }
+
+    if cmd == "/organic":
+        from apps.automation.organic_service import get_organic_status_summary
+
+        org = get_organic_status_summary(workspace)
+        oc = org["config"]
+        prefs = oc.get("preferences") or {}
+        ocnt = org["counts"]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "organic": org,
+            "reply": (
+                f"Organic V3 Status: {'ON' if oc['enabled'] else 'OFF'} ({oc['effective_mode']})\n"
+                f"Handle: @{oc['instagram_handle']} | Categories: {len(prefs.get('enabled_categories') or [])}/18\n"
+                f"Voice: {prefs.get('voice_mode', 'voiceover')} ({prefs.get('voice_gender', 'female')}, {prefs.get('voice_speed', 1.0)}x) | Reel: {prefs.get('reel_duration_target_seconds', 22)}s\n"
+                f"Counts — Today: {ocnt['today']} | Preview: {ocnt['preview']} | Ready: {ocnt['ready']} | Published: {ocnt['published']} | Failed: {ocnt['failed']}"
+            ),
+        }
+
+    if cmd == "/slots":
+        from apps.automation.models import PublishingSlot
+
+        slots = list(PublishingSlot.objects.filter(workspace=workspace).order_by("time_ist"))
+        if not slots:
+            return {"handled": True, "ok": True, "command": cmd, "reply": "No publishing slots configured."}
+        lines = [
+            f"- {s.time_ist.strftime('%H:%M')} IST | {'ON' if s.is_enabled else 'OFF'} | {s.label or 'Slot'} | {s.default_language.upper()}"
+            for s in slots
+        ]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "count": len(slots),
+            "reply": "Publishing Slots (IST):\n" + "\n".join(lines),
+        }
+
+    if cmd == "/categories":
+        from apps.automation.models import OrganicContentConfig
+        from apps.automation.organic_planner import ORGANIC_CATEGORIES
+        from apps.automation.organic_service import normalize_organic_preferences
+
+        cfg = OrganicContentConfig.objects.filter(workspace=workspace).first()
+        prefs = normalize_organic_preferences(getattr(cfg, "preferences", None) if cfg else None)
+        enabled_set = set(prefs.get("enabled_categories") or [])
+        lines = [
+            f"- [{'x' if c['id'] in enabled_set else ' '}] {c['label']} ({c['id']})"
+            for c in ORGANIC_CATEGORIES
+        ]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "count": len(ORGANIC_CATEGORIES),
+            "reply": f"Organic V3 Categories ({len(enabled_set)}/{len(ORGANIC_CATEGORIES)} enabled):\n" + "\n".join(lines),
+        }
+
+    if cmd == "/recent":
+        from apps.automation.models import AutomationJob, OrganicContentPost
+
+        jobs = list(AutomationJob.objects.filter(workspace=workspace).order_by("-updated_at")[:4])
+        posts = list(OrganicContentPost.objects.filter(workspace=workspace).order_by("-updated_at")[:4])
+        j_lines = [f"- Job {str(j.id)[:8]} | {j.job_type} | {j.status}" for j in jobs] or ["- No recent jobs"]
+        p_lines = [f"- Post {str(p.id)[:8]} | {p.content_format} ({p.language}) | {p.status}" for p in posts] or ["- No recent posts"]
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "reply": "Recent Automation Activity:\n" + "\n".join(j_lines) + "\n\nRecent Organic Posts:\n" + "\n".join(p_lines),
+        }
+
+    if cmd in ("/pause", "/resume"):
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        paused = cmd == "/pause"
+        workspace.automation_paused = paused
+        if paused:
+            workspace.save(update_fields=["automation_paused", "updated_at"])
+        else:
+            workspace.save(update_fields=["automation_paused", "updated_at"])
+        try:
+            from apps.automation.models import OrganicContentConfig
+
+            OrganicContentConfig.objects.filter(workspace=workspace).update(
+                enabled=not paused,
+                **({"live_publishing_enabled": False} if paused else {}),
+            )
+        except Exception:
+            pass
+        return {
+            "handled": True,
+            "ok": True,
+            "command": cmd,
+            "automation_paused": paused,
+            "reply": (
+                "Workspace automation & organic autopilot PAUSED safely (live publishing disabled)."
+                if paused
+                else "Workspace automation & organic autopilot RESUMED (existing DRY_RUN safeguards preserved)."
+            ),
+        }
+
+    if cmd in ("/dryrun_on", "/dryrun_off"):
+        if not _has_min_role(role, WorkspaceMember.Role.ADMIN):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: owner or admin required."}
+        from apps.automation.models import OrganicContentConfig
+        from apps.automation.organic_service import LIVE_CONFIRM_PHRASE, configure_organic_mode
+
+        if cmd == "/dryrun_on":
+            res = configure_organic_mode(
+                workspace,
+                {"live_publishing_enabled": False},
+                actor_user=actor_user,
+                actor_role=str(role),
+            )
+            return {
+                "handled": True,
+                "ok": bool(res.get("ok")),
+                "command": cmd,
+                "reply": "DRY_RUN safety enforced (live publishing disabled).",
+            }
+        # /dryrun_off strictly requires owner role + confirmation phrase
+        phrase = " ".join(tokens[1:]).strip()
+        if str(role).lower() != WorkspaceMember.Role.OWNER or phrase != LIVE_CONFIRM_PHRASE:
+            return {
+                "handled": True,
+                "ok": False,
+                "command": cmd,
+                "reply": f"Blocked: /dryrun_off requires workspace OWNER and exact phrase '{LIVE_CONFIRM_PHRASE}'.",
+            }
+        res = configure_organic_mode(
+            workspace,
+            {"live_publishing_enabled": True, "confirmation_phrase": phrase},
+            actor_user=actor_user,
+            actor_role=str(role),
+        )
+        return {
+            "handled": True,
+            "ok": bool(res.get("ok")),
+            "command": cmd,
+            "reply": "Live Organic publishing authorized." if res.get("ok") else f"Blocked: {res.get('error', 'server DRY_RUN active')}",
+        }
+
+    if cmd == "/cancel":
+        if not _has_min_role(role, WorkspaceMember.Role.EDITOR):
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Insufficient role: editor or higher required."}
+        if len(tokens) < 2:
+            return {"handled": True, "ok": False, "command": cmd, "reply": "Usage: /cancel <job-or-post-id-prefix>"}
+        prefix = tokens[1].strip().lower()
+        from apps.automation.models import AutomationJob, OrganicContentPost
+
+        post = next(
+            (p for p in OrganicContentPost.objects.filter(workspace=workspace).order_by("-created_at")[:100] if str(p.id).lower().startswith(prefix)),
+            None,
+        )
+        if post:
+            if post.status == OrganicContentPost.Status.PUBLISHED and post.platform_post_id:
+                return {"handled": True, "ok": False, "command": cmd, "reply": "Cannot cancel an already published post."}
+            post.status = OrganicContentPost.Status.SKIPPED
+            post.save(update_fields=["status", "updated_at"])
+            return {"handled": True, "ok": True, "command": cmd, "reply": f"Cancelled organic post {str(post.id)[:8]}."}
+
+        job = next(
+            (j for j in AutomationJob.objects.filter(workspace=workspace).order_by("-created_at")[:100] if str(j.id).lower().startswith(prefix)),
+            None,
+        )
+        if job:
+            if job.status == AutomationJob.Status.COMPLETED:
+                return {"handled": True, "ok": False, "command": cmd, "reply": "Cannot cancel a completed job."}
+            job.status = AutomationJob.Status.CANCELLED
+            job.save(update_fields=["status", "updated_at"])
+            return {"handled": True, "ok": True, "command": cmd, "reply": f"Cancelled automation job {str(job.id)[:8]}."}
+
+        return {"handled": True, "ok": False, "command": cmd, "reply": f"No matching job or organic post found for '{prefix}'."}
+
     return {"handled": False, "ok": False, "reply": ""}

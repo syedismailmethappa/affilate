@@ -76,6 +76,8 @@ class OrganicGenerateView(APIView):
             content_format=str(data.get("content_format") or "carousel"),
             language=str(data.get("language") or "en"),
             preferred_category=data.get("category") or None,
+            v3_format=data.get("v3_format") or None,
+            design_style=data.get("design_style") or None,
             enqueue_render=bool(data.get("enqueue_render", False)),
         )
         post = res["post"]

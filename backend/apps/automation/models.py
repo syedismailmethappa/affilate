@@ -44,11 +44,14 @@ class AutomationJob(TimeStampedUUIDModel):
     class Status(models.TextChoices):
         QUEUED = "queued", "Queued"
         RUNNING = "running", "Running"
+        WAITING_FOR_PROVIDER = "waiting_for_provider", "Waiting for Provider"
+        WAITING_FOR_QUOTA = "waiting_for_quota", "Waiting for Quota"
         COMPLETED = "completed", "Completed"
         FAILED = "failed", "Failed"
         SKIPPED = "skipped", "Skipped"
         CANCELLED = "cancelled", "Cancelled"
         AWAITING_REVIEW = "awaiting_review", "Awaiting Review"
+        NEEDS_REVIEW = "needs_review", "Needs Review"
 
     workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE, related_name="automation_jobs")
     job_type = models.CharField(max_length=32, choices=JobType.choices, db_index=True)
@@ -62,7 +65,9 @@ class AutomationJob(TimeStampedUUIDModel):
     lease_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
     heartbeat_at = models.DateTimeField(null=True, blank=True)
     error_class = models.CharField(max_length=80, blank=True)
+    failure_classification = models.CharField(max_length=40, blank=True, db_index=True)
     failure_reason = models.CharField(max_length=400, blank=True)
+    next_eligible_at = models.DateTimeField(null=True, blank=True, db_index=True)
     requires_reconciliation = models.BooleanField(default=False)
 
     class Meta:
@@ -171,6 +176,7 @@ class OrganicContentConfig(TimeStampedUUIDModel):
     last_planned_date_ist = models.DateField(null=True, blank=True)
     last_run_at = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=400, blank=True)
+    preferences = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["created_at"]
@@ -192,6 +198,16 @@ class OrganicContentPost(TimeStampedUUIDModel):
         TECH_FACTS = "tech_facts", "Useful Tech Facts"
         PRODUCT_SELECTION = "product_selection_guides", "Product Selection Guides"
         TAMIL_ENGLISH_EDU = "tamil_english_education", "Tamil & English Educational"
+        ELECTRONICS_BASICS = "electronics_basics", "Electronics Basics"
+        AUDIO_ACCESSORIES = "audio_accessories", "Audio & Accessories"
+        MOBILE_CAMERA_TIPS = "mobile_camera_tips", "Mobile Camera Tips"
+        DIGITAL_SAFETY = "digital_safety", "Digital Safety & Privacy"
+        APPLIANCE_MAINTENANCE = "appliance_maintenance", "Appliance Maintenance"
+        PRODUCTIVITY_TOOLS = "productivity_tools", "Productivity Tools"
+        EVERYDAY_SHORTCUTS = "everyday_shortcuts", "Everyday Shortcuts"
+        MYTH_VS_FACT = "myth_vs_fact", "Myth vs Fact"
+        SMART_HOME_BASICS = "smart_home_basics", "Smart Home Basics"
+        STUDENT_TECH_GUIDES = "student_tech_guides", "Student Tech Guides"
 
     class Format(models.TextChoices):
         IMAGE = "image", "Image (1080x1350 JPEG)"
@@ -207,12 +223,16 @@ class OrganicContentPost(TimeStampedUUIDModel):
         DRAFT = "draft", "Draft"
         PREVIEW = "preview", "Preview"
         RENDERING = "rendering", "Rendering"
+        WAITING_FOR_PROVIDER = "waiting_for_provider", "Waiting for Provider"
+        WAITING_FOR_QUOTA = "waiting_for_quota", "Waiting for Quota"
+        NEEDS_REVIEW = "needs_review", "Needs Review"
         READY = "ready", "Ready"
         PUBLISHING = "publishing", "Publishing"
         RECONCILING = "reconciling", "Needs Reconciliation"
         PUBLISHED = "published", "Published"
         FAILED = "failed", "Failed"
         SKIPPED = "skipped", "Skipped"
+        EXPIRED = "expired", "Expired"
 
     workspace = models.ForeignKey(
         Workspace, on_delete=models.CASCADE, related_name="organic_posts"
@@ -252,6 +272,8 @@ class OrganicContentPost(TimeStampedUUIDModel):
     published_url = models.URLField(max_length=1000, blank=True)
     published_at = models.DateTimeField(null=True, blank=True, db_index=True)
     last_error = models.CharField(max_length=400, blank=True)
+    failure_classification = models.CharField(max_length=40, blank=True, db_index=True)
+    next_eligible_at = models.DateTimeField(null=True, blank=True, db_index=True)
     diagnostics = models.JSONField(default=dict, blank=True)
     impressions = models.PositiveIntegerField(null=True, blank=True)
     reach = models.PositiveIntegerField(null=True, blank=True)
@@ -309,4 +331,84 @@ class OrganicNotificationDelivery(TimeStampedUUIDModel):
     def __str__(self) -> str:
         return f"OrganicNotificationDelivery({self.event_type}, {self.dedupe_key[:40]})"
 
+
+class ProviderRateLimitState(TimeStampedUUIDModel):
+    """Persistent per-provider & per-host HTTP 429 cooldown state stored in PostgreSQL."""
+
+    provider = models.CharField(max_length=48, db_index=True)
+    host = models.CharField(max_length=160, blank=True, default="")
+    last_request_at = models.DateTimeField(null=True, blank=True)
+    last_http_status = models.PositiveSmallIntegerField(null=True, blank=True)
+    retry_after_raw = models.CharField(max_length=80, blank=True)
+    cooldown_expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    consecutive_failures = models.PositiveSmallIntegerField(default=0)
+    next_eligible_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    diagnostics = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["provider", "host"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "host"],
+                name="uniq_provider_host_ratelimit",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"ProviderRateLimitState({self.provider}, {self.host or '*'}, status={self.last_http_status})"
+
+
+class AuthorizedMediaAsset(TimeStampedUUIDModel):
+    """Permanent metadata & Cloudinary/source reference library for licensed, verified visuals."""
+
+    workspace = models.ForeignKey(
+        Workspace,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="authorized_media_library",
+    )
+    asset_key = models.CharField(max_length=180, unique=True)
+    provider = models.CharField(max_length=48, db_index=True)
+    media_kind = models.CharField(max_length=16, default="image")
+    source_url = models.URLField(max_length=1000)
+    source_page_url = models.URLField(max_length=1000, blank=True)
+    cloudinary_url = models.URLField(max_length=1000, blank=True)
+    cloudinary_public_id = models.CharField(max_length=255, blank=True)
+    creator = models.CharField(max_length=160, blank=True)
+    license_name = models.CharField(max_length=160, blank=True)
+    license_url = models.URLField(max_length=500, blank=True)
+    attribution = models.CharField(max_length=320, blank=True)
+    commercial_use_allowed = models.BooleanField(default=True)
+    modification_allowed = models.BooleanField(default=True)
+    width = models.PositiveIntegerField(null=True, blank=True)
+    height = models.PositiveIntegerField(null=True, blank=True)
+    duration_seconds = models.FloatField(null=True, blank=True)
+    sha256 = models.CharField(max_length=64, blank=True, db_index=True)
+    phash = models.CharField(max_length=32, blank=True)
+    center_phash = models.CharField(max_length=32, blank=True)
+    title = models.CharField(max_length=200, blank=True)
+    subject_tags = models.JSONField(default=list, blank=True)
+    category = models.CharField(max_length=48, blank=True, db_index=True)
+    use_count = models.PositiveIntegerField(default=0)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    usage_history = models.JSONField(default=list, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ["-last_used_at", "-created_at"]
+        indexes = [
+            models.Index(
+                fields=["workspace", "is_active", "category"],
+                name="aut_authmedia_ws_act_cat",
+            ),
+            models.Index(
+                fields=["provider", "is_active"],
+                name="aut_authmedia_prov_act",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"AuthorizedMediaAsset({self.asset_key}, {self.provider}, uses={self.use_count})"
 

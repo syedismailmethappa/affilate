@@ -1097,3 +1097,92 @@ class AutopilotV6RunCycleView(APIView):
             }
         )
 
+
+class AutomationHealthView(APIView):
+    """Workspace-scoped 22-subsystem V7 platform health report."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .health_v7 import get_workspace_health_report
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        return Response(get_workspace_health_report(ws))
+
+
+class AutomationHealthTestView(APIView):
+    """Admin+ endpoint executing non-destructive platform & connector verification tests."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        from .health_v7 import get_workspace_health_report, run_safe_connection_tests
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.data.get("workspace"), min_role="admin"
+        )
+        if err:
+            return err
+        include_live = bool(request.data.get("include_live_probes", False))
+        test_results = run_safe_connection_tests(ws, include_live_probes=include_live)
+        return Response({
+            "test_results": test_results,
+            "health": get_workspace_health_report(ws),
+        })
+
+
+class AuthorizedMediaLibraryView(APIView):
+    """Workspace-scoped reusable AuthorizedMediaAsset library."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from .health_v7 import list_authorized_media_library
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.query_params.get("workspace"), min_role="viewer"
+        )
+        if err:
+            return err
+        include_blacklisted = str(request.query_params.get("include_blacklisted", "")).lower() in ("1", "true")
+        category = str(request.query_params.get("category") or "")
+        provider = str(request.query_params.get("provider") or "")
+        return Response(
+            list_authorized_media_library(
+                ws,
+                category=category,
+                provider=provider,
+                include_blacklisted=include_blacklisted,
+            )
+        )
+
+
+class AuthorizedMediaToggleView(APIView):
+    """Editor+ endpoint to enable or blacklist a reusable AuthorizedMediaAsset."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, asset_id: str):
+        from .health_v7 import toggle_authorized_media_blacklist
+
+        ws, _, err = _resolve_autopilot_v6_workspace(
+            request, request.data.get("workspace") or request.query_params.get("workspace"), min_role="editor"
+        )
+        if err:
+            return err
+        raw_val = request.data.get("is_blacklisted") if isinstance(request.data, dict) else None
+        res = toggle_authorized_media_blacklist(
+            ws,
+            asset_id,
+            is_blacklisted=bool(raw_val) if isinstance(raw_val, bool) else None,
+            actor=request.user,
+        )
+        if not res.get("ok"):
+            return Response(res, status=status.HTTP_404_NOT_FOUND)
+        return Response(res)
+
+

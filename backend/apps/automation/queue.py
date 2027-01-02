@@ -385,38 +385,195 @@ def complete_job(job_id: str, worker_id: str, result_payload: dict[str, Any] | N
     return job
 
 
+def classify_failure(
+    error_class: str,
+    reason: str,
+    *,
+    uncertain_publish: bool = False,
+    non_retryable: bool = False,
+) -> tuple[str, str]:
+    """Classify job/post failures into actionable V7 operational taxonomy + next_action."""
+    low = f"{error_class or ''} {reason or ''}".lower()
+    if uncertain_publish:
+        return "owner_action_required", "Verify Meta post state before retrying or reconciling."
+    if any(tok in low for tok in ("429", "rate_limited", "rate limit", "cooldown", "retry-after", "throttl")):
+        return "rate_limited", "Wait until provider cooldown expires; job auto-resumes with cached progress."
+    if any(tok in low for tok in ("quota", "free_tier", "monthly_limit", "budget", "pause_at_pct")):
+        return "quota_exhausted", "Automatic resume scheduled when daily/monthly free-tier quota resets."
+    if any(tok in low for tok in ("not configured", "missing credential", "token expired", "oauth", "api_key", "missing")):
+        if "token" in low or "oauth" in low or "credential" in low or "not configured" in low:
+            return "config_required", "Update missing integration credentials in Integrations."
+    if any(tok in low for tok in ("unapproved", "not approved", "approval required", "awaiting review")):
+        return "approval_required", "Approve the item in Review Queue or Telegram (/approve confirm)."
+    if any(tok in low for tok in ("license", "rights", "commercial", "missing authorized", "watermark")):
+        return "rights_unavailable", "Add verified workspace photography or wait for clean CC0/PD source."
+    if non_retryable or any(tok in low for tok in ("validation", "invalid", "corrupt", "unsafe", "blocked")):
+        return "permanent", "Inspect diagnostics/quality errors and Regenerate or update input."
+    return "temporary", "Automatic retry scheduled with exponential backoff."
+
+
 def record_job_failure(
     job: AutomationJob,
     error_class: str,
     reason: str,
     uncertain_publish: bool = False,
     non_retryable: bool = False,
+    *,
+    provider_next_eligible_at=None,
+    quota_next_eligible_at=None,
 ) -> AutomationJob:
-    """Apply exponential backoff retries, fail immediately on validation errors, or halt for reconciliation on uncertain publishes."""
+    """Apply backoff retries, defer 429/quota cleanly without wasting retries, or require reconciliation."""
+    classification, next_action = classify_failure(
+        error_class,
+        reason,
+        uncertain_publish=uncertain_publish,
+        non_retryable=non_retryable,
+    )
     payload = dict(job.payload or {})
-    payload["stage"] = "failed"
     payload["last_failed_at"] = timezone.now().isoformat()
+    payload["failure_classification"] = classification
+    payload["next_action"] = next_action
 
     job.error_class = error_class[:80]
+    job.failure_classification = classification
     job.failure_reason = sanitize_error_message(reason)
     job.lease_expires_at = None
     job.worker_id = ""
-    job.payload = payload
 
     if uncertain_publish:
+        payload["stage"] = "reconciliation_required"
         job.status = AutomationJob.Status.AWAITING_REVIEW
         job.requires_reconciliation = True
+    elif classification == "rate_limited" and provider_next_eligible_at is not None:
+        payload["stage"] = "waiting_for_provider"
+        job.status = AutomationJob.Status.WAITING_FOR_PROVIDER
+        job.next_eligible_at = provider_next_eligible_at
+        job.scheduled_for = provider_next_eligible_at
+    elif classification == "quota_exhausted" and quota_next_eligible_at is not None:
+        payload["stage"] = "waiting_for_quota"
+        job.status = AutomationJob.Status.WAITING_FOR_QUOTA
+        job.next_eligible_at = quota_next_eligible_at
+        job.scheduled_for = quota_next_eligible_at
     elif non_retryable:
+        payload["stage"] = "failed"
         job.status = AutomationJob.Status.FAILED
     elif job.attempt_count < job.max_retries:
         backoff_minutes = 2 ** job.attempt_count
+        next_try = timezone.now() + timedelta(minutes=backoff_minutes)
+        payload["stage"] = "queued"
         job.status = AutomationJob.Status.QUEUED
-        job.scheduled_for = timezone.now() + timedelta(minutes=backoff_minutes)
+        job.scheduled_for = next_try
+        job.next_eligible_at = next_try
     else:
+        payload["stage"] = "failed"
         job.status = AutomationJob.Status.FAILED
 
+    job.payload = payload
     job.save()
     return job
+
+
+def defer_job_for_provider(
+    job: AutomationJob,
+    *,
+    next_eligible_at,
+    reason: str,
+    error_class: str = "ProviderRateLimited",
+    payload_updates: dict[str, Any] | None = None,
+) -> AutomationJob:
+    """Pause a job until provider HTTP 429 cooldown expires without burning max_retries."""
+    now = timezone.now()
+    safe_next = next_eligible_at or (now + timedelta(minutes=5))
+    with transaction.atomic():
+        locked = AutomationJob.objects.select_for_update().get(id=job.id)
+        payload = dict(locked.payload or {})
+        if isinstance(payload_updates, dict):
+            payload.update(payload_updates)
+        payload["stage"] = "waiting_for_provider"
+        payload["failure_classification"] = "rate_limited"
+        payload["next_action"] = f"Auto-resumes after {safe_next.isoformat()}."
+        locked.status = AutomationJob.Status.WAITING_FOR_PROVIDER
+        locked.failure_classification = "rate_limited"
+        locked.error_class = error_class[:80]
+        locked.failure_reason = sanitize_error_message(reason)
+        locked.next_eligible_at = safe_next
+        locked.scheduled_for = safe_next
+        locked.worker_id = ""
+        locked.lease_expires_at = None
+        locked.attempt_count = max(0, int(locked.attempt_count or 1) - 1)
+        locked.payload = payload
+        locked.save()
+        return locked
+
+
+def defer_job_for_quota(
+    job: AutomationJob,
+    *,
+    next_eligible_at,
+    reason: str,
+    payload_updates: dict[str, Any] | None = None,
+) -> AutomationJob:
+    """Defer a job cleanly until free-tier quota window resets without permanent failure."""
+    now = timezone.now()
+    safe_next = next_eligible_at or (now + timedelta(hours=1))
+    with transaction.atomic():
+        locked = AutomationJob.objects.select_for_update().get(id=job.id)
+        payload = dict(locked.payload or {})
+        if isinstance(payload_updates, dict):
+            payload.update(payload_updates)
+        payload["stage"] = "waiting_for_quota"
+        payload["failure_classification"] = "quota_exhausted"
+        payload["next_action"] = f"Auto-resumes when free quota resets ({safe_next.isoformat()})."
+        locked.status = AutomationJob.Status.WAITING_FOR_QUOTA
+        locked.failure_classification = "quota_exhausted"
+        locked.error_class = "QuotaGuardPaused"
+        locked.failure_reason = sanitize_error_message(reason)
+        locked.next_eligible_at = safe_next
+        locked.scheduled_for = safe_next
+        locked.worker_id = ""
+        locked.lease_expires_at = None
+        locked.payload = payload
+        locked.save()
+        return locked
+
+
+def resume_waiting_jobs(workspace=None, now=None) -> dict[str, int]:
+    """Re-queue WAITING_FOR_PROVIDER and WAITING_FOR_QUOTA jobs whose cooldown/quota window is now clear."""
+    from .free_tier import check_free_tier_quota_for_generation
+
+    ref = now or timezone.now()
+    qs = AutomationJob.objects.filter(
+        status__in=[AutomationJob.Status.WAITING_FOR_PROVIDER, AutomationJob.Status.WAITING_FOR_QUOTA]
+    ).filter(Q(next_eligible_at__isnull=True) | Q(next_eligible_at__lte=ref))
+    if workspace is not None:
+        qs = qs.filter(workspace=workspace)
+
+    resumed_provider = 0
+    resumed_quota = 0
+    quota_cache: dict[str, bool] = {}
+
+    for job in list(qs.select_related("workspace")[:40]):
+        if job.status == AutomationJob.Status.WAITING_FOR_QUOTA:
+            ws_id = str(job.workspace_id)
+            if ws_id not in quota_cache:
+                qres = check_free_tier_quota_for_generation(job.workspace, resource_scope="render", record_alert=False)
+                quota_cache[ws_id] = bool(qres.get("allowed"))
+            if not quota_cache[ws_id]:
+                continue
+            resumed_quota += 1
+        else:
+            resumed_provider += 1
+
+        payload = dict(job.payload or {})
+        payload["stage"] = "resumed_from_wait"
+        payload["resumed_at"] = ref.isoformat()
+        job.status = AutomationJob.Status.QUEUED
+        job.scheduled_for = ref
+        job.next_eligible_at = None
+        job.payload = payload
+        job.save(update_fields=["status", "scheduled_for", "next_eligible_at", "payload", "updated_at"])
+
+    return {"resumed_provider": resumed_provider, "resumed_quota": resumed_quota}
 
 
 def defer_publishing_job(
@@ -537,6 +694,7 @@ def collect_render_dispatch_plan(
     from .free_tier import check_free_tier_quota_for_generation
 
     now = timezone.now()
+    resume_summary = resume_waiting_jobs(now=now)
     cooldown_cutoff = now - timedelta(seconds=cooldown_seconds)
     queued_all = list(
         AutomationJob.objects.filter(
@@ -614,6 +772,11 @@ def collect_render_dispatch_plan(
                     record_alert=True,
                 )
             if not quota_cache[ws_id]["allowed"]:
+                defer_job_for_quota(
+                    job,
+                    next_eligible_at=now + timedelta(hours=2),
+                    reason="; ".join(quota_cache[ws_id].get("pause_reasons") or ["Free-tier quota limit reached."]),
+                )
                 _skip("free_tier_quota_reached")
                 continue
 

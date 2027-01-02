@@ -1,6 +1,10 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from .views import (
+    AuthorizedMediaLibraryView,
+    AuthorizedMediaToggleView,
+    AutomationHealthTestView,
+    AutomationHealthView,
     AutomationJobViewSet,
     AutopilotV6AuthorizeLiveView,
     AutopilotV6ConfigureView,
@@ -42,6 +46,10 @@ router.register("scheduled-posts", ScheduledPostViewSet, basename="scheduled-pos
 router.register("published-posts", PublishedPostViewSet, basename="published-post")
 
 urlpatterns = [
+    path("health/", AutomationHealthView.as_view(), name="automation-health"),
+    path("health/test/", AutomationHealthTestView.as_view(), name="automation-health-test"),
+    path("media-library/", AuthorizedMediaLibraryView.as_view(), name="authorized-media-library"),
+    path("media-library/<str:asset_id>/toggle/", AuthorizedMediaToggleView.as_view(), name="authorized-media-toggle"),
     path("free-tier/", FreeTierStatusView.as_view(), name="free-tier-status"),
     path("autopilot-v6/", AutopilotV6StatusView.as_view(), name="autopilot-v6-status"),
     path("autopilot-v6/configure/", AutopilotV6ConfigureView.as_view(), name="autopilot-v6-configure"),

@@ -35,6 +35,36 @@ DEFAULT_VOICE_BY_LANGUAGE: dict[str, str] = {
     "bilingual": "en-IN-NeerjaNeural",
 }
 
+VOICE_BY_LANG_GENDER: dict[tuple[str, str], str] = {
+    ("en", "female"): "en-IN-NeerjaNeural",
+    ("en", "male"): "en-IN-PrabhatNeural",
+    ("ta", "female"): "ta-IN-PallaviNeural",
+    ("ta", "male"): "ta-IN-ValluvarNeural",
+    ("bilingual", "female"): "en-IN-NeerjaNeural",
+    ("bilingual", "male"): "en-IN-PrabhatNeural",
+}
+
+CATEGORY_TO_MUSIC_STYLE_MAP: dict[str, str] = {
+    "smartphone_tips": "smartphones",
+    "gadget_buying_guides": "electronics",
+    "home_kitchen_tips": "home_kitchen",
+    "shopping_mistakes": "accessories",
+    "money_saving_tips": "books",
+    "tech_facts": "computers",
+    "product_selection_guides": "accessories",
+    "tamil_english_education": "books",
+    "electronics_basics": "electronics",
+    "audio_accessories": "smartphones",
+    "mobile_camera_tips": "computers",
+    "digital_safety": "computers",
+    "appliance_maintenance": "home_kitchen",
+    "productivity_tools": "computers",
+    "everyday_shortcuts": "smartphones",
+    "myth_vs_fact": "accessories",
+    "smart_home_basics": "electronics",
+    "student_tech_guides": "books",
+}
+
 MIN_MEAN_VOLUME_DB = -48.0
 MIN_MAX_VOLUME_DB = -20.0
 
@@ -42,15 +72,24 @@ _MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?inf|-?\d+(?:\.\d+)?)\s*dB", re.IGN
 _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?inf|-?\d+(?:\.\d+)?)\s*dB", re.IGNORECASE)
 
 
-def resolve_organic_voice(language: str, preferred_voice: str | None = None) -> str:
+def resolve_organic_voice(
+    language: str,
+    preferred_voice: str | None = None,
+    gender: str = "female",
+) -> str:
     lang = (language or "en").strip().lower()
     if preferred_voice and preferred_voice.strip():
         return preferred_voice.strip()
+    gen = (gender or "female").strip().lower()
+    if gen not in ("female", "male"):
+        gen = "female"
+    if gen == "male":
+        return VOICE_BY_LANG_GENDER.get((lang, "male"), DEFAULT_VOICE_BY_LANGUAGE.get(lang, "en-IN-PrabhatNeural"))
     env_key = "ORGANIC_DEFAULT_TTS_TA" if lang == "ta" else "ORGANIC_DEFAULT_TTS_EN"
     override = os.environ.get(env_key, "").strip()
     if override:
         return override
-    return DEFAULT_VOICE_BY_LANGUAGE.get(lang, "en-IN-NeerjaNeural")
+    return VOICE_BY_LANG_GENDER.get((lang, "female"), DEFAULT_VOICE_BY_LANGUAGE.get(lang, "en-IN-NeerjaNeural"))
 
 
 def analyze_audio_loudness(audio_path: str | Path) -> dict[str, Any]:
@@ -143,13 +182,20 @@ async def _run_edge_tts(text: str, voice_name: str, output_path: Path, rate: str
     await communicate.save(str(output_path))
 
 
-def _run_espeak_fallback(text: str, language: str, output_wav: Path) -> None:
+def _run_espeak_fallback(
+    text: str,
+    language: str,
+    output_wav: Path,
+    *,
+    voice_speed: float = 1.0,
+) -> None:
     espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
     if not espeak_bin:
         raise RuntimeError("Neither edge-tts nor local espeak-ng is available for narration synthesis.")
     voice = "ta" if language == "ta" else "en"
+    wpm = max(125, min(200, int(round(155 * max(0.85, min(1.25, float(voice_speed or 1.0)))))))
     proc = subprocess.run(
-        [espeak_bin, "-v", voice, "-s", "155", "-w", str(output_wav), text],
+        [espeak_bin, "-v", voice, "-s", str(wpm), "-w", str(output_wav), text],
         capture_output=True,
         text=True,
         timeout=60,
@@ -164,13 +210,15 @@ def synthesize_organic_narration(
     language: str,
     output_path: str | Path,
     voice_name: str | None = None,
+    voice_gender: str = "female",
+    voice_speed: float = 1.0,
     provider: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize conversational Tamil/English narration and verify real audible output."""
     lang = (language or "en").strip().lower()
     if lang not in ("en", "ta", "bilingual"):
         lang = "en"
-    resolved_voice = resolve_organic_voice(lang, voice_name)
+    resolved_voice = resolve_organic_voice(lang, voice_name, gender=voice_gender)
     if lang == "ta":
         ensure_voice_matches_language("ta", resolved_voice)
 
@@ -184,6 +232,10 @@ def synthesize_organic_narration(
             raise ValueError("; ".join(tv.errors))
         clean_script = tv.normalized_text
 
+    speed_clamped = max(0.85, min(1.25, float(voice_speed or 1.0)))
+    pct_delta = int(round((speed_clamped - 1.0) * 100)) + 4
+    rate_str = f"{pct_delta:+d}%"
+
     chosen_provider = (provider or os.environ.get("TTS_PROVIDER", "auto")).strip().lower()
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -192,7 +244,7 @@ def synthesize_organic_narration(
 
     if chosen_provider in ("auto", "edge_tts"):
         try:
-            asyncio.run(_run_edge_tts(clean_script, resolved_voice, out))
+            asyncio.run(_run_edge_tts(clean_script, resolved_voice, out, rate=rate_str))
             used_provider = "edge_tts"
         except Exception as exc:
             errors.append(f"edge_tts:{type(exc).__name__}:{str(exc)[:120]}")
@@ -201,7 +253,7 @@ def synthesize_organic_narration(
 
     if not used_provider and chosen_provider in ("auto", "espeak", "espeak-ng"):
         wav_target = out.with_suffix(".wav")
-        _run_espeak_fallback(clean_script, lang, wav_target)
+        _run_espeak_fallback(clean_script, lang, wav_target, voice_speed=speed_clamped)
         out = wav_target
         used_provider = "espeak-ng"
 
@@ -216,6 +268,8 @@ def synthesize_organic_narration(
         "output_path": str(out),
         "provider": used_provider,
         "voice_name": resolved_voice if used_provider == "edge_tts" else ("ta" if lang == "ta" else "en"),
+        "voice_gender": voice_gender,
+        "voice_speed": speed_clamped,
         "language": lang,
         "duration_seconds": loudness["duration_seconds"],
         "mean_volume_db": loudness["mean_volume_db"],
@@ -296,18 +350,8 @@ def mix_narration_with_background_music(
     track_meta: dict[str, Any] = {}
 
     if music_file is None or not music_file.exists():
-        cat_map = {
-            "smartphone_tips": "smartphones",
-            "gadget_buying_guides": "electronics",
-            "home_kitchen_tips": "home_kitchen",
-            "shopping_mistakes": "accessories",
-            "money_saving_tips": "books",
-            "tech_facts": "computers",
-            "product_selection_guides": "accessories",
-            "tamil_english_education": "books",
-        }
         selected = select_soundtrack_for_product(
-            category=cat_map.get(category, "other"),
+            category=CATEGORY_TO_MUSIC_STYLE_MAP.get(category, "other"),
             uploaded_tracks=uploaded_tracks or (),
             last_used_track_id=last_used_track_id,
         )
@@ -360,5 +404,86 @@ def mix_narration_with_background_music(
         "duration_seconds": mix_stats["duration_seconds"],
         "mean_volume_db": mix_stats["mean_volume_db"],
         "max_volume_db": mix_stats["max_volume_db"],
+        **track_meta,
+    }
+
+
+def generate_music_only_track(
+    *,
+    output_path: str | Path,
+    category: str = "smartphone_tips",
+    duration_seconds: float = 22.0,
+    last_used_track_id: str | None = None,
+    uploaded_tracks: list[dict[str, Any]] | None = None,
+    custom_music_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate/encode an audible royalty-free instrumental Reel track when voice_mode=music_only."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found on PATH; cannot build music-only track.")
+
+    dur = max(15.0, min(30.0, float(duration_seconds or 22.0)))
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    music_file: Path | None = Path(custom_music_path) if custom_music_path else None
+    track_meta: dict[str, Any] = {}
+
+    if music_file is None or not music_file.exists():
+        selected = select_soundtrack_for_product(
+            category=CATEGORY_TO_MUSIC_STYLE_MAP.get(category, "other"),
+            uploaded_tracks=uploaded_tracks or (),
+            last_used_track_id=last_used_track_id,
+        )
+        synth_wav = out.parent / "organic_bgm_music_only.wav"
+        synth_info = synthesize_instrumental_wav(
+            track_id=str(selected["id"]) if str(selected.get("id", "")).startswith("builtin:") else "builtin:modern_chill:a",
+            duration_seconds=dur + 0.8,
+            output_path=synth_wav,
+            fade_in_seconds=0.45,
+            fade_out_seconds=1.2,
+        )
+        music_file = synth_wav
+        track_meta = {
+            "music_track_id": synth_info["track_id"],
+            "music_title": synth_info["title"],
+            "music_style": synth_info["style"],
+            "music_bpm": synth_info["bpm"],
+            "music_source": "builtin_original",
+            "music_license": "AffiliatePilot Original Synthesis (Commercial Use Permitted)",
+        }
+    else:
+        track_meta = {
+            "music_track_id": "workspace_authorized",
+            "music_title": music_file.name,
+            "music_source": "workspace_authorized",
+            "music_license": "Workspace Authorized Licensed Track",
+        }
+
+    fade_start = max(1.0, dur - 1.2)
+    cmd = [
+        ffmpeg, "-y",
+        "-stream_loop", "-1",
+        "-i", str(music_file),
+        "-t", f"{dur:.3f}",
+        "-af", f"volume=0.82,afade=t=in:st=0:d=0.45,afade=t=out:st={fade_start:.3f}:d=1.2",
+        "-ar", "44100", "-ac", "2",
+        "-c:a", "aac" if str(out).lower().endswith((".m4a", ".aac")) else "pcm_s16le",
+        str(out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0 or not out.exists():
+        raise RuntimeError(f"FFmpeg music-only encode failed: {(proc.stderr or '')[-300:]}")
+
+    stats = analyze_audio_loudness(out)
+    if not stats["ok"]:
+        raise RuntimeError(f"Music-only track failed audibility check: {stats['error']}")
+
+    return {
+        "output_path": str(out),
+        "ducking_applied": False,
+        "voice_mode": "music_only",
+        "duration_seconds": stats["duration_seconds"],
+        "mean_volume_db": stats["mean_volume_db"],
+        "max_volume_db": stats["max_volume_db"],
         **track_meta,
     }

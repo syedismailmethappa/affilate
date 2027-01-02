@@ -1301,3 +1301,83 @@ class CuelinksApiClient:
             ),
             "images": [],
         }
+
+
+def check_cuelinks_channel_status_and_alert(workspace, *, actor=None) -> dict[str, Any]:
+    """Verify workspace Cuelinks channel status via GET /channels and alert Telegram on status changes."""
+    from apps.accounts.models import AuditLog
+    from apps.analytics.models import Notification
+    from apps.analytics.services import send_workspace_telegram_message
+    from apps.commerce.models import AffiliateAccount
+
+    acc = (
+        AffiliateAccount.objects.filter(workspace=workspace, network__slug="cuelinks")
+        .order_by("-updated_at")
+        .first()
+    )
+    creds: dict[str, Any] = {}
+    if acc:
+        if isinstance(acc.credentials_encrypted, dict):
+            creds.update(acc.credentials_encrypted)
+        if acc.partner_tag:
+            creds["tracking_tag"] = acc.partner_tag
+
+    cfg = CuelinksConfig.from_credentials(creds)
+    if not cfg.is_configured:
+        return {
+            "ok": False,
+            "detail_status": "missing_api_key",
+            "message": "CUELINKS_API_KEY is not configured.",
+        }
+
+    client = CuelinksApiClient(cfg)
+    preferred_id = creds.get("channel_id") if isinstance(creds, dict) else None
+    resolved = client.resolve_verified_channel(preferred_channel_id=preferred_id)
+    new_status = str(resolved.get("detail_status") or ("connected" if resolved.get("ok") else "error"))
+
+    last_log = (
+        AuditLog.objects.filter(workspace=workspace, action="affiliate.cuelinks.channel_status")
+        .order_by("-created_at")
+        .first()
+    )
+    prev_status = str((last_log.metadata or {}).get("detail_status") or "") if (last_log and isinstance(last_log.metadata, dict)) else ""
+
+    if new_status != prev_status:
+        channel_obj = resolved.get("channel") if isinstance(resolved.get("channel"), dict) else {}
+        ch_label = str(channel_obj.get("name") or resolved.get("channel_id") or "default").strip()
+        msg = (
+            f"Cuelinks Channel Status Update: {new_status.upper()}\n"
+            f"Channel: {ch_label}\n"
+            f"Detail: {resolved.get('message', '')[:220]}"
+        )
+        delivered = False
+        try:
+            delivered = bool(send_workspace_telegram_message(workspace, msg))
+        except Exception:
+            delivered = False
+
+        Notification.objects.create(
+            workspace=workspace,
+            event_type="cuelinks.channel_status",
+            severity=Notification.Severity.INFO if resolved.get("ok") else Notification.Severity.WARNING,
+            title=f"Cuelinks channel {new_status}: {ch_label}",
+            message=msg,
+            delivered_telegram=delivered,
+        )
+        AuditLog.objects.create(
+            workspace=workspace,
+            actor=actor,
+            action="affiliate.cuelinks.channel_status",
+            resource_type="Workspace",
+            resource_id=str(workspace.id),
+            summary=f"Cuelinks channel status changed '{prev_status or 'none'}' -> '{new_status}'.",
+            metadata={
+                "detail_status": new_status,
+                "previous_status": prev_status,
+                "channel_id": resolved.get("channel_id"),
+                "channel_name": ch_label,
+                "delivered_telegram": delivered,
+            },
+        )
+    return resolved
+

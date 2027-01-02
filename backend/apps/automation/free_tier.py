@@ -12,11 +12,12 @@ Invariants:
 """
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db import connection
 from django.utils import timezone
 
 from apps.accounts.models import AuditLog, BrandKit, Workspace
@@ -24,7 +25,7 @@ from apps.analytics.models import Notification
 from apps.analytics.services import send_workspace_telegram_message
 from apps.content.models import ContentDraft, MediaAsset
 from apps.core.security import sanitize_error_message
-from .models import AutomationJob
+from .models import AutomationJob, ProviderRateLimitState
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -257,6 +258,29 @@ def _probe_cloudinary_usage_if_requested() -> dict[str, Any] | None:
         return {"error": sanitize_error_message(str(exc))}
 
 
+def _get_neon_database_usage_stats() -> dict[str, Any]:
+    """Read PostgreSQL database size when running on Neon/Postgres, with clean fallback on SQLite."""
+    vendor = connection.vendor
+    size_mb: float | None = None
+    if vendor == "postgresql":
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_database_size(current_database())")
+                row = cursor.fetchone()
+                if row and row[0] is not None:
+                    size_mb = round(float(row[0]) / (1024 * 1024), 2)
+        except Exception:
+            size_mb = None
+    limit_mb = max(100, int(getattr(settings, "FREE_NEON_STORAGE_MB_LIMIT", 512) or 512))
+    pct = round(min(100.0, (size_mb / limit_mb) * 100.0), 1) if size_mb is not None else 0.0
+    return {
+        "vendor": vendor,
+        "storage_mb": size_mb,
+        "limit_mb": limit_mb,
+        "usage_pct": pct,
+    }
+
+
 def get_free_tier_usage_summary(
     workspace: Workspace | None = None,
     *,
@@ -369,9 +393,27 @@ def get_free_tier_usage_summary(
             f"Gemini free-tier daily text usage reached {gemini_pct}% ({gemini_calls_today}/{gemini_daily_limit} today IST, pause threshold {pause_pct}%)."
         )
 
+    # 4. Neon database footprint & external provider rate-limit telemetry
+    neon_stats = _get_neon_database_usage_stats()
+    provider_states = {
+        st.provider: {
+            "calls_today": int(st.calls_today or 0),
+            "consecutive_errors": int(st.consecutive_errors or 0),
+            "cooling_down": bool(st.cooldown_until and st.cooldown_until > (now_utc or timezone.now())),
+            "cooldown_until": st.cooldown_until.astimezone(IST).isoformat() if st.cooldown_until else None,
+        }
+        for st in ProviderRateLimitState.objects.all()
+    }
+    next_daily_reset_ist = datetime.combine(now_ist.date() + timedelta(days=1), time(0, 0), tzinfo=IST)
+    next_month_year = now_ist.year + (1 if now_ist.month == 12 else 0)
+    next_month_num = 1 if now_ist.month == 12 else now_ist.month + 1
+    next_monthly_reset_ist = datetime(next_month_year, next_month_num, 1, 0, 0, tzinfo=IST)
+
     return {
         "checked_at_ist": now_ist.isoformat(),
         "month_ist": month_start_ist.strftime("%Y-%m"),
+        "next_daily_reset_ist": next_daily_reset_ist.isoformat(),
+        "next_monthly_reset_ist": next_monthly_reset_ist.isoformat(),
         "policy": {
             "strict_free_mode": ws_cfg["strict_free_mode"],
             "monthly_paid_api_budget_inr": ws_cfg["monthly_paid_api_budget_inr"],
@@ -387,6 +429,7 @@ def get_free_tier_usage_summary(
         "generation_paused": bool(paused_resources),
         "paused_resources": paused_resources,
         "pause_reasons": pause_reasons,
+        "provider_rate_limits": provider_states,
         "quotas": {
             "github_actions": {
                 "label": "GitHub Actions (Free Runner Minutes / mo)",
@@ -406,6 +449,7 @@ def get_free_tier_usage_summary(
                 "monthly_uploads": monthly_uploads,
                 "monthly_uploads_limit": uploads_limit,
                 "workspace_assets": ws_assets_count,
+                "bandwidth_used_mb": live_cld.get("bandwidth_used_mb") if isinstance(live_cld, dict) else None,
                 "usage_pct": cloudinary_pct,
                 "pause_at_pct": pause_pct,
                 "paused": cloudinary_paused,
@@ -420,6 +464,10 @@ def get_free_tier_usage_summary(
                 "usage_pct": gemini_pct,
                 "pause_at_pct": pause_pct,
                 "paused": gemini_paused,
+            },
+            "neon_database": {
+                "label": "Neon PostgreSQL Free Storage",
+                **neon_stats,
             },
         },
     }

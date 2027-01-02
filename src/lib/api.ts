@@ -4,6 +4,7 @@
 import type { BackgroundConfig } from './backgroundPresets';
 import type { MotionConfig } from './motionPresets';
 import type {
+  AuthorizedMediaLibraryResponse,
   AutomationJobRecord,
   BulkReviewResponse,
   CloudinaryTestResponse,
@@ -25,6 +26,8 @@ import type {
   SocialConnectionInfo,
   TelegramIntegrationStatus,
   TelegramTestResponse,
+  V7ConnectionTestResponse,
+  V7HealthReport,
   VideoProjectRecord,
   WorkspaceApiRecord,
 } from '../types';
@@ -2743,6 +2746,25 @@ export interface OrganicScheduleSlot {
   enabled: boolean;
 }
 
+export interface OrganicV3Preferences {
+  enabled_weekdays: number[];
+  enabled_categories: string[];
+  preferred_formats: string[];
+  preferred_design_styles: string[];
+  reel_duration_target_seconds: number;
+  voice_mode: 'voiceover' | 'music_only';
+  voice_gender: 'female' | 'male';
+  voice_speed: number;
+  rotation_rule: 'round_robin_category' | 'balanced_unused' | 'language_paired';
+  duplicate_lookback_days: number;
+}
+
+export interface OrganicV3Catalog {
+  categories: string[];
+  v3_formats: string[];
+  design_styles: string[];
+}
+
 export interface OrganicContentConfig {
   id: string;
   workspace_id: string;
@@ -2759,6 +2781,9 @@ export interface OrganicContentConfig {
   languages: string[];
   max_posts_per_day: number;
   max_reels_per_day: number;
+  preferences?: OrganicV3Preferences;
+  catalog?: OrganicV3Catalog;
+  notifications_enabled?: boolean;
   last_planned_date_ist: string | null;
   last_run_at: string | null;
   last_error: string;
@@ -2789,6 +2814,7 @@ export interface OrganicContentPost {
   category: string;
   language: 'en' | 'ta' | 'bilingual';
   content_format: 'image' | 'carousel' | 'reel';
+  v3_format?: string;
   hook: string;
   script_slides: OrganicSlide[];
   caption: string;
@@ -2805,6 +2831,8 @@ export interface OrganicContentPost {
   scheduled_for: string | null;
   slot_time_ist: string;
   status: string;
+  failure_classification?: string;
+  next_eligible_at?: string | null;
   is_dry_run: boolean;
   retry_count: number;
   meta_creation_id: string;
@@ -2813,6 +2841,7 @@ export interface OrganicContentPost {
   published_url: string;
   published_at: string | null;
   last_error: string;
+  diagnostics?: Record<string, unknown>;
   impressions: number | null;
   reach: number | null;
   likes: number | null;
@@ -2896,6 +2925,7 @@ export function configureOrganicMode(
     schedule_slots: OrganicScheduleSlot[];
     max_posts_per_day: number;
     max_reels_per_day: number;
+    preferences: Partial<OrganicV3Preferences>;
   }>
 ): Promise<{ ok: boolean; config: OrganicContentConfig; error?: string }> {
   return apiRequest(baseUrl, '/automation/organic/configure/', {
@@ -2907,7 +2937,14 @@ export function configureOrganicMode(
 export function generateOrganicPost(
   baseUrl: string,
   workspaceId: string,
-  payload: { content_format: 'image' | 'carousel' | 'reel'; language: 'en' | 'ta' | 'bilingual'; enqueue_render?: boolean }
+  payload: {
+    content_format: 'image' | 'carousel' | 'reel';
+    language: 'en' | 'ta' | 'bilingual';
+    category?: string;
+    v3_format?: string;
+    design_style?: string;
+    enqueue_render?: boolean;
+  }
 ): Promise<{ ok: boolean; created: boolean; post: OrganicContentPost; render_job_id?: string | null }> {
   return apiRequest(baseUrl, '/automation/organic/generate/', {
     method: 'POST',
@@ -2944,6 +2981,23 @@ export function retryOrganicPost(
   });
 }
 
+export function regenerateOrganicPost(
+  baseUrl: string,
+  workspaceId: string,
+  postId: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  render_job_id?: string;
+  design_style?: string;
+  regeneration_count?: number;
+}> {
+  return apiRequest(baseUrl, `/automation/organic/posts/${encodeURIComponent(postId)}/regenerate/`, {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId }),
+  });
+}
+
 export function skipOrganicPost(
   baseUrl: string,
   workspaceId: string,
@@ -2954,5 +3008,63 @@ export function skipOrganicPost(
     body: JSON.stringify({ workspace: workspaceId }),
   });
 }
+
+// ---------------------------------------------------------------------------
+// V7 Health Monitor (22 Subsystems) & Authorized Media Library
+// ---------------------------------------------------------------------------
+
+export function fetchAutomationHealth(baseUrl: string, workspaceId: string): Promise<V7HealthReport> {
+  return apiRequest<V7HealthReport>(
+    baseUrl,
+    `/automation/health/?workspace=${encodeURIComponent(workspaceId)}`,
+    { method: 'GET' }
+  );
+}
+
+export function runAutomationHealthTests(
+  baseUrl: string,
+  workspaceId: string,
+  includeLiveProbes = false
+): Promise<V7ConnectionTestResponse> {
+  return apiRequest<V7ConnectionTestResponse>(baseUrl, '/automation/health/test/', {
+    method: 'POST',
+    body: JSON.stringify({ workspace: workspaceId, include_live_probes: includeLiveProbes }),
+  });
+}
+
+export function fetchAuthorizedMediaLibrary(
+  baseUrl: string,
+  workspaceId: string,
+  opts?: { category?: string; provider?: string; include_blacklisted?: boolean; limit?: number }
+): Promise<AuthorizedMediaLibraryResponse> {
+  const qs = new URLSearchParams({ workspace: workspaceId });
+  if (opts?.category) qs.set('category', opts.category);
+  if (opts?.provider) qs.set('provider', opts.provider);
+  if (opts?.include_blacklisted !== undefined) {
+    qs.set('include_blacklisted', opts.include_blacklisted ? 'true' : 'false');
+  }
+  if (opts?.limit) qs.set('limit', String(opts.limit));
+  return apiRequest<AuthorizedMediaLibraryResponse>(
+    baseUrl,
+    `/automation/media-library/?${qs.toString()}`,
+    { method: 'GET' }
+  );
+}
+
+export function toggleAuthorizedMediaAsset(
+  baseUrl: string,
+  workspaceId: string,
+  assetId: string,
+  isBlacklisted?: boolean
+): Promise<{ ok: boolean; id: string; asset_key: string; is_blacklisted: boolean; error?: string }> {
+  return apiRequest(baseUrl, `/automation/media-library/${encodeURIComponent(assetId)}/toggle/`, {
+    method: 'POST',
+    body: JSON.stringify({
+      workspace: workspaceId,
+      ...(isBlacklisted !== undefined ? { is_blacklisted: isBlacklisted } : {}),
+    }),
+  });
+}
+
 
 

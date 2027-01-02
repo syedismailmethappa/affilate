@@ -27,3 +27,9 @@ Free tiers are suitable for preview, staging, and low-volume testing, not unlimi
 - **Gemini API Free Tier**: Rate limits (RPM/RPD) apply; model selection is configurable via `GEMINI_DEFAULT_MODEL`.
 - **Cloudinary Free**: Monthly credit limits cover transformations, storage, and bandwidth.
 - **External Approvals Required**: Amazon Associates PA-API 5.0, Cuelinks, Admitad, vCommission, and Meta Instagram Content Publishing require official account/app review before live API access becomes active.
+- **Neon Storage Guard**: Configure `FREE_NEON_STORAGE_MB_LIMIT=512` to track PostgreSQL footprint inside `/api/v1/automation/free-tier/` and `/api/v1/automation/health/`.
+
+## V7 Upgrade & Migration Notes
+- Run `python manage.py migrate` to apply `0005_v7_platform_upgrade` (adds `WAITING_FOR_PROVIDER` / `WAITING_FOR_QUOTA` / `NEEDS_REVIEW` states, `OrganicContentConfig.preferences`, `ProviderRateLimitState`, and `AuthorizedMediaAsset` while preserving existing `OrganicNotificationDelivery` index names from `0004`).
+- Inspect the 22-subsystem V7 health dashboard in **Automation Center** or via `/health` and `/quotas` in Telegram. See `docs/V7_ARCHITECTURE_AND_RUNBOOK.md` for full details.
+

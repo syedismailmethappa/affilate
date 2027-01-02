@@ -481,7 +481,17 @@ export interface AutomationJobRecord {
   id: string;
   workspace: string;
   job_type: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'skipped' | 'cancelled' | 'awaiting_review';
+  status:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'skipped'
+    | 'cancelled'
+    | 'awaiting_review'
+    | 'waiting_for_provider'
+    | 'waiting_for_quota'
+    | 'needs_review';
   idempotency_key: string;
   payload: Record<string, unknown>;
   scheduled_for: string;
@@ -492,6 +502,8 @@ export interface AutomationJobRecord {
   heartbeat_at?: string | null;
   error_class?: string;
   failure_reason?: string;
+  failure_classification?: string;
+  next_eligible_at?: string | null;
   requires_reconciliation?: boolean;
   created_at: string;
   updated_at: string;
@@ -694,9 +706,20 @@ export interface FreeTierQuotaStatus {
   };
   checked_at_ist: string;
   month_ist: string;
+  next_daily_reset_ist?: string;
+  next_monthly_reset_ist?: string;
   generation_paused: boolean;
   paused_resources: string[];
   pause_reasons: string[];
+  provider_rate_limits?: Record<
+    string,
+    {
+      calls_today: number;
+      consecutive_errors: number;
+      cooling_down: boolean;
+      cooldown_until: string | null;
+    }
+  >;
   quotas: {
     github_actions: {
       label: string;
@@ -716,6 +739,7 @@ export interface FreeTierQuotaStatus {
       monthly_uploads: number;
       monthly_uploads_limit: number;
       workspace_assets: number;
+      bandwidth_used_mb?: number | null;
       usage_pct: number;
       pause_at_pct: number;
       paused: boolean;
@@ -730,6 +754,12 @@ export interface FreeTierQuotaStatus {
       usage_pct: number;
       pause_at_pct: number;
       paused: boolean;
+    };
+    neon_database?: {
+      vendor: string;
+      storage_mb: number | null;
+      limit_mb: number;
+      usage_pct: number;
     };
   };
 }
@@ -782,3 +812,76 @@ export interface BulkReviewResponse {
   errors: Array<{ draft_id: string; error: string }>;
   drafts: unknown[];
 }
+
+export type V7SubsystemStatus = 'healthy' | 'degraded' | 'paused' | 'unconfigured' | 'error';
+
+export interface V7SubsystemHealth {
+  id: string;
+  name: string;
+  category: string;
+  status: V7SubsystemStatus;
+  last_run: string | null;
+  next_run: string | null;
+  last_error: string;
+  root_cause: string;
+  recovery_action: string;
+  details: Record<string, unknown>;
+}
+
+export interface V7HealthReport {
+  checked_at_ist: string;
+  workspace_id: string;
+  workspace_name: string;
+  overall_status: 'healthy' | 'degraded' | 'error';
+  counts: {
+    total: number;
+    healthy: number;
+    degraded: number;
+    paused: number;
+    unconfigured: number;
+    error: number;
+  };
+  subsystems: V7SubsystemHealth[];
+  free_tier: FreeTierQuotaStatus;
+}
+
+export interface V7ConnectionTestResponse {
+  ok: boolean;
+  tested_at_ist: string;
+  live_probes: boolean;
+  results: Array<{
+    id: string;
+    name: string;
+    ok: boolean;
+    detail: string;
+  }>;
+}
+
+export interface AuthorizedMediaAssetItem {
+  id: string;
+  asset_key: string;
+  provider: string;
+  media_kind: string;
+  subject_tags: string[];
+  category: string;
+  title: string;
+  source_url: string;
+  source_page_url: string;
+  cloudinary_url: string;
+  license_name: string;
+  license_url: string;
+  attribution: string;
+  width: number;
+  height: number;
+  reuse_count: number;
+  is_blacklisted: boolean;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface AuthorizedMediaLibraryResponse {
+  total: number;
+  usable: number;
+  results: AuthorizedMediaAssetItem[];
+}
+

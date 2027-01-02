@@ -46,6 +46,9 @@ import {
   Product,
   PublishingSlot,
   ScheduledPostRecord,
+  V7ConnectionTestResponse,
+  V7HealthReport,
+  V7SubsystemHealth,
   WorkspaceApiRecord,
   WorkspaceConfig,
 } from '../types';
@@ -61,6 +64,7 @@ import {
   configureAutopilotV6,
   createPublishingSlot,
   deletePublishingSlot,
+  fetchAutomationHealth,
   fetchAutomationJobs,
   fetchAutopilotV6Status,
   fetchDailyCampaign,
@@ -75,6 +79,7 @@ import {
   requestDraftChanges,
   retryAutomationJob,
   runAutopilotV6Cycle,
+  runAutomationHealthTests,
   runDailyPreparation,
   runScheduledPostDryRun,
   seedDefaultPublishingSlots,
@@ -243,6 +248,8 @@ interface NormalizedQueueJob {
   workerId: string;
   errorClass: string;
   failureReason: string;
+  failureClassification: string;
+  nextEligibleAt: string | null;
   requiresReconciliation: boolean;
   stage: string;
   progressPct: number;
@@ -273,6 +280,8 @@ function normalizeLiveJob(job: AutomationJobRecord): NormalizedQueueJob {
     workerId: job.worker_id || '',
     errorClass: job.error_class || '',
     failureReason: job.failure_reason || '',
+    failureClassification: job.failure_classification || '',
+    nextEligibleAt: job.next_eligible_at || null,
     requiresReconciliation: Boolean(job.requires_reconciliation),
     stage: typeof payload.stage === 'string' ? payload.stage : job.status,
     progressPct,
@@ -299,6 +308,8 @@ function normalizePreviewJob(job: AutomationJob): NormalizedQueueJob {
     workerId: '',
     errorClass: '',
     failureReason: job.failureReason || '',
+    failureClassification: '',
+    nextEligibleAt: null,
     requiresReconciliation: Boolean(job.requiresReconciliation),
     stage: job.status,
     progressPct,
@@ -1087,6 +1098,10 @@ export function AutomationCenterView({
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [liveAuthModalOpen, setLiveAuthModalOpen] = useState(false);
   const [liveAuthPhrase, setLiveAuthPhrase] = useState('');
+  const [healthCategory, setHealthCategory] = useState<string>('all');
+  const [includeLiveProbes, setIncludeLiveProbes] = useState(false);
+  const [healthTesting, setHealthTesting] = useState(false);
+  const [healthTestResult, setHealthTestResult] = useState<V7ConnectionTestResponse | null>(null);
 
   const liveWorkspaceQuery = useQuery({
     queryKey: ['workspace-detail', workspace.apiBaseUrl, liveWorkspaceId],
@@ -1118,9 +1133,16 @@ export function AutomationCenterView({
     enabled: isLive,
   });
 
+  const healthQuery = useQuery<V7HealthReport>({
+    queryKey: ['automation-health', workspace.apiBaseUrl, liveWorkspaceId],
+    queryFn: () => fetchAutomationHealth(workspace.apiBaseUrl, liveWorkspaceId!),
+    enabled: isLive,
+  });
+
   const freeTier: FreeTierQuotaStatus | null =
-    freeTierQuery.data ?? liveCampaignQuery.data?.free_tier ?? null;
+    freeTierQuery.data ?? healthQuery.data?.free_tier ?? liveCampaignQuery.data?.free_tier ?? null;
   const autopilotV6 = autopilotV6Query.data ?? null;
+  const healthReport = healthQuery.data ?? null;
 
   const wsRecord = liveWorkspaceQuery.data ?? null;
   const safeguards =
@@ -1338,7 +1360,8 @@ export function AutomationCenterView({
     try {
       const fresh = await fetchFreeTierStatus(workspace.apiBaseUrl, liveWorkspaceId, true);
       queryClient.setQueryData(['free-tier-status', workspace.apiBaseUrl, liveWorkspaceId], fresh);
-      onNotify?.('Updated GitHub Actions, Cloudinary, and Gemini free-tier usage.');
+      await queryClient.invalidateQueries({ queryKey: ['automation-health', workspace.apiBaseUrl, liveWorkspaceId] });
+      onNotify?.('Updated GitHub Actions, Cloudinary, Neon, and Gemini free-tier usage.');
     } catch (err) {
       setCampaignFeedback({
         tone: 'err',
@@ -1346,6 +1369,34 @@ export function AutomationCenterView({
       });
     } finally {
       setCampaignBusy(null);
+    }
+  };
+
+  const handleRunHealthTests = async () => {
+    if (!isLive || !liveWorkspaceId) return;
+    setHealthTesting(true);
+    try {
+      const res = await runAutomationHealthTests(
+        workspace.apiBaseUrl,
+        liveWorkspaceId,
+        includeLiveProbes
+      );
+      setHealthTestResult(res);
+      await queryClient.invalidateQueries({
+        queryKey: ['automation-health', workspace.apiBaseUrl, liveWorkspaceId],
+      });
+      onNotify?.(
+        res.ok
+          ? `All ${res.results.length} V7 connection checks passed.`
+          : 'Connection test completed with warnings — review subsystem diagnostics.'
+      );
+    } catch (err) {
+      setCampaignFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'Unable to run connection tests.',
+      });
+    } finally {
+      setHealthTesting(false);
     }
   };
 
@@ -1870,11 +1921,11 @@ export function AutomationCenterView({
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
             <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold">GitHub Actions</span>
-                <span className={`font-mono ${freeTier.quotas.github_actions.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                <span className={`font-mono tabular-nums ${freeTier.quotas.github_actions.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
                   {freeTier.quotas.github_actions.usage_pct}%
                 </span>
               </div>
@@ -1882,7 +1933,7 @@ export function AutomationCenterView({
                 value={freeTier.quotas.github_actions.usage_pct}
                 tone={freeTier.quotas.github_actions.paused ? 'amber' : 'emerald'}
               />
-              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {freeTier.quotas.github_actions.used} / {freeTier.quotas.github_actions.limit} min · {freeTier.quotas.github_actions.runs_this_month} run(s)
               </p>
             </div>
@@ -1890,7 +1941,7 @@ export function AutomationCenterView({
             <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold">Cloudinary Free Tier</span>
-                <span className={`font-mono ${freeTier.quotas.cloudinary.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                <span className={`font-mono tabular-nums ${freeTier.quotas.cloudinary.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
                   {freeTier.quotas.cloudinary.usage_pct}%
                 </span>
               </div>
@@ -1898,15 +1949,18 @@ export function AutomationCenterView({
                 value={freeTier.quotas.cloudinary.usage_pct}
                 tone={freeTier.quotas.cloudinary.paused ? 'amber' : 'blue'}
               />
-              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {freeTier.quotas.cloudinary.storage_mb} / {freeTier.quotas.cloudinary.storage_limit_mb} MB · {freeTier.quotas.cloudinary.monthly_uploads}/{freeTier.quotas.cloudinary.monthly_uploads_limit} uploads
+                {typeof freeTier.quotas.cloudinary.bandwidth_used_mb === 'number'
+                  ? ` · ${freeTier.quotas.cloudinary.bandwidth_used_mb} MB bw`
+                  : ''}
               </p>
             </div>
 
             <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold">Gemini Free Text (IST)</span>
-                <span className={`font-mono ${freeTier.quotas.gemini_free_tier.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                <span className={`font-mono tabular-nums ${freeTier.quotas.gemini_free_tier.paused ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
                   {freeTier.quotas.gemini_free_tier.usage_pct}%
                 </span>
               </div>
@@ -1914,13 +1968,239 @@ export function AutomationCenterView({
                 value={freeTier.quotas.gemini_free_tier.usage_pct}
                 tone={freeTier.quotas.gemini_free_tier.paused ? 'amber' : 'violet'}
               />
-              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {freeTier.quotas.gemini_free_tier.used} / {freeTier.quotas.gemini_free_tier.limit} reqs today · {freeTier.quotas.gemini_free_tier.model}
               </p>
             </div>
+
+            <div className="p-3.5 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Neon PostgreSQL</span>
+                <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {freeTier.quotas.neon_database ? `${freeTier.quotas.neon_database.usage_pct}%` : '—'}
+                </span>
+              </div>
+              <ProgressBar
+                value={freeTier.quotas.neon_database?.usage_pct ?? 0}
+                tone={(freeTier.quotas.neon_database?.usage_pct ?? 0) >= 85 ? 'amber' : 'emerald'}
+              />
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {freeTier.quotas.neon_database?.storage_mb != null
+                  ? `${freeTier.quotas.neon_database.storage_mb} / ${freeTier.quotas.neon_database.limit_mb} MB`
+                  : `Vendor: ${freeTier.quotas.neon_database?.vendor ?? 'postgresql'}`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-200/70 dark:border-slate-800/70">
+            <div className="font-mono tabular-nums">
+              {freeTier.next_daily_reset_ist
+                ? `Daily reset: ${formatIst(freeTier.next_daily_reset_ist)}`
+                : 'Daily reset: 00:00 IST'}
+              {freeTier.next_monthly_reset_ist
+                ? ` · Monthly reset: ${formatIst(freeTier.next_monthly_reset_ist)}`
+                : ''}
+            </div>
+            {freeTier.provider_rate_limits && Object.keys(freeTier.provider_rate_limits).length > 0 && (
+              <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                {Object.entries(freeTier.provider_rate_limits).map(([prov, info]) => (
+                  <span
+                    key={prov}
+                    className={
+                      info.cooling_down
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }
+                  >
+                    {prov.replace(/_/g, ' ')}: {info.calls_today} calls
+                    {info.cooling_down && info.cooldown_until
+                      ? ` · Cooldown until ${formatIst(info.cooldown_until)}`
+                      : ''}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}
+
+      {/* V7 Platform Health Monitor (22 Subsystems) */}
+      {isLive && healthReport && (() => {
+        const categories = ['all', ...Array.from(new Set(healthReport.subsystems.map((s) => s.category)))];
+        const visibleSubsystems =
+          healthCategory === 'all'
+            ? healthReport.subsystems
+            : healthReport.subsystems.filter((s) => s.category === healthCategory);
+
+        const statusStyle = (st: V7SubsystemHealth['status']) => {
+          switch (st) {
+            case 'healthy':
+              return { label: 'Healthy', cls: 'text-emerald-600 dark:text-emerald-400' };
+            case 'degraded':
+              return { label: 'Degraded', cls: 'text-amber-600 dark:text-amber-400' };
+            case 'paused':
+              return { label: 'Paused', cls: 'text-blue-600 dark:text-blue-400' };
+            case 'error':
+              return { label: 'Error', cls: 'text-rose-600 dark:text-rose-400' };
+            default:
+              return { label: 'Unconfigured', cls: 'text-slate-500 dark:text-slate-400' };
+          }
+        };
+
+        return (
+          <section className="bg-white dark:bg-[#0C1527] border border-slate-200/90 dark:border-slate-800/80 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                  <h2 className="text-sm font-semibold">
+                    System Health Monitor ({healthReport.counts.total} Subsystems)
+                  </h2>
+                  <span
+                    className={`text-xs font-mono uppercase font-semibold ${
+                      healthReport.overall_status === 'error'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : healthReport.overall_status === 'degraded'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {healthReport.overall_status}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {healthReport.counts.healthy} healthy · {healthReport.counts.paused} paused ·{' '}
+                  {healthReport.counts.degraded} degraded · {healthReport.counts.unconfigured} unconfigured ·{' '}
+                  {healthReport.counts.error} error · Checked {formatIst(healthReport.checked_at_ist)}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={includeLiveProbes}
+                    onChange={(e) => setIncludeLiveProbes(e.target.checked)}
+                    className="accent-emerald-600"
+                  />
+                  Include live probes
+                </label>
+                <button
+                  type="button"
+                  disabled={healthTesting}
+                  onClick={handleRunHealthTests}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {healthTesting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  Run Connection Tests
+                </button>
+                <button
+                  type="button"
+                  disabled={healthQuery.isFetching}
+                  onClick={() => healthQuery.refetch()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${healthQuery.isFetching ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            {healthTestResult && (
+              <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#060D1A] space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    Connection Diagnostics ({healthTestResult.live_probes ? 'Live + Config' : 'Safe Local + Config'})
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                    {formatIst(healthTestResult.tested_at_ist)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  {healthTestResult.results.map((item) => (
+                    <div
+                      key={item.id}
+                      className="px-2.5 py-2 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0C1527]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium truncate">{item.name}</span>
+                        <span
+                          className={`text-[11px] font-mono font-semibold ${
+                            item.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {item.ok ? 'PASS' : 'FAIL'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                        {item.detail}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {categories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setHealthCategory(cat)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md border whitespace-nowrap ${
+                    healthCategory === cat
+                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  {cat === 'all' ? `All (${healthReport.subsystems.length})` : cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {visibleSubsystems.map((sub) => {
+                const st = statusStyle(sub.status);
+                return (
+                  <div
+                    key={sub.id}
+                    className="p-3 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-[#060D1A] space-y-1 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {sub.name}
+                      </span>
+                      <span className={`font-mono text-[11px] font-semibold shrink-0 ${st.cls}`}>
+                        {st.label}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                      {sub.category}
+                      {sub.last_run ? ` · Last ${formatIst(sub.last_run)}` : ''}
+                      {sub.next_run ? ` · Next ${formatIst(sub.next_run)}` : ''}
+                    </div>
+                    {(sub.last_error || sub.root_cause) && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate">
+                        {sub.root_cause ? `${sub.root_cause}: ` : ''}
+                        {sub.last_error}
+                      </p>
+                    )}
+                    {sub.recovery_action && (
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {sub.recovery_action}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Daily Campaign Planner (Today & Tomorrow IST) */}
       {isLive && (
@@ -2807,7 +3087,7 @@ export function PublishingQueueView({
     retryMutation.isPending || cancelMutation.isPending || reconcileMutation.isPending;
 
   const statusTextColor = (job: NormalizedQueueJob) => {
-    if (job.requiresReconciliation) return 'text-amber-600 dark:text-amber-400';
+    if (job.requiresReconciliation || job.status === 'needs_review') return 'text-amber-600 dark:text-amber-400';
     switch (job.status) {
       case 'completed':
         return 'text-emerald-600 dark:text-emerald-400';
@@ -2815,6 +3095,8 @@ export function PublishingQueueView({
         return 'text-blue-600 dark:text-blue-400';
       case 'queued':
       case 'pending':
+      case 'waiting_for_provider':
+      case 'waiting_for_quota':
         return 'text-violet-600 dark:text-violet-400';
       case 'failed':
       case 'dead_letter':
@@ -3653,6 +3935,9 @@ export function PublishingQueueView({
           <option value="all">All statuses</option>
           <option value="queued">Queued</option>
           <option value="running">Running</option>
+          <option value="waiting_for_provider">Waiting for provider</option>
+          <option value="waiting_for_quota">Waiting for quota</option>
+          <option value="needs_review">Needs review</option>
           <option value="completed">Completed</option>
           <option value="failed">Failed / Dead-letter</option>
           <option value="cancelled">Cancelled</option>
@@ -3750,13 +4035,14 @@ export function PublishingQueueView({
                               {job.jobType.replace(/_/g, ' ')}
                             </p>
                             {job.failureReason ? (
-                              <p className="text-[11px] text-rose-500 truncate max-w-[240px]">
-                                {job.errorClass ? `${job.errorClass}: ` : ''}
+                              <p className="text-[11px] text-rose-500 truncate max-w-[260px]">
+                                {job.failureClassification ? `${job.failureClassification} · ` : job.errorClass ? `${job.errorClass}: ` : ''}
                                 {job.failureReason}
                               </p>
                             ) : (
                               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                                 Stage: {job.stage.replace(/_/g, ' ')}
+                                {job.nextEligibleAt ? ` · Eligible ${formatIst(job.nextEligibleAt)}` : ''}
                               </p>
                             )}
                           </div>
@@ -3979,14 +4265,19 @@ export function PublishingQueueView({
               </div>
             </div>
 
-            {/* Failure diagnostics */}
-            {(selectedJob.errorClass || selectedJob.failureReason) && (
+            {/* Failure & Deferral diagnostics */}
+            {(selectedJob.errorClass || selectedJob.failureReason || selectedJob.failureClassification || selectedJob.nextEligibleAt) && (
               <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 space-y-1">
                 <p className="font-semibold text-rose-700 dark:text-rose-300">
-                  Failure Diagnostics {selectedJob.errorClass ? `(${selectedJob.errorClass})` : ''}
+                  Diagnostics {selectedJob.failureClassification ? `[${selectedJob.failureClassification}]` : selectedJob.errorClass ? `(${selectedJob.errorClass})` : ''}
                 </p>
+                {selectedJob.nextEligibleAt && (
+                  <p className="text-[11px] font-mono text-amber-700 dark:text-amber-300">
+                    Next automatic eligibility: {formatIst(selectedJob.nextEligibleAt)}
+                  </p>
+                )}
                 <p className="text-rose-700/90 dark:text-rose-200 leading-relaxed">
-                  {selectedJob.failureReason || 'Job failed without additional diagnostics.'}
+                  {selectedJob.failureReason || 'Deferred or failed without additional diagnostics.'}
                 </p>
               </div>
             )}

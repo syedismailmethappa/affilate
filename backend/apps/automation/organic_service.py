@@ -35,12 +35,14 @@ from .models import (
 from .organic_planner import (
     CAROUSEL_CONTENT_LAYOUTS,
     DESIGN_STYLES,
+    ORGANIC_CATEGORIES,
+    V3_CONTENT_FORMATS,
     build_organic_post_draft,
     evaluate_organic_quality_gate,
     select_next_organic_topic,
 )
 from .publisher import fetch_organic_post_insights, publish_organic_post_to_instagram
-from .queue import enqueue_job
+from .queue import enqueue_job, resume_waiting_jobs
 
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -71,6 +73,77 @@ def _get_server_live_gates() -> dict[str, Any]:
     }
 
 
+DEFAULT_ORGANIC_PREFERENCES: dict[str, Any] = {
+    "enabled_weekdays": [0, 1, 2, 3, 4, 5, 6],
+    "enabled_categories": list(ORGANIC_CATEGORIES),
+    "preferred_formats": ["tip_carousel", "comparison_carousel", "quick_explainer_reel", "bilingual_breakdown"],
+    "preferred_design_styles": [s["id"] for s in DESIGN_STYLES],
+    "reel_duration_target_seconds": 22,
+    "voice_mode": "voiceover",
+    "voice_gender": "female",
+    "voice_speed": 1.0,
+    "rotation_rule": "round_robin_category",
+    "duplicate_lookback_days": 60,
+}
+
+
+def normalize_organic_preferences(raw: Any) -> dict[str, Any]:
+    data = dict(DEFAULT_ORGANIC_PREFERENCES)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("enabled_weekdays"), list):
+            days = []
+            for d in raw["enabled_weekdays"]:
+                try:
+                    di = int(d)
+                    if 0 <= di <= 6 and di not in days:
+                        days.append(di)
+                except (TypeError, ValueError):
+                    continue
+            if days:
+                data["enabled_weekdays"] = sorted(days)
+        if isinstance(raw.get("enabled_categories"), list):
+            cats = [str(c).strip() for c in raw["enabled_categories"] if str(c).strip() in ORGANIC_CATEGORIES]
+            if cats:
+                data["enabled_categories"] = list(dict.fromkeys(cats))
+        if isinstance(raw.get("preferred_formats"), list):
+            fmts = [str(f).strip() for f in raw["preferred_formats"] if str(f).strip() in V3_CONTENT_FORMATS]
+            if fmts:
+                data["preferred_formats"] = list(dict.fromkeys(fmts))
+        valid_styles = {s["id"] for s in DESIGN_STYLES}
+        if isinstance(raw.get("preferred_design_styles"), list):
+            styles = [str(s).strip() for s in raw["preferred_design_styles"] if str(s).strip() in valid_styles]
+            if styles:
+                data["preferred_design_styles"] = list(dict.fromkeys(styles))
+        if "reel_duration_target_seconds" in raw:
+            try:
+                dur = int(raw["reel_duration_target_seconds"])
+                data["reel_duration_target_seconds"] = max(15, min(30, dur))
+            except (TypeError, ValueError):
+                pass
+        vm = str(raw.get("voice_mode") or data["voice_mode"]).strip().lower()
+        if vm in ("voiceover", "music_only"):
+            data["voice_mode"] = vm
+        vg = str(raw.get("voice_gender") or data["voice_gender"]).strip().lower()
+        if vg in ("female", "male"):
+            data["voice_gender"] = vg
+        if "voice_speed" in raw:
+            try:
+                spd = float(raw["voice_speed"])
+                data["voice_speed"] = round(max(0.85, min(1.25, spd)), 2)
+            except (TypeError, ValueError):
+                pass
+        rr = str(raw.get("rotation_rule") or data["rotation_rule"]).strip().lower()
+        if rr in ("round_robin_category", "balanced_unused", "language_paired"):
+            data["rotation_rule"] = rr
+        if "duplicate_lookback_days" in raw:
+            try:
+                dl = int(raw["duplicate_lookback_days"])
+                data["duplicate_lookback_days"] = max(7, min(365, dl))
+            except (TypeError, ValueError):
+                pass
+    return data
+
+
 def get_or_create_organic_config(workspace: Workspace) -> OrganicContentConfig:
     cfg, _ = OrganicContentConfig.objects.get_or_create(
         workspace=workspace,
@@ -84,6 +157,7 @@ def get_or_create_organic_config(workspace: Workspace) -> OrganicContentConfig:
             "languages": ["en", "ta"],
             "max_posts_per_day": 3,
             "max_reels_per_day": 2,
+            "preferences": dict(DEFAULT_ORGANIC_PREFERENCES),
         },
     )
     return cfg
@@ -159,6 +233,29 @@ def configure_organic_mode(
     if "max_reels_per_day" in data:
         cfg.max_reels_per_day = max(0, min(3, int(data["max_reels_per_day"])))
         update_fields.append("max_reels_per_day")
+
+    pref_patch: dict[str, Any] = {}
+    if isinstance(data.get("preferences"), dict):
+        pref_patch.update(data["preferences"])
+    for direct_key in (
+        "enabled_weekdays",
+        "enabled_categories",
+        "preferred_formats",
+        "preferred_design_styles",
+        "reel_duration_target_seconds",
+        "voice_mode",
+        "voice_gender",
+        "voice_speed",
+        "rotation_rule",
+        "duplicate_lookback_days",
+    ):
+        if direct_key in data:
+            pref_patch[direct_key] = data[direct_key]
+    if pref_patch:
+        merged_prefs = dict(cfg.preferences or {})
+        merged_prefs.update(pref_patch)
+        cfg.preferences = normalize_organic_preferences(merged_prefs)
+        update_fields.append("preferences")
 
     if "live_publishing_enabled" in data:
         wants_live = bool(data["live_publishing_enabled"])
@@ -616,33 +713,64 @@ def generate_organic_post(
     content_format: str = "carousel",
     language: str = "en",
     preferred_category: str | None = None,
+    v3_format: str | None = None,
+    design_style: str | None = None,
     scheduled_for: datetime | None = None,
     slot_time_ist: str = "",
     idempotency_key: str | None = None,
     enqueue_render: bool = False,
 ) -> dict[str, Any]:
-    """Generate a single original, duplicate-checked OrganicContentPost."""
+    """Generate a single original, duplicate-checked OrganicContentPost using V3 topic bank & preferences."""
     cfg = get_or_create_organic_config(workspace)
+    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None))
 
     if idempotency_key:
         existing = OrganicContentPost.objects.filter(idempotency_key=idempotency_key).first()
         if existing:
             return {"ok": True, "created": False, "post": existing}
 
-    recent_qs = OrganicContentPost.objects.filter(workspace=workspace).order_by("-created_at")[:40]
+    lookback_days = int(prefs.get("duplicate_lookback_days", 60) or 60)
+    cutoff = timezone.now() - timedelta(days=lookback_days)
+    recent_qs = list(
+        OrganicContentPost.objects.filter(workspace=workspace, created_at__gte=cutoff).order_by("-created_at")[:250]
+    )
     used_keys = {p.topic_key for p in recent_qs if p.topic_key}
-    recent_captions = [p.caption for p in recent_qs if p.caption]
+    recent_captions = [p.caption for p in recent_qs[:50] if p.caption]
+    recent_titles = [p.topic_title for p in recent_qs[:60] if p.topic_title]
     recent_hashes = {p.caption_hash for p in recent_qs if p.caption_hash}
+
+    enabled_cats = prefs.get("enabled_categories") or list(ORGANIC_CATEGORIES)
+    chosen_v3_fmt = v3_format
+    if not chosen_v3_fmt and prefs.get("preferred_formats"):
+        pref_fmts = list(prefs["preferred_formats"])
+        if content_format == "reel":
+            chosen_v3_fmt = "quick_explainer_reel"
+        elif content_format == "image":
+            chosen_v3_fmt = "single_insight_card"
+        else:
+            carousel_prefs = [f for f in pref_fmts if f not in ("quick_explainer_reel", "single_insight_card")]
+            if carousel_prefs:
+                chosen_v3_fmt = carousel_prefs[len(used_keys) % len(carousel_prefs)]
+
+    style_choices = (
+        [design_style.strip()]
+        if isinstance(design_style, str) and design_style.strip()
+        else prefs.get("preferred_design_styles")
+    )
 
     topic = select_next_organic_topic(
         used_topic_keys=used_keys,
         preferred_category=preferred_category,
+        enabled_categories=enabled_cats,
         recent_captions=recent_captions,
+        recent_titles=recent_titles,
     )
     draft = build_organic_post_draft(
         topic=topic,
         language=language,
         content_format=content_format,
+        v3_format=chosen_v3_fmt,
+        preferred_design_styles=style_choices,
         brand_name=cfg.brand_name,
         instagram_handle=cfg.instagram_handle,
         used_topic_keys=used_keys,
@@ -655,6 +783,8 @@ def generate_organic_post(
             topic=topic,
             language=language,
             content_format=content_format,
+            v3_format=chosen_v3_fmt,
+            preferred_design_styles=style_choices,
             brand_name=cfg.brand_name,
             instagram_handle=cfg.instagram_handle,
             used_topic_keys=used_keys,
@@ -682,6 +812,7 @@ def generate_organic_post(
         quality_passed=draft["quality_passed"],
         quality_errors=draft["quality_errors"],
         quality_score=draft["quality_score"],
+        diagnostics={"v3_format": draft.get("v3_format"), "design_style": draft.get("design_style")},
         scheduled_for=scheduled_for,
         slot_time_ist=slot_time_ist,
         idempotency_key=final_idem,
@@ -709,8 +840,18 @@ def ensure_daily_organic_plan(
 ) -> dict[str, Any]:
     """Idempotently plan daily Organic Content slots in Asia/Kolkata without exceeding daily quotas."""
     cfg = get_or_create_organic_config(workspace)
+    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None))
     now_ist = _get_ist_now()
     day = target_date_ist or now_ist.date()
+
+    enabled_weekdays = set(prefs.get("enabled_weekdays") or [0, 1, 2, 3, 4, 5, 6])
+    if day.weekday() not in enabled_weekdays:
+        return {
+            "date_ist": day.isoformat(),
+            "planned_count": 0,
+            "planned": [],
+            "skipped": [{"reason": f"weekday_disabled ({day.strftime('%A')})"}],
+        }
 
     day_start = datetime.combine(day, time(0, 0), tzinfo=IST)
     day_end = day_start + timedelta(days=1)
@@ -803,7 +944,28 @@ def ensure_daily_organic_plan(
 
 
 def recover_missing_organic_render_jobs(workspace: Workspace) -> dict[str, Any]:
-    """Ensure eligible organic posts without media have an active queued/running render job."""
+    """Ensure eligible organic posts (including cooled-down WAITING_FOR_* posts) have an active render job."""
+    now = timezone.now()
+    waiting_posts = list(
+        OrganicContentPost.objects.filter(
+            workspace=workspace,
+            quality_passed=True,
+            status__in=[
+                OrganicContentPost.Status.WAITING_FOR_PROVIDER,
+                OrganicContentPost.Status.WAITING_FOR_QUOTA,
+            ],
+        ).order_by("next_eligible_at", "scheduled_for")[:10]
+    )
+    resumed_waiting: list[str] = []
+    for wp in waiting_posts:
+        if wp.next_eligible_at and wp.next_eligible_at > now:
+            continue
+        wp.status = OrganicContentPost.Status.PREVIEW
+        wp.failure_classification = ""
+        wp.next_eligible_at = None
+        wp.save(update_fields=["status", "failure_classification", "next_eligible_at", "updated_at"])
+        resumed_waiting.append(str(wp.id))
+
     pending_posts = list(
         OrganicContentPost.objects.filter(
             workspace=workspace,
@@ -831,7 +993,12 @@ def recover_missing_organic_render_jobs(workspace: Workspace) -> dict[str, Any]:
         has_active = AutomationJob.objects.filter(
             workspace=workspace,
             job_type=job_type,
-            status__in=[AutomationJob.Status.QUEUED, AutomationJob.Status.RUNNING],
+            status__in=[
+                AutomationJob.Status.QUEUED,
+                AutomationJob.Status.RUNNING,
+                AutomationJob.Status.WAITING_FOR_PROVIDER,
+                AutomationJob.Status.WAITING_FOR_QUOTA,
+            ],
             payload__organic_post_id=str(post.id),
         ).exists()
         if has_active:
@@ -843,7 +1010,12 @@ def recover_missing_organic_render_jobs(workspace: Workspace) -> dict[str, Any]:
         job = _queue_organic_render_job(post, allow_retry_suffix=True)
         if job and job.status == AutomationJob.Status.QUEUED:
             requeued.append(str(job.id))
-    return {"requeued_count": len(requeued), "requeued_job_ids": requeued, "skipped": skipped}
+    return {
+        "resumed_waiting_count": len(resumed_waiting),
+        "requeued_count": len(requeued),
+        "requeued_job_ids": requeued,
+        "skipped": skipped,
+    }
 
 
 def _emit_pending_organic_render_notifications(workspace: Workspace) -> int:
@@ -942,6 +1114,9 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
             "expired_skipped": [],
         }
         try:
+            # 0. Resume eligible waiting AutomationJobs cleanly before recovery/planning
+            resume_waiting_jobs(now=now)
+
             # 1. Plan today's IST slots (and tomorrow's slots after 18:00 IST so media renders ahead of time).
             plan_res = ensure_daily_organic_plan(ws, target_date_ist=today_ist, enqueue_render=True)
             ws_res["planned"] = plan_res
@@ -950,7 +1125,7 @@ def run_organic_autopilot_tick(*, worker_id: str = "scheduler", workspace_id: st
                     ws, target_date_ist=tomorrow_ist, enqueue_render=True
                 )
 
-            # 2. Recover any pending/orphaned organic render jobs safely.
+            # 2. Recover any pending/orphaned or cooled-down organic render jobs safely.
             ws_res["recovered_render_jobs"] = recover_missing_organic_render_jobs(ws)
 
             # 3. Emit deduplicated Telegram notifications for completed/failed renders.
@@ -1209,6 +1384,7 @@ def regenerate_organic_post(workspace: Workspace, id_or_prefix: str, *, actor=No
 
 def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
     gates = _get_server_live_gates()
+    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None))
     return {
         "id": str(cfg.id),
         "workspace_id": str(cfg.workspace_id),
@@ -1225,6 +1401,12 @@ def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
         "languages": cfg.languages or ["en", "ta"],
         "max_posts_per_day": cfg.max_posts_per_day,
         "max_reels_per_day": cfg.max_reels_per_day,
+        "preferences": prefs,
+        "catalog": {
+            "categories": list(ORGANIC_CATEGORIES),
+            "v3_formats": list(V3_CONTENT_FORMATS),
+            "design_styles": [s["id"] for s in DESIGN_STYLES],
+        },
         "last_planned_date_ist": cfg.last_planned_date_ist.isoformat() if cfg.last_planned_date_ist else None,
         "last_run_at": cfg.last_run_at.isoformat() if cfg.last_run_at else None,
         "last_error": cfg.last_error,
@@ -1234,6 +1416,7 @@ def serialize_organic_config(cfg: OrganicContentConfig) -> dict[str, Any]:
 
 
 def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
+    diag = post.diagnostics if isinstance(post.diagnostics, dict) else {}
     return {
         "id": str(post.id),
         "short_id": str(post.id)[:8],
@@ -1242,6 +1425,7 @@ def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
         "category": post.category,
         "language": post.language,
         "content_format": post.content_format,
+        "v3_format": diag.get("v3_format") or "",
         "hook": post.hook,
         "script_slides": post.script_slides or [],
         "caption": post.caption,
@@ -1258,6 +1442,8 @@ def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
         "scheduled_for": post.scheduled_for.isoformat() if post.scheduled_for else None,
         "slot_time_ist": post.slot_time_ist,
         "status": post.status,
+        "failure_classification": getattr(post, "failure_classification", "") or "",
+        "next_eligible_at": post.next_eligible_at.isoformat() if getattr(post, "next_eligible_at", None) else None,
         "is_dry_run": post.is_dry_run,
         "retry_count": post.retry_count,
         "meta_creation_id": post.meta_creation_id,
@@ -1266,7 +1452,7 @@ def serialize_organic_post(post: OrganicContentPost) -> dict[str, Any]:
         "published_url": post.published_url,
         "published_at": post.published_at.isoformat() if post.published_at else None,
         "last_error": post.last_error,
-        "diagnostics": post.diagnostics or {},
+        "diagnostics": diag,
         "impressions": post.impressions,
         "reach": post.reach,
         "likes": post.likes,

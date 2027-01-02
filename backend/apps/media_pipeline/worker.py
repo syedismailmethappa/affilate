@@ -1240,8 +1240,15 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     """Render an independent OrganicContentPost using Organic Content V2 and upload to Cloudinary."""
     import tempfile
     from pathlib import Path
+    from datetime import datetime, timedelta, timezone as dt_timezone
     from apps.automation.models import OrganicContentConfig, OrganicContentPost
     from apps.automation.organic_planner import evaluate_organic_quality_gate
+    from apps.automation.organic_service import normalize_organic_preferences
+    from apps.automation.queue import (
+        classify_failure,
+        defer_job_for_provider,
+        defer_job_for_quota,
+    )
     from apps.media_pipeline.cloudinary_storage import upload_media_asset
     from apps.media_pipeline.image_renderer import check_raqm_support
     from apps.media_pipeline.organic_renderer_v2 import (
@@ -1261,9 +1268,12 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     cfg = OrganicContentConfig.objects.filter(workspace=job.workspace).first()
     brand_name = cfg.brand_name if cfg else "ISMAA"
     ig_handle = cfg.instagram_handle if cfg else "ismaa_products24l7"
+    prefs = normalize_organic_preferences(getattr(cfg, "preferences", None) if cfg else None)
 
     post.status = OrganicContentPost.Status.RENDERING
-    post.save(update_fields=["status", "updated_at"])
+    post.failure_classification = ""
+    post.next_eligible_at = None
+    post.save(update_fields=["status", "failure_classification", "next_eligible_at", "updated_at"])
 
     v2_ctx = _collect_organic_v2_context(job.workspace, exclude_post_id=post.id)
     slides_input = list(post.script_slides or [])
@@ -1311,7 +1321,17 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
                     saved_scene_selections=saved_selections,
+                    workspace_id=str(job.workspace_id),
+                    post_id=str(post.id),
                     last_used_track_id=v2_ctx["last_used_track_id"],
+                    voice_mode=str(payload.get("voice_mode") or prefs.get("voice_mode") or "voiceover"),
+                    voice_gender=str(payload.get("voice_gender") or prefs.get("voice_gender") or "female"),
+                    voice_speed=float(payload.get("voice_speed") or prefs.get("voice_speed") or 1.0),
+                    reel_duration_target_seconds=float(
+                        payload.get("reel_duration_target_seconds")
+                        or prefs.get("reel_duration_target_seconds")
+                        or 22
+                    ),
                     require_real_visuals=True,
                 )
                 v2_quality = dict(rendered.get("quality") or {})
@@ -1346,6 +1366,8 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
                     saved_scene_selections=saved_selections,
+                    workspace_id=str(job.workspace_id),
+                    post_id=str(post.id),
                     require_real_visuals=True,
                 )
                 v2_quality = dict(rendered_car.get("quality") or {})
@@ -1372,6 +1394,9 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                     instagram_handle=ig_handle,
                     workspace_authorized_assets=v2_ctx["workspace_authorized_assets"],
                     recent_asset_ids=v2_ctx["recent_asset_ids"],
+                    saved_scene_selections=saved_selections,
+                    workspace_id=str(job.workspace_id),
+                    post_id=str(post.id),
                     require_real_visuals=True,
                 )
                 v2_quality = dict(rendered_img.get("quality") or {})
@@ -1390,23 +1415,80 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
         from apps.core.security import sanitize_error_message
 
         safe_err = sanitize_error_message(str(exc), max_length=400)
-        post.retry_count = int(post.retry_count or 0) + 1
-        post.last_error = safe_err
-        post.status = (
-            OrganicContentPost.Status.FAILED
-            if post.retry_count >= int(post.max_retries or 3)
-            else OrganicContentPost.Status.PREVIEW
-        )
-        post.save(update_fields=["retry_count", "last_error", "status", "updated_at"])
+        partial_vis = getattr(exc, "partial_visuals", None)
+        is_rate_limited = bool(isinstance(partial_vis, dict) and partial_vis.get("rate_limited"))
+        classification = "rate_limited" if is_rate_limited else classify_failure(type(exc).__name__, safe_err)
+
+        next_eligible_dt = None
+        if isinstance(partial_vis, dict) and partial_vis.get("next_eligible_at"):
+            try:
+                parsed = datetime.fromisoformat(str(partial_vis["next_eligible_at"]))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt_timezone.utc)
+                next_eligible_dt = parsed
+            except Exception:
+                next_eligible_dt = None
+        if classification == "rate_limited" and next_eligible_dt is None:
+            next_eligible_dt = datetime.now(dt_timezone.utc) + timedelta(minutes=15)
+
+        if classification == "rate_limited":
+            post.last_error = safe_err
+            post.status = OrganicContentPost.Status.WAITING_FOR_PROVIDER
+            post.failure_classification = "rate_limited"
+            post.next_eligible_at = next_eligible_dt
+            post.save(update_fields=["last_error", "status", "failure_classification", "next_eligible_at", "updated_at"])
+            defer_job_for_provider(
+                job,
+                next_eligible_at=next_eligible_dt,
+                reason=safe_err,
+                error_class=type(exc).__name__,
+            )
+        elif classification == "quota_exhausted":
+            next_q = datetime.now(dt_timezone.utc) + timedelta(hours=1)
+            post.last_error = safe_err
+            post.status = OrganicContentPost.Status.WAITING_FOR_QUOTA
+            post.failure_classification = "quota_exhausted"
+            post.next_eligible_at = next_q
+            post.save(update_fields=["last_error", "status", "failure_classification", "next_eligible_at", "updated_at"])
+            defer_job_for_quota(
+                job,
+                next_eligible_at=next_q,
+                reason=safe_err,
+                error_class=type(exc).__name__,
+            )
+        else:
+            post.retry_count = int(post.retry_count or 0) + 1
+            post.last_error = safe_err
+            post.failure_classification = classification
+            post.next_eligible_at = None
+            exhausted = post.retry_count >= int(post.max_retries or 3)
+            if exhausted and classification in ("approval_required", "rights_blocked", "configuration_error"):
+                post.status = OrganicContentPost.Status.NEEDS_REVIEW
+            elif exhausted:
+                post.status = OrganicContentPost.Status.FAILED
+            else:
+                post.status = OrganicContentPost.Status.PREVIEW
+            post.save(
+                update_fields=[
+                    "retry_count",
+                    "last_error",
+                    "failure_classification",
+                    "next_eligible_at",
+                    "status",
+                    "updated_at",
+                ]
+            )
+
         patch_diag = {
             "v2_renderer": {
                 "version": renderer_version,
                 "worker_id": worker_id,
                 "last_failure": safe_err,
+                "failure_classification": classification,
+                "next_eligible_at": next_eligible_dt.isoformat() if next_eligible_dt else None,
                 "raqm_enabled": check_raqm_support(),
             },
         }
-        partial_vis = getattr(exc, "partial_visuals", None)
         if isinstance(partial_vis, dict):
             patch_diag["v2_media"] = {
                 "counts": partial_vis.get("counts") or {},
@@ -1415,6 +1497,9 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                 "used_asset_ids": partial_vis.get("used_asset_ids") or [],
                 "provider_status": partial_vis.get("provider_status") or {},
                 "provider_diagnostics": partial_vis.get("provider_diagnostics") or {},
+                "rate_limited": is_rate_limited,
+                "rate_limited_providers": partial_vis.get("rate_limited_providers") or [],
+                "next_eligible_at": partial_vis.get("next_eligible_at"),
                 "errors": partial_vis.get("errors") or [],
             }
         _merge_post_diagnostics_atomic(post, patch_diag)
@@ -1434,6 +1519,8 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
     post.quality_errors = gate["errors"]
     post.quality_score = gate["score"]
     post.status = OrganicContentPost.Status.READY if gate["passed"] else OrganicContentPost.Status.FAILED
+    post.failure_classification = "" if gate["passed"] else "media_validation_failed"
+    post.next_eligible_at = None
     post.last_error = "" if gate["passed"] else "; ".join(gate["errors"])[:400]
     post.save(
         update_fields=[
@@ -1446,6 +1533,8 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
             "quality_errors",
             "quality_score",
             "status",
+            "failure_classification",
+            "next_eligible_at",
             "last_error",
             "updated_at",
         ]
@@ -1562,17 +1651,36 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except Exception as exc:
         safe_reason = sanitize_error_message(str(exc))
+        deferred_exit = False
         if job:
-            record_job_failure(job, type(exc).__name__, safe_reason)
-        logger.error(
-            "worker.failed mode=%s job_id=%s project_id=%s error_class=%s reason=%s",
-            args.mode,
-            job_id or "",
-            project_id or "",
-            type(exc).__name__,
-            safe_reason,
-        )
-        return 1
+            job.refresh_from_db()
+            if job.status in (
+                AutomationJob.Status.WAITING_FOR_PROVIDER,
+                AutomationJob.Status.WAITING_FOR_QUOTA,
+                AutomationJob.Status.NEEDS_REVIEW,
+            ):
+                deferred_exit = True
+                logger.info(
+                    "worker.deferred mode=%s job_id=%s status=%s next_eligible_at=%s reason=%s",
+                    args.mode,
+                    job_id or "",
+                    job.status,
+                    job.next_eligible_at,
+                    safe_reason,
+                )
+            else:
+                record_job_failure(job, type(exc).__name__, safe_reason)
+        if not deferred_exit:
+            logger.error(
+                "worker.failed mode=%s job_id=%s project_id=%s error_class=%s reason=%s",
+                args.mode,
+                job_id or "",
+                project_id or "",
+                type(exc).__name__,
+                safe_reason,
+            )
+            return 1
+        return 0
     finally:
         hb.stop()
 
