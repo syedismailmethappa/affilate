@@ -1,36 +1,84 @@
-"""Official free-tier Pexels & Pixabay visual sourcing with strict rights, relevance, and SSRF checks.
+"""Zero-cost multi-provider visual sourcing with strict license, provenance, relevance, and SSRF checks.
 
-Zero cost & zero scraping:
-- Uses official Pexels API v1 (PEXELS_API_KEY) and Pixabay API (PIXABAY_API_KEY) when configured.
-- Prioritizes authorized workspace MediaAssets when tagged commercial_use_allowed=True.
-- Validates HTTPS safety (SSRF/DNS check), download byte limits, minimum resolution,
-  relevance keyword overlap, and license/attribution metadata.
-- Avoids repeating asset IDs used in recent workspace posts.
-- Falls back cleanly to original topic-specific vector illustrations when API keys are absent
-  or no sufficiently relevant visual is returned.
+Provider priority (no paid APIs or mandatory new keys required):
+1. Authorized Cloudinary / workspace MediaAssets (matching keywords, commercial_use_allowed=True)
+2. Official Pexels API v1 (optional when PEXELS_API_KEY is configured)
+3. Official Pixabay API (optional when PIXABAY_API_KEY is configured; auto-skips when rate limited)
+4. Wikimedia Commons Official MediaWiki API (no API key required; prefers CC0 / Public Domain)
+5. Openverse Official API (anonymous free access within rate limits; prefers CC0 / Public Domain Mark)
+
+Safety & Quality Guarantees:
+- Never substitutes unrelated photographs (strict keyword relevance threshold)
+- Rejects watermarks, logos, icons, diagrams, screenshots, low-resolution images, and extreme aspect ratios
+- Rejects NonCommercial (NC), NoDerivatives (ND), fair-use, copyrighted, or unknown licenses
+- Preserves creator, attribution, original source URL, license name/URL, and provenance metadata
+- Thread-safe TTL caching (in-memory + disk), per-provider rate-limit spacing, bounded retries,
+  429/403 cooldown circuit breaker, and detailed per-provider diagnostics (zero secret leakage)
+- Falls back cleanly to `source='original_illustration'` ONLY when strict full-bleed gate is disabled
 """
 from __future__ import annotations
 
+import hashlib
+import html
+import ipaddress
+import json
 import logging
 import os
 import re
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-import requests
+try:
+    import requests
+except ImportError:  # pragma: no cover - optional in bare stdlib verification environments
+    requests = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
+# Official public endpoints
 PEXELS_VIDEO_ENDPOINT = "https://api.pexels.com/videos/search"
 PEXELS_PHOTO_ENDPOINT = "https://api.pexels.com/v1/search"
 PIXABAY_VIDEO_ENDPOINT = "https://pixabay.com/api/videos/"
 PIXABAY_PHOTO_ENDPOINT = "https://pixabay.com/api/"
+WIKIMEDIA_API_ENDPOINT = "https://commons.wikimedia.org/w/api.php"
+OPENVERSE_IMAGE_ENDPOINT = "https://api.openverse.org/v1/images/"
 
 MAX_STOCK_VIDEO_BYTES = 45 * 1024 * 1024
 MAX_STOCK_IMAGE_BYTES = 15 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 ALLOWED_VIDEO_TYPES = {"video/mp4", "video/quicktime", "application/octet-stream"}
+
+# Full-bleed resolution & aspect-ratio limits (supports 1080x1350 Carousel & 1080x1920 Reel cover crops)
+MIN_PHOTO_LONG_EDGE = 900
+MIN_PHOTO_SHORT_EDGE = 600
+MIN_ASPECT_RATIO = 0.38   # Reject ultra-narrow strips
+MAX_ASPECT_RATIO = 2.60   # Reject ultra-wide panoramas that lose subject on vertical crop
+MIN_RELEVANCE_DEFAULT = 0.25
+
+# Default honest User-Agent (Wikimedia Commons requires a descriptive User-Agent header)
+DEFAULT_USER_AGENT = "AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)"
+
+# Caching & rate limiting defaults
+DEFAULT_CACHE_TTL_SECONDS = 1800  # 30 minutes
+MAX_RETRIES_PER_REQUEST = 2
+MAX_RETRY_AFTER_SECONDS = 8.0
+PROVIDER_COOLDOWN_SECONDS = 300.0  # Skip provider for 5m after 429/401/403 in same process
+
+_PROVIDER_MIN_INTERVAL: dict[str, float] = {
+    "wikimedia_commons": 0.40,
+    "openverse": 1.25,
+    "pexels": 0.25,
+    "pixabay": 0.30,
+}
+
+_STATE_LOCK = threading.Lock()
+_MEMORY_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_LAST_REQUEST_TS: dict[str, float] = {}
+_COOLDOWN_UNTIL: dict[str, float] = {}
 
 _BLOCKED_HOSTS = (
     "amazon.",
@@ -46,14 +94,108 @@ _BLOCKED_HOSTS = (
     "shutterstock.com",
     "gettyimages.com",
     "istockphoto.com",
+    "alamy.com",
+    "depositphotos.com",
+    "dreamstime.com",
+    "123rf.com",
+    "vecteezy.com",
+    "stock.adobe.com",
 )
 
-# Stopwords excluded when checking stock metadata relevance
+# Terms indicating watermarks, logos, clipart, non-photographic diagrams, or editorial-only graphics
+_REJECT_TITLE_TERMS = (
+    "watermark",
+    "watermarked",
+    "shutterstock",
+    "getty",
+    "istock",
+    "alamy",
+    "dreamstime",
+    "depositphotos",
+    "123rf",
+    "vecteezy",
+    "logo",
+    "logotype",
+    "wordmark",
+    "favicon",
+    "icon",
+    "coat of arms",
+    "flag of",
+    "locator map",
+    "map of",
+    "blank map",
+    "diagram",
+    "flowchart",
+    "chart",
+    "graph",
+    "screenshot",
+    "screen shot",
+    "signature",
+    "autograph",
+    "postage stamp",
+    "clipart",
+    "vector",
+    "emoji",
+    "qrcode",
+    "qr code",
+    "barcode",
+    "newspaper scan",
+    "book cover",
+    "poster",
+    "flyer",
+    "infographic",
+    "banner ad",
+)
+
 _STOPWORDS = {
     "the", "and", "for", "with", "from", "that", "this", "your", "into", "about",
     "how", "why", "what", "when", "tips", "guide", "simple", "easy", "best",
     "free", "daily", "smart", "real", "over", "under", "more", "less", "avoid",
+    "file", "jpg", "jpeg", "png", "webp", "image", "photo", "picture", "wikimedia",
+    "commons", "pexels", "pixabay", "openverse", "using", "keep", "check", "make",
 }
+
+# Tamil-to-English visual keyword mapping so Tamil scenes automatically generate clean English queries
+_TAMIL_VISUAL_KEYWORD_MAP: tuple[tuple[str, str], ...] = (
+    ("பேட்டரி", "smartphone battery charging"),
+    ("சார்ஜ", "usb phone charger cable"),
+    ("ஸ்மார்ட்போன்", "smartphone closeup desk"),
+    ("மொபைல்", "mobile phone hand"),
+    ("போன்", "smartphone closeup"),
+    ("வைஃபை", "wifi router living room"),
+    ("ரூட்டர்", "wifi router home"),
+    ("இயர்பட்", "wireless earbuds case"),
+    ("ஹெட்போன்", "headphones desk"),
+    ("பவர் பேங்க்", "power bank phone"),
+    ("கேபிள்", "usb c cable laptop"),
+    ("லேப்டாப்", "laptop desk workspace"),
+    ("கணினி", "computer desk setup"),
+    ("சமையலறை", "modern kitchen counter"),
+    ("கிச்சன்", "modern kitchen appliance"),
+    ("மிக்ஸி", "kitchen blender counter"),
+    ("குக்கர்", "kitchen cooking pot"),
+    ("பணம்", "saving money budget notebook"),
+    ("சேமி", "saving money coins jar"),
+    ("பட்ஜெட்", "budget planning notebook desk"),
+    ("ஷாப்பிங்", "online shopping smartphone"),
+    ("ஆன்லைன்", "online shopping package"),
+    ("டெலிவரி", "cardboard delivery box home"),
+    ("தள்ளுபடி", "shopping bag retail"),
+    ("விலை", "calculator budget desk"),
+    ("தண்ணீர்", "water bottle clean"),
+    ("வீடு", "clean modern home interior"),
+    ("லைட்", "modern home lighting"),
+    ("மின்சார", "electric wall socket charger"),
+    ("கேஜெட்", "modern electronics gadgets desk"),
+    ("கேமரா", "camera lens photography"),
+    ("ஸ்டோரேஜ்", "smartphone screen apps"),
+    ("பாதுகாப்பு", "smartphone lock security"),
+    ("ஆரோக்கிய", "clean kitchen healthy food"),
+    ("படிப்பு", "study desk notebook laptop"),
+    ("கல்வி", "notebook pen study desk"),
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def _get_env_setting(name: str, default: str = "") -> str:
@@ -68,15 +210,104 @@ def _get_env_setting(name: str, default: str = "") -> str:
         return default
 
 
+def _get_bool_setting(name: str, default: bool = True) -> bool:
+    raw = _get_env_setting(name, "true" if default else "false").lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return default
+
+
+def _get_int_setting(name: str, default: int) -> int:
+    try:
+        return int(_get_env_setting(name, str(default)))
+    except Exception:
+        return default
+
+
+def _get_user_agent() -> str:
+    return _get_env_setting("MEDIA_API_USER_AGENT", DEFAULT_USER_AGENT) or DEFAULT_USER_AGENT
+
+
+def _get_cache_ttl() -> int:
+    return max(60, _get_int_setting("MEDIA_SEARCH_CACHE_TTL_SECONDS", DEFAULT_CACHE_TTL_SECONDS))
+
+
+def _get_cache_dir() -> Path:
+    custom = _get_env_setting("MEDIA_SEARCH_CACHE_DIR", "")
+    d = Path(custom) if custom else (Path(tempfile.gettempdir()) / "affiliatepilot_media_cache")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def reset_provider_runtime_state() -> None:
+    """Clear in-process caches, cooldowns, and rate-limit timestamps (useful for tests)."""
+    with _STATE_LOCK:
+        _MEMORY_CACHE.clear()
+        _LAST_REQUEST_TS.clear()
+        _COOLDOWN_UNTIL.clear()
+
+
 def get_stock_provider_status() -> dict[str, Any]:
-    """Return presence flags (never secret values) for official free-tier stock media APIs."""
+    """Return presence flags & runtime cooldown states (never secret values) for all media providers."""
     pexels_ok = bool(_get_env_setting("PEXELS_API_KEY"))
     pixabay_ok = bool(_get_env_setting("PIXABAY_API_KEY"))
+    wikimedia_ok = _get_bool_setting("WIKIMEDIA_ENABLED", True)
+    openverse_ok = _get_bool_setting("OPENVERSE_ENABLED", True)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        cooldowns = {k: round(max(0.0, v - now), 1) for k, v in _COOLDOWN_UNTIL.items() if v > now}
     return {
+        "wikimedia_commons_enabled": wikimedia_ok,
+        "openverse_enabled": openverse_ok,
         "pexels_configured": pexels_ok,
         "pixabay_configured": pixabay_ok,
-        "any_configured": pexels_ok or pixabay_ok,
+        "keyless_providers_enabled": wikimedia_ok or openverse_ok,
+        "any_configured": wikimedia_ok or openverse_ok or pexels_ok or pixabay_ok,
+        "active_cooldowns_seconds": cooldowns,
     }
+
+
+def summarize_provider_diagnostics(provider_diagnostics: dict[str, Any] | None) -> str:
+    """Format a short, secret-free diagnostic summary for error logs and post.last_error."""
+    if not isinstance(provider_diagnostics, dict) or not provider_diagnostics:
+        return "none"
+    parts: list[str] = []
+    for name, d in provider_diagnostics.items():
+        if not isinstance(d, dict):
+            continue
+        if not d.get("enabled") and not d.get("attempts"):
+            continue
+        attempts = int(d.get("attempts") or 0)
+        hits = int(d.get("hits") or 0)
+        details: list[str] = []
+        if d.get("cache_hits"):
+            details.append(f"cache={int(d['cache_hits'])}")
+        if d.get("rate_limited"):
+            details.append("429")
+        if d.get("last_status"):
+            details.append(f"http={int(d['last_status'])}")
+        if d.get("rejected_license"):
+            details.append(f"lic={int(d['rejected_license'])}")
+        if d.get("rejected_low_res"):
+            details.append(f"res={int(d['rejected_low_res'])}")
+        if d.get("rejected_watermark"):
+            details.append(f"wm={int(d['rejected_watermark'])}")
+        if d.get("rejected_relevance"):
+            details.append(f"rel={int(d['rejected_relevance'])}")
+        if d.get("download_failed"):
+            details.append(f"dl_fail={int(d['download_failed'])}")
+        suffix = f"({','.join(details)})" if details else ""
+        parts.append(f"{name}:{hits}/{attempts}{suffix}")
+    return "; ".join(parts) if parts else "none"
+
+
+def _clean_text(raw: Any) -> str:
+    txt = str(raw or "")
+    txt = _HTML_TAG_RE.sub(" ", txt)
+    txt = html.unescape(txt)
+    return re.sub(r"\s+", " ", txt).strip()
 
 
 def _tokenize_keywords(text: str) -> set[str]:
@@ -85,26 +316,92 @@ def _tokenize_keywords(text: str) -> set[str]:
 
 
 def score_visual_relevance(query: str, metadata_text: str) -> float:
-    """Compute a 0.0-1.0 relevance score between search query terms and stock asset tags/alt text."""
+    """Compute a 0.0-1.0 relevance score between English query terms and asset metadata."""
     q_tokens = _tokenize_keywords(query)
     if not q_tokens:
         return 0.0
     m_tokens = _tokenize_keywords(metadata_text)
     if not m_tokens:
         return 0.0
-    # Match exact tokens or stem prefix matches (e.g. "charge" <-> "charging", "phone" <-> "smartphone")
     hits = 0.0
     for qt in q_tokens:
         if qt in m_tokens:
             hits += 1.0
-        elif any((mt.startswith(qt[:4]) or qt.startswith(mt[:4])) for mt in m_tokens if len(mt) >= 4 and len(qt) >= 4):
+        elif any(
+            (mt.startswith(qt[:4]) or qt.startswith(mt[:4]))
+            for mt in m_tokens
+            if len(mt) >= 4 and len(qt) >= 4
+        ):
             hits += 0.65
     return round(min(1.0, hits / max(1, len(q_tokens))), 3)
 
 
+def has_watermark_or_nonphoto_markers(text: str) -> bool:
+    """Reject stock-watermark domains, clipart, icons, maps, logos, screenshots, and diagrams."""
+    low = (text or "").lower()
+    if not low:
+        return False
+    return any(term in low for term in _REJECT_TITLE_TERMS)
+
+
+def classify_commercial_license(license_short: str, license_url: str = "", usage_terms: str = "") -> tuple[bool, int, str]:
+    """Validate commercial reusability and prefer CC0 / Public Domain over CC BY / CC BY-SA.
+
+    Returns: (commercial_use_allowed, preference_rank, normalized_label)
+      rank 3 = CC0 / Public Domain
+      rank 2 = CC BY (attribution required)
+      rank 1 = CC BY-SA (attribution + share-alike)
+      rank 0 = rejected (NC, ND, fair use, copyrighted, unknown)
+    """
+    combined = " ".join([str(license_short or ""), str(usage_terms or ""), str(license_url or "")]).lower().strip()
+    if not combined:
+        return False, 0, ""
+
+    # Reject restrictive licenses immediately
+    disallowed_tokens = (
+        "noncommercial", "non-commercial", "by-nc", "-nc-", "/nc/", " nc ",
+        "noderivatives", "no-derivatives", "noderivs", "by-nd", "-nd-", "/nd/", " nd ",
+        "fair use", "fair-use", "copyrighted", "all rights reserved", "gfdl", "unknown",
+    )
+    padded = f" {combined} "
+    if any(tok in padded for tok in disallowed_tokens):
+        return False, 0, str(license_short or usage_terms).strip()[:80]
+    if re.search(r"\b(?:nc|nd)\b", combined):
+        return False, 0, str(license_short or usage_terms).strip()[:80]
+
+    # Prefer CC0 / Public Domain (rank 3)
+    if (
+        "cc0" in combined
+        or "cc-0" in combined
+        or "zero/1.0" in combined
+        or "public domain" in combined
+        or "publicdomain" in combined
+        or combined.strip() in ("pd", "pdm")
+        or re.search(r"\bpd(?:m|-[a-z0-9]+)?\b", combined)
+    ):
+        label = str(license_short or "CC0 / Public Domain").strip()[:80]
+        return True, 3, label
+
+    # CC BY-SA (rank 1) - check before generic CC BY
+    if "by-sa" in combined or "cc-by-sa" in combined or "sharealike" in combined or "share-alike" in combined:
+        label = str(license_short or "CC BY-SA").strip()[:80]
+        return True, 1, label
+
+    # CC BY (rank 2)
+    if "cc by" in combined or "cc-by" in combined or re.search(r"\bby\s*(?:2|3|4)\.\d", combined) or combined.strip() == "by":
+        label = str(license_short or "CC BY").strip()[:80]
+        return True, 2, label
+
+    # Official Pexels / Pixabay free commercial licenses
+    if "pexels license" in combined or "pixabay" in combined:
+        return True, 3, str(license_short).strip()[:80]
+
+    return False, 0, str(license_short or usage_terms).strip()[:80]
+
+
 def _is_blocked_host(url: str) -> bool:
     low = (url or "").lower()
-    host = (urlparse(low).hostname or "")
+    host = urlparse(low).hostname or ""
     return any(marker in host for marker in _BLOCKED_HOSTS)
 
 
@@ -113,16 +410,35 @@ def _safe_validate_url(url: str) -> str:
     if not cleaned.lower().startswith("https://"):
         raise ValueError("Only HTTPS media URLs are permitted.")
     if _is_blocked_host(cleaned):
-        raise ValueError("Blocked commercial/social host.")
+        raise ValueError("Blocked commercial/social/watermarked host.")
     try:
         from apps.core.security import validate_safe_external_url
 
         return validate_safe_external_url(cleaned, resolve_dns=True)
     except ImportError:
         parsed = urlparse(cleaned)
-        if not parsed.hostname or parsed.hostname in ("localhost", "127.0.0.1", "0.0.0.0"):
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
             raise ValueError("Unsafe local host.")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                raise ValueError("Unsafe non-public IP address.")
+        except ValueError as exc:
+            if "Unsafe non-public" in str(exc):
+                raise
         return cleaned
+
+
+def _translate_tamil_hints_to_english(text: str) -> list[str]:
+    low = (text or "").strip()
+    if not low:
+        return []
+    found: list[str] = []
+    for ta_stem, en_query in _TAMIL_VISUAL_KEYWORD_MAP:
+        if ta_stem in low and en_query not in found:
+            found.append(en_query)
+    return found
 
 
 def build_scene_search_queries(
@@ -130,41 +446,487 @@ def build_scene_search_queries(
     category: str,
     topic_key: str,
     scene_heading: str = "",
+    scene_body: str = "",
     scene_keywords: list[str] | None = None,
 ) -> list[str]:
-    """Generate focused, concrete English visual search queries for a scene."""
+    """Generate clean, concrete English photographic search queries for both English and Tamil scenes."""
     queries: list[str] = []
+
+    def _add(q: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
+        if cleaned and len(cleaned) >= 3 and cleaned.lower() not in {x.lower() for x in queries}:
+            queries.append(cleaned)
+
+    # 1. Explicit English scene keywords (or Tamil tokens translated via map)
     if scene_keywords:
         for kw in scene_keywords:
-            c = str(kw).strip()
-            if c and c not in queries:
-                queries.append(c)
+            raw = str(kw).strip()
+            if re.search(r"[\u0B80-\u0BFF]", raw):
+                for mapped in _translate_tamil_hints_to_english(raw):
+                    _add(mapped)
+            else:
+                _add(raw)
 
-    base_map: dict[str, list[str]] = {
-        "smartphone_tips": ["smartphone charging desk", "person holding smartphone", "mobile phone screen closeup"],
-        "gadget_buying_guides": ["wireless earbuds desk", "power bank smartphone", "modern tech gadgets flatlay"],
-        "home_kitchen_tips": ["modern kitchen appliance", "clean organized kitchen counter", "cooking blender kitchen"],
-        "shopping_mistakes": ["online shopping smartphone", "opening delivery package home", "credit card laptop desk"],
-        "money_saving_tips": ["budget notebook coffee desk", "saving money piggy bank", "minimalist planning desk"],
-        "tech_facts": ["usb c cable laptop", "wifi router living room", "technology circuit macro"],
-        "product_selection_guides": ["comparing gadgets table", "checklist notebook pen", "clean workspace setup"],
-        "tamil_english_education": ["smartphone learning desk", "modern study desk notebook", "tech tutorial closeup"],
-    }
+    # 2. Tamil heading/body automatic English translation
+    for mapped in _translate_tamil_hints_to_english(f"{scene_heading} {scene_body}"):
+        _add(mapped)
+
+    # 3. Clean English heading tokens
     heading_tokens = [w for w in _tokenize_keywords(scene_heading) if len(w) >= 3][:4]
     if heading_tokens:
-        queries.append(" ".join(heading_tokens))
-    for fallback in base_map.get(category, base_map["smartphone_tips"]):
-        if fallback not in queries:
-            queries.append(fallback)
-    return queries[:4]
+        _add(" ".join(heading_tokens))
 
+    # 4. Topic-key English hint (e.g. phone_charging_habits -> phone charging habits)
+    topic_tokens = [w for w in _tokenize_keywords((topic_key or "").replace("_", " ")) if len(w) >= 3][:3]
+    if topic_tokens:
+        _add(" ".join(topic_tokens))
+
+    # 5. Category photographic fallbacks
+    base_map: dict[str, list[str]] = {
+        "smartphone_tips": ["smartphone battery charging", "person holding smartphone", "mobile phone desk"],
+        "gadget_buying_guides": ["wireless earbuds desk", "power bank smartphone", "modern tech gadgets"],
+        "home_kitchen_tips": ["modern kitchen appliance", "clean organized kitchen", "kitchen blender counter"],
+        "shopping_mistakes": ["online shopping smartphone", "cardboard delivery box", "laptop credit card desk"],
+        "money_saving_tips": ["saving money coins", "budget notebook desk", "piggy bank savings"],
+        "tech_facts": ["usb cable laptop", "wifi router home", "microchip circuit closeup"],
+        "product_selection_guides": ["electronics desk setup", "notebook pen checklist", "workspace coffee laptop"],
+        "tamil_english_education": ["study desk notebook", "smartphone learning desk", "library books desk"],
+    }
+    for fallback in base_map.get(category, base_map["smartphone_tips"]):
+        _add(fallback)
+
+    return queries[:5]
+
+
+def _check_resolution_and_aspect(width: int, height: int) -> tuple[bool, str]:
+    """Validate minimum resolution and safe cover-crop aspect ratio."""
+    if width <= 0 or height <= 0:
+        return False, "low_res"
+    if max(width, height) < MIN_PHOTO_LONG_EDGE or min(width, height) < MIN_PHOTO_SHORT_EDGE:
+        return False, "low_res"
+    ratio = width / max(1, height)
+    if ratio < MIN_ASPECT_RATIO or ratio > MAX_ASPECT_RATIO:
+        return False, "aspect"
+    return True, ""
+
+
+def _new_provider_diag(configured: bool = True) -> dict[str, Any]:
+    return {
+        "configured": configured,
+        "attempts": 0,
+        "hits": 0,
+        "cache_hits": 0,
+        "rejected_license": 0,
+        "rejected_low_res": 0,
+        "rejected_watermark": 0,
+        "rejected_aspect": 0,
+        "rejected_relevance": 0,
+        "rate_limited": False,
+        "last_status": None,
+        "errors": [],
+    }
+
+
+def _cache_key(provider: str, kind: str, query: str) -> str:
+    digest = hashlib.sha256(f"{provider}|{kind}|{query.lower().strip()}".encode("utf-8")).hexdigest()[:24]
+    return f"{provider}_{kind}_{digest}"
+
+
+def _cache_get(key: str) -> list[dict[str, Any]] | None:
+    ttl = _get_cache_ttl()
+    now = time.time()
+    with _STATE_LOCK:
+        entry = _MEMORY_CACHE.get(key)
+        if entry and (now - entry[0]) < ttl:
+            return [dict(item) for item in entry[1]]
+    try:
+        fp = _get_cache_dir() / f"{key}.json"
+        if fp.exists() and (now - fp.stat().st_mtime) < ttl:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                with _STATE_LOCK:
+                    _MEMORY_CACHE[key] = (fp.stat().st_mtime, data)
+                return [dict(item) for item in data]
+    except Exception:
+        pass
+    return None
+
+
+def _cache_set(key: str, items: list[dict[str, Any]]) -> None:
+    now = time.time()
+    with _STATE_LOCK:
+        _MEMORY_CACHE[key] = (now, [dict(x) for x in items])
+    try:
+        fp = _get_cache_dir() / f"{key}.json"
+        fp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _is_provider_cooling_down(provider: str) -> bool:
+    with _STATE_LOCK:
+        until = _COOLDOWN_UNTIL.get(provider, 0.0)
+        return time.monotonic() < until
+
+
+def _mark_provider_cooldown(provider: str, seconds: float = PROVIDER_COOLDOWN_SECONDS) -> None:
+    with _STATE_LOCK:
+        _COOLDOWN_UNTIL[provider] = max(_COOLDOWN_UNTIL.get(provider, 0.0), time.monotonic() + seconds)
+
+
+def _respect_rate_limit(provider: str) -> None:
+    min_gap = _PROVIDER_MIN_INTERVAL.get(provider, 0.3)
+    with _STATE_LOCK:
+        last = _LAST_REQUEST_TS.get(provider, 0.0)
+        now = time.monotonic()
+        wait = (last + min_gap) - now
+        if wait > 0:
+            time.sleep(min(wait, 2.0))
+        _LAST_REQUEST_TS[provider] = time.monotonic()
+
+
+def _http_get_json_with_retry(
+    provider: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 12,
+    diag: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Perform a rate-limit-aware HTTP GET with bounded retries and 429/403 cooldown."""
+    if requests is None:
+        if diag is not None:
+            diag["errors"].append("requests_not_installed")
+        return None
+    if _is_provider_cooling_down(provider):
+        if diag is not None:
+            diag["rate_limited"] = True
+            diag["errors"].append("cooldown_active")
+        return None
+
+    for attempt in range(1, MAX_RETRIES_PER_REQUEST + 1):
+        _respect_rate_limit(provider)
+        if diag is not None:
+            diag["attempts"] += 1
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        except Exception as exc:
+            if diag is not None:
+                diag["errors"].append(f"network:{type(exc).__name__}")
+            if attempt < MAX_RETRIES_PER_REQUEST:
+                time.sleep(0.5 * attempt)
+                continue
+            return None
+
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if diag is not None:
+            diag["last_status"] = status
+        if status == 200:
+            try:
+                return resp.json() or {}
+            except Exception:
+                if diag is not None:
+                    diag["errors"].append("invalid_json")
+                return None
+
+        if status == 429:
+            retry_after_raw = (getattr(resp, "headers", None) or {}).get("Retry-After", "")
+            retry_wait = 0.0
+            try:
+                retry_wait = float(retry_after_raw)
+            except Exception:
+                retry_wait = 0.0
+            if attempt < MAX_RETRIES_PER_REQUEST and 0 < retry_wait <= MAX_RETRY_AFTER_SECONDS:
+                time.sleep(retry_wait)
+                continue
+            cooldown = max(60.0, min(PROVIDER_COOLDOWN_SECONDS, retry_wait or PROVIDER_COOLDOWN_SECONDS))
+            _mark_provider_cooldown(provider, cooldown)
+            if diag is not None:
+                diag["rate_limited"] = True
+                diag["errors"].append(f"http_429_cooldown_{int(cooldown)}s")
+            logger.warning("stock.%s.rate_limited status=429 cooldown=%ss", provider, int(cooldown))
+            return None
+
+        if status in (401, 403):
+            _mark_provider_cooldown(provider, PROVIDER_COOLDOWN_SECONDS)
+            if diag is not None:
+                diag["errors"].append(f"http_{status}")
+            logger.warning("stock.%s.auth_or_blocked status=%s", provider, status)
+            return None
+
+        if status >= 500 and attempt < MAX_RETRIES_PER_REQUEST:
+            time.sleep(0.6 * attempt)
+            continue
+
+        if diag is not None:
+            diag["errors"].append(f"http_{status}")
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Provider 1: Wikimedia Commons Official MediaWiki API (NO API KEY REQUIRED)
+# ---------------------------------------------------------------------------
+
+def _search_wikimedia_commons_photos(
+    query: str,
+    *,
+    used_asset_ids: set[str],
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
+    diag: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    ck = _cache_key("wikimedia_commons", "image", query)
+    cached = _cache_get(ck)
+    if cached is not None:
+        if diag is not None:
+            diag["cache_hits"] += 1
+        out = [c for c in cached if c["asset_id"] not in used_asset_ids]
+        if diag is not None:
+            diag["hits"] += len(out)
+        return out
+
+    data = _http_get_json_with_retry(
+        "wikimedia_commons",
+        WIKIMEDIA_API_ENDPOINT,
+        params={
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrnamespace": "6",  # File namespace
+            "gsrsearch": f"{query} filetype:bitmap",
+            "gsrlimit": "12",
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime|extmetadata",
+            "iiurlwidth": "1600",
+        },
+        headers={"User-Agent": _get_user_agent(), "Accept": "application/json"},
+        diag=diag,
+    )
+    if not data:
+        return []
+
+    pages = (data.get("query") or {}).get("pages") or {}
+    all_candidates: list[dict[str, Any]] = []
+    for page_id, page in pages.items():
+        infos = page.get("imageinfo") or []
+        if not infos:
+            continue
+        info = infos[0]
+        mime = str(info.get("mime") or "").lower()
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
+            continue
+
+        title = _clean_text(page.get("title") or "").replace("File:", "").strip()
+        ext = info.get("extmetadata") or {}
+        desc = _clean_text((ext.get("ImageDescription") or {}).get("value"))
+        obj_name = _clean_text((ext.get("ObjectName") or {}).get("value"))
+        cats = _clean_text((ext.get("Categories") or {}).get("value")).replace("|", " ")
+        meta_blob = f"{title} {obj_name} {desc} {cats}"
+
+        # Reject watermarks, clipart, icons, maps, logos, diagrams
+        if has_watermark_or_nonphoto_markers(f"{title} {obj_name}") or "watermark" in desc.lower():
+            if diag is not None:
+                diag["rejected_watermark"] += 1
+            continue
+
+        # Validate commercially reusable license (prefer CC0 / Public Domain)
+        lic_short = _clean_text((ext.get("LicenseShortName") or {}).get("value"))
+        usage_terms = _clean_text((ext.get("UsageTerms") or {}).get("value"))
+        lic_url = _clean_text((ext.get("LicenseUrl") or {}).get("value"))
+        ok_lic, lic_rank, lic_label = classify_commercial_license(lic_short, lic_url, usage_terms)
+        if not ok_lic:
+            if diag is not None:
+                diag["rejected_license"] += 1
+            continue
+
+        # Prefer high-res resized thumb (~1600px) when original is huge, else full URL
+        dl_url = str(info.get("thumburl") or info.get("url") or "").strip()
+        orig_w = int(info.get("width") or 0)
+        orig_h = int(info.get("height") or 0)
+        eff_w = int(info.get("thumbwidth") or orig_w)
+        eff_h = int(info.get("thumbheight") or orig_h)
+        if not dl_url.lower().startswith("https://") or _is_blocked_host(dl_url):
+            continue
+
+        ok_dim, dim_reason = _check_resolution_and_aspect(orig_w or eff_w, orig_h or eff_h)
+        if not ok_dim:
+            if diag is not None:
+                diag[f"rejected_{dim_reason}"] += 1
+            continue
+
+        rel = score_visual_relevance(query, meta_blob)
+        if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
+            continue
+
+        creator = _clean_text((ext.get("Artist") or {}).get("value")) or "Wikimedia Commons Contributor"
+        creator = creator[:120]
+        source_page_url = str(info.get("descriptionurl") or "").strip()
+        if not source_page_url.lower().startswith("https://"):
+            source_page_url = ""
+        attribution = f"{title[:80]} by {creator} via Wikimedia Commons ({lic_label})"
+        all_candidates.append({
+            "asset_id": f"wikimedia:{page.get('pageid') or page_id}",
+            "kind": "image",
+            "source": "wikimedia_commons",
+            "url": dl_url,
+            "source_page_url": source_page_url,
+            "width": eff_w or orig_w,
+            "height": eff_h or orig_h,
+            "portrait": (orig_h or eff_h) >= (orig_w or eff_w),
+            "relevance_score": rel,
+            "license_rank": lic_rank,
+            "creator": creator,
+            "attribution": attribution,
+            "license": lic_label,
+            "license_url": lic_url if lic_url.lower().startswith("https://") else "",
+            "provenance": "Wikimedia Commons MediaWiki API",
+            "commercial_use_allowed": True,
+            "query": query,
+        })
+
+    # Rank: prefer CC0/PD, portrait fit, strong relevance, crisp resolution
+    all_candidates.sort(
+        key=lambda c: (c["license_rank"], 1 if c["portrait"] else 0, c["relevance_score"], min(c["width"], 2400)),
+        reverse=True,
+    )
+    if all_candidates:
+        _cache_set(ck, all_candidates)
+    out = [c for c in all_candidates if c["asset_id"] not in used_asset_ids]
+    if diag is not None:
+        diag["hits"] += len(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Provider 2: Openverse Official API (ANONYMOUS FREE ACCESS, NO KEY REQUIRED)
+# ---------------------------------------------------------------------------
+
+def _search_openverse_photos(
+    query: str,
+    *,
+    used_asset_ids: set[str],
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
+    diag: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    ck = _cache_key("openverse", "image", query)
+    cached = _cache_get(ck)
+    if cached is not None:
+        if diag is not None:
+            diag["cache_hits"] += 1
+        out = [c for c in cached if c["asset_id"] not in used_asset_ids]
+        if diag is not None:
+            diag["hits"] += len(out)
+        return out
+
+    data = _http_get_json_with_retry(
+        "openverse",
+        OPENVERSE_IMAGE_ENDPOINT,
+        params={
+            "q": query,
+            "license_type": "commercial,modification",
+            "mature": "false",
+            "size": "large",
+            "extension": "jpg,png",
+            "page_size": "12",
+        },
+        headers={"User-Agent": _get_user_agent(), "Accept": "application/json"},
+        diag=diag,
+    )
+    if not data:
+        return []
+
+    all_candidates: list[dict[str, Any]] = []
+    for item in data.get("results") or []:
+        oid = str(item.get("id") or "").strip()
+        dl_url = str(item.get("url") or "").strip()
+        if not oid or not dl_url.lower().startswith("https://") or _is_blocked_host(dl_url):
+            continue
+
+        title = _clean_text(item.get("title") or "")
+        tags_list = item.get("tags") or []
+        tag_names = " ".join(_clean_text(t.get("name") if isinstance(t, dict) else t) for t in tags_list)
+        meta_blob = f"{title} {tag_names}"
+
+        if has_watermark_or_nonphoto_markers(meta_blob) or _is_blocked_host(str(item.get("foreign_landing_url") or "")):
+            if diag is not None:
+                diag["rejected_watermark"] += 1
+            continue
+
+        lic_code = str(item.get("license") or "").strip().lower()
+        lic_ver = str(item.get("license_version") or "").strip()
+        lic_url = str(item.get("license_url") or "").strip()
+        lic_display = f"CC {lic_code.upper()} {lic_ver}".strip() if lic_code in ("by", "by-sa", "by-nc", "by-nd") else lic_code.upper()
+        ok_lic, lic_rank, lic_label = classify_commercial_license(lic_display, lic_url, lic_code)
+        if not ok_lic:
+            if diag is not None:
+                diag["rejected_license"] += 1
+            continue
+
+        w = int(item.get("width") or 0)
+        h = int(item.get("height") or 0)
+        ok_dim, dim_reason = _check_resolution_and_aspect(w, h)
+        if not ok_dim:
+            if diag is not None:
+                diag[f"rejected_{dim_reason}"] += 1
+            continue
+
+        rel = score_visual_relevance(query, meta_blob)
+        if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
+            continue
+
+        creator = _clean_text(item.get("creator") or "") or "Openverse Contributor"
+        src_name = _clean_text(item.get("source") or "openverse")
+        source_page = str(item.get("foreign_landing_url") or "").strip()
+        if not source_page.lower().startswith("https://"):
+            source_page = ""
+        attribution = _clean_text(item.get("attribution") or "") or f"{title[:80]} by {creator} ({src_name}, {lic_label})"
+        all_candidates.append({
+            "asset_id": f"openverse:{oid}",
+            "kind": "image",
+            "source": "openverse",
+            "url": dl_url,
+            "source_page_url": source_page,
+            "width": w,
+            "height": h,
+            "portrait": h >= w,
+            "relevance_score": rel,
+            "license_rank": lic_rank,
+            "creator": creator[:120],
+            "attribution": attribution[:240],
+            "license": lic_label,
+            "license_url": lic_url if lic_url.lower().startswith("https://") else "",
+            "provenance": f"Openverse API (source={src_name})",
+            "commercial_use_allowed": True,
+            "query": query,
+        })
+
+    all_candidates.sort(
+        key=lambda c: (c["license_rank"], 1 if c["portrait"] else 0, c["relevance_score"], min(c["width"], 2400)),
+        reverse=True,
+    )
+    if all_candidates:
+        _cache_set(ck, all_candidates)
+    out = [c for c in all_candidates if c["asset_id"] not in used_asset_ids]
+    if diag is not None:
+        diag["hits"] += len(out)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Provider 3 & 4: Optional Pexels & Pixabay APIs (used whenever keys exist)
+# ---------------------------------------------------------------------------
 
 def _pick_pexels_video_file(video: dict[str, Any]) -> dict[str, Any] | None:
     files = list(video.get("video_files") or [])
     mp4s = [f for f in files if str(f.get("file_type") or "").lower() == "video/mp4" and f.get("link")]
     if not mp4s:
         return None
-    # Prefer portrait HD >= 720px wide, closest to 1080x1920 without huge 4K downloads
+
     def _rank(f: dict[str, Any]) -> tuple[int, int]:
         w = int(f.get("width") or 0)
         h = int(f.get("height") or 0)
@@ -174,8 +936,7 @@ def _pick_pexels_video_file(video: dict[str, Any]) -> dict[str, Any] | None:
 
     mp4s.sort(key=_rank, reverse=True)
     best = mp4s[0]
-    w, h = int(best.get("width") or 0), int(best.get("height") or 0)
-    if min(w, h) < 540:
+    if min(int(best.get("width") or 0), int(best.get("height") or 0)) < 540:
         return None
     return best
 
@@ -185,19 +946,18 @@ def _search_pexels_videos(
     api_key: str,
     *,
     used_asset_ids: set[str],
-    min_relevance: float = 0.25,
-    timeout: int = 12,
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
+    diag: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    resp = requests.get(
+    data = _http_get_json_with_retry(
+        "pexels",
         PEXELS_VIDEO_ENDPOINT,
         headers={"Authorization": api_key},
         params={"query": query, "orientation": "portrait", "size": "medium", "per_page": 8},
-        timeout=timeout,
+        diag=diag,
     )
-    if resp.status_code != 200:
-        logger.warning("stock.pexels_video.http status=%s", resp.status_code)
+    if not data:
         return []
-    data = resp.json() or {}
     candidates: list[dict[str, Any]] = []
     for v in data.get("videos") or []:
         vid = f"pexels_video:{v.get('id')}"
@@ -207,9 +967,10 @@ def _search_pexels_videos(
         if not vf:
             continue
         url_slug = str(v.get("url") or "").replace("-", " ").replace("/", " ")
-        meta_text = f"{url_slug} {v.get('tags') or ''}"
-        rel = score_visual_relevance(query, meta_text)
+        rel = score_visual_relevance(query, f"{url_slug} {v.get('tags') or ''}")
         if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
             continue
         w, h = int(vf.get("width") or 0), int(vf.get("height") or 0)
         dur = float(v.get("duration") or 0)
@@ -227,13 +988,18 @@ def _search_pexels_videos(
             "duration_seconds": dur,
             "portrait": h >= w,
             "relevance_score": rel,
+            "license_rank": 3,
             "creator": str(user.get("name") or "Pexels Creator"),
             "attribution": f"Video by {user.get('name') or 'Pexels Creator'} on Pexels",
             "license": "Pexels License (Free commercial use, no attribution required)",
+            "license_url": "https://www.pexels.com/license/",
+            "provenance": "Pexels API v1",
             "commercial_use_allowed": True,
             "query": query,
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["height"]), reverse=True)
+    if diag is not None:
+        diag["hits"] += len(candidates)
     return candidates
 
 
@@ -242,20 +1008,19 @@ def _search_pexels_photos(
     api_key: str,
     *,
     used_asset_ids: set[str],
-    min_relevance: float = 0.2,
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
     orientation: str = "portrait",
-    timeout: int = 12,
+    diag: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    resp = requests.get(
+    data = _http_get_json_with_retry(
+        "pexels",
         PEXELS_PHOTO_ENDPOINT,
         headers={"Authorization": api_key},
         params={"query": query, "orientation": orientation, "per_page": 8},
-        timeout=timeout,
+        diag=diag,
     )
-    if resp.status_code != 200:
-        logger.warning("stock.pexels_photo.http status=%s", resp.status_code)
+    if not data:
         return []
-    data = resp.json() or {}
     candidates: list[dict[str, Any]] = []
     for p in data.get("photos") or []:
         pid = f"pexels_photo:{p.get('id')}"
@@ -266,12 +1031,21 @@ def _search_pexels_photos(
         if not dl_url:
             continue
         w, h = int(p.get("width") or 0), int(p.get("height") or 0)
-        if max(w, h) < 900:
+        ok_dim, dim_reason = _check_resolution_and_aspect(w, h)
+        if not ok_dim:
+            if diag is not None:
+                diag[f"rejected_{dim_reason}"] += 1
             continue
         alt = str(p.get("alt") or "")
         url_slug = str(p.get("url") or "").replace("-", " ").replace("/", " ")
+        if has_watermark_or_nonphoto_markers(alt):
+            if diag is not None:
+                diag["rejected_watermark"] += 1
+            continue
         rel = score_visual_relevance(query, f"{alt} {url_slug}")
         if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
             continue
         candidates.append({
             "asset_id": pid,
@@ -283,13 +1057,18 @@ def _search_pexels_photos(
             "height": h,
             "portrait": h >= w,
             "relevance_score": rel,
+            "license_rank": 3,
             "creator": str(p.get("photographer") or "Pexels Photographer"),
             "attribution": f"Photo by {p.get('photographer') or 'Pexels Photographer'} on Pexels",
             "license": "Pexels License (Free commercial use, no attribution required)",
+            "license_url": "https://www.pexels.com/license/",
+            "provenance": "Pexels API v1",
             "commercial_use_allowed": True,
             "query": query,
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["width"]), reverse=True)
+    if diag is not None:
+        diag["hits"] += len(candidates)
     return candidates
 
 
@@ -298,18 +1077,17 @@ def _search_pixabay_videos(
     api_key: str,
     *,
     used_asset_ids: set[str],
-    min_relevance: float = 0.25,
-    timeout: int = 12,
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
+    diag: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    resp = requests.get(
+    data = _http_get_json_with_retry(
+        "pixabay",
         PIXABAY_VIDEO_ENDPOINT,
         params={"key": api_key, "q": query[:95], "video_type": "film", "safesearch": "true", "per_page": 8},
-        timeout=timeout,
+        diag=diag,
     )
-    if resp.status_code != 200:
-        logger.warning("stock.pixabay_video.http status=%s", resp.status_code)
+    if not data:
         return []
-    data = resp.json() or {}
     candidates: list[dict[str, Any]] = []
     for hit in data.get("hits") or []:
         vid = f"pixabay_video:{hit.get('id')}"
@@ -322,9 +1100,10 @@ def _search_pixabay_videos(
         dur = float(hit.get("duration") or 0)
         if not dl_url or min(w, h) < 540 or dur < 2.0:
             continue
-        tags = str(hit.get("tags") or "")
-        rel = score_visual_relevance(query, tags)
+        rel = score_visual_relevance(query, str(hit.get("tags") or ""))
         if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
             continue
         candidates.append({
             "asset_id": vid,
@@ -337,13 +1116,18 @@ def _search_pixabay_videos(
             "duration_seconds": dur,
             "portrait": h >= w,
             "relevance_score": rel,
+            "license_rank": 3,
             "creator": str(hit.get("user") or "Pixabay Creator"),
             "attribution": f"Video by {hit.get('user') or 'Pixabay Creator'} on Pixabay",
             "license": "Pixabay Content License (Free commercial use, no attribution required)",
+            "license_url": "https://pixabay.com/service/license-summary/",
+            "provenance": "Pixabay API",
             "commercial_use_allowed": True,
             "query": query,
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["height"]), reverse=True)
+    if diag is not None:
+        diag["hits"] += len(candidates)
     return candidates
 
 
@@ -352,11 +1136,12 @@ def _search_pixabay_photos(
     api_key: str,
     *,
     used_asset_ids: set[str],
-    min_relevance: float = 0.2,
+    min_relevance: float = MIN_RELEVANCE_DEFAULT,
     orientation: str = "vertical",
-    timeout: int = 12,
+    diag: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    resp = requests.get(
+    data = _http_get_json_with_retry(
+        "pixabay",
         PIXABAY_PHOTO_ENDPOINT,
         params={
             "key": api_key,
@@ -367,12 +1152,10 @@ def _search_pixabay_photos(
             "min_width": 800,
             "per_page": 8,
         },
-        timeout=timeout,
+        diag=diag,
     )
-    if resp.status_code != 200:
-        logger.warning("stock.pixabay_photo.http status=%s", resp.status_code)
+    if not data:
         return []
-    data = resp.json() or {}
     candidates: list[dict[str, Any]] = []
     for hit in data.get("hits") or []:
         pid = f"pixabay_photo:{hit.get('id')}"
@@ -381,10 +1164,22 @@ def _search_pixabay_photos(
         dl_url = str(hit.get("largeImageURL") or hit.get("webformatURL") or "").strip()
         w = int(hit.get("imageWidth") or hit.get("webformatWidth") or 0)
         h = int(hit.get("imageHeight") or hit.get("webformatHeight") or 0)
-        if not dl_url or max(w, h) < 800:
+        if not dl_url:
             continue
-        rel = score_visual_relevance(query, str(hit.get("tags") or ""))
+        ok_dim, dim_reason = _check_resolution_and_aspect(w, h)
+        if not ok_dim:
+            if diag is not None:
+                diag[f"rejected_{dim_reason}"] += 1
+            continue
+        tags = str(hit.get("tags") or "")
+        if has_watermark_or_nonphoto_markers(tags):
+            if diag is not None:
+                diag["rejected_watermark"] += 1
+            continue
+        rel = score_visual_relevance(query, tags)
         if rel < min_relevance:
+            if diag is not None:
+                diag["rejected_relevance"] += 1
             continue
         candidates.append({
             "asset_id": pid,
@@ -396,18 +1191,25 @@ def _search_pixabay_photos(
             "height": h,
             "portrait": h >= w,
             "relevance_score": rel,
+            "license_rank": 3,
             "creator": str(hit.get("user") or "Pixabay Contributor"),
             "attribution": f"Photo by {hit.get('user') or 'Pixabay Contributor'} on Pixabay",
             "license": "Pixabay Content License (Free commercial use, no attribution required)",
+            "license_url": "https://pixabay.com/service/license-summary/",
+            "provenance": "Pixabay API",
             "commercial_use_allowed": True,
             "query": query,
         })
     candidates.sort(key=lambda c: (1 if c["portrait"] else 0, c["relevance_score"], c["width"]), reverse=True)
+    if diag is not None:
+        diag["hits"] += len(candidates)
     return candidates
 
 
 def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: str) -> Path | None:
-    """Safely download a validated stock photo/video with SSRF checks and strict byte limits."""
+    """Safely download a validated photo/video with SSRF checks, User-Agent, and strict byte limits."""
+    if requests is None:
+        return None
     url = str(asset.get("url") or "").strip()
     kind = str(asset.get("kind") or "image").lower()
     if not url:
@@ -423,8 +1225,13 @@ def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: s
     default_ext = ".mp4" if kind == "video" else ".jpg"
 
     try:
-        with requests.get(safe_url, stream=True, timeout=25, allow_redirects=True) as resp:
-            # Verify final URL after redirects is still HTTPS & non-blocked
+        with requests.get(
+            safe_url,
+            headers={"User-Agent": _get_user_agent()},
+            stream=True,
+            timeout=25,
+            allow_redirects=True,
+        ) as resp:
             final_url = str(resp.url or safe_url)
             if not final_url.lower().startswith("https://") or _is_blocked_host(final_url):
                 logger.warning("stock.download.unsafe_redirect")
@@ -458,6 +1265,13 @@ def download_stock_asset(asset: dict[str, Any], dest_dir: Path, filename_stem: s
         return None
 
 
+def _workspace_asset_text(wa: dict[str, Any]) -> str:
+    kws = wa.get("keywords") or wa.get("tags") or ""
+    if isinstance(kws, list):
+        kws = " ".join(str(k) for k in kws)
+    return f"{wa.get('title') or ''} {kws}".strip()
+
+
 def resolve_scene_visuals(
     *,
     scenes: list[dict[str, Any]],
@@ -469,19 +1283,32 @@ def resolve_scene_visuals(
     used_asset_ids: set[str] | None = None,
     download: bool = True,
 ) -> dict[str, Any]:
-    """Source unique, relevant, rights-verified visuals for every scene.
+    """Source unique, relevant, commercially reusable visuals for every scene.
 
-    Priority order per scene:
-    1. Matching authorized workspace media (when provided & unused)
-    2. Official Pexels API (portrait videos for Reels, editorial photos for carousels)
-    3. Official Pixabay API fallback
-    4. Marked `source='original_illustration'` so renderer builds a topic-specific vector diagram
-       (never invents fake stock attribution or uses unrelated filler footage).
+    Priority order:
+    1. Authorized Cloudinary / workspace MediaAssets (strict keyword relevance match)
+    2. Optional Pexels API (when PEXELS_API_KEY is configured and not cooling down)
+    3. Optional Pixabay API (when PIXABAY_API_KEY is configured and not rate limited)
+    4. Wikimedia Commons official MediaWiki API (no API key; prefers CC0 / Public Domain)
+    5. Openverse official API (anonymous free access; prefers CC0 / Public Domain Mark)
     """
     pexels_key = _get_env_setting("PEXELS_API_KEY")
     pixabay_key = _get_env_setting("PIXABAY_API_KEY")
+    wikimedia_enabled = _get_bool_setting("WIKIMEDIA_ENABLED", True)
+    openverse_enabled = _get_bool_setting("OPENVERSE_ENABLED", True)
+    min_rel = max(0.15, min(0.8, float(_get_env_setting("MEDIA_MIN_RELEVANCE_SCORE", str(MIN_RELEVANCE_DEFAULT)) or MIN_RELEVANCE_DEFAULT)))
+
     seen_ids: set[str] = {str(x) for x in (used_asset_ids or set()) if x}
+    seen_urls: set[str] = set()
     dest_dir.mkdir(parents=True, exist_ok=True)
+
+    provider_diagnostics: dict[str, dict[str, Any]] = {
+        "workspace_authorized": _new_provider_diag(bool(workspace_authorized_assets)),
+        "pexels": _new_provider_diag(bool(pexels_key)),
+        "pixabay": _new_provider_diag(bool(pixabay_key)),
+        "wikimedia_commons": _new_provider_diag(wikimedia_enabled),
+        "openverse": _new_provider_diag(openverse_enabled),
+    }
 
     resolved_scenes: list[dict[str, Any]] = []
     stock_count = 0
@@ -489,91 +1316,163 @@ def resolve_scene_visuals(
     photo_count = 0
     illustration_count = 0
     workspace_count = 0
+    wikimedia_count = 0
+    openverse_count = 0
     attributions: list[dict[str, Any]] = []
     errors: list[str] = []
 
+    # Prioritize Cloudinary workspace media first among authorized assets
     ws_pool = [
         a for a in (workspace_authorized_assets or [])
         if a.get("commercial_use_allowed") and a.get("url")
     ]
+    ws_pool.sort(key=lambda a: 1 if "cloudinary.com" in str(a.get("url") or "").lower() else 0, reverse=True)
+
+    def _try_pick_and_download(candidates: list[dict[str, Any]], scene_idx: int) -> tuple[dict[str, Any] | None, str | None]:
+        for cand in candidates:
+            cid = str(cand["asset_id"])
+            curl = str(cand.get("url") or "").strip()
+            if cid in seen_ids or (curl and curl in seen_urls):
+                continue
+            if download:
+                dl = download_stock_asset(cand, dest_dir, f"scene_{scene_idx:02d}_{cand['source']}")
+                if dl is None:
+                    errors.append(f"download_failed:{cid}")
+                    src_diag = provider_diagnostics.get(str(cand.get("source") or ""))
+                    if isinstance(src_diag, dict):
+                        src_diag["download_failed"] = int(src_diag.get("download_failed") or 0) + 1
+                    continue
+                return cand, str(dl)
+            return cand, None
+        return None, None
 
     for idx, scene in enumerate(scenes, start=1):
         heading = str(scene.get("heading") or "").strip()
+        body = str(scene.get("body") or "").strip()
         custom_kws = scene.get("scene_keywords") if isinstance(scene.get("scene_keywords"), list) else None
         queries = build_scene_search_queries(
             category=category,
             topic_key=topic_key,
             scene_heading=heading,
+            scene_body=body,
             scene_keywords=custom_kws,
         )
         picked: dict[str, Any] | None = None
+        local_path: str | None = None
 
-        # 1. Authorized workspace media
+        # 1. Existing authorized Cloudinary / workspace media (strict relevance match — never unrelated)
+        ws_diag = provider_diagnostics["workspace_authorized"]
+        ws_candidates: list[dict[str, Any]] = []
         for wa in ws_pool:
-            wa_id = str(wa.get("asset_id") or f"workspace:{wa.get('url')}")
-            if wa_id in seen_ids:
+            wa_id = str(wa.get("asset_id") or wa.get("id") or f"workspace:{wa.get('url')}")
+            wa_url = str(wa.get("url") or "").strip()
+            if wa_id in seen_ids or wa_url in seen_urls:
                 continue
-            rel = score_visual_relevance(" ".join(queries[:2]), str(wa.get("tags") or wa.get("title") or ""))
-            if rel >= 0.25 or len(ws_pool) == 1:
-                picked = {
+            ws_diag["attempts"] += 1
+            meta_txt = _workspace_asset_text(wa)
+            best_rel = max((score_visual_relevance(q, meta_txt) for q in queries[:3]), default=0.0)
+            if best_rel >= min_rel:
+                ws_diag["hits"] += 1
+                ws_candidates.append({
                     **wa,
                     "asset_id": wa_id,
                     "source": "workspace_authorized",
-                    "relevance_score": max(0.6, rel),
+                    "relevance_score": best_rel,
+                    "license_rank": 3,
                     "license": str(wa.get("license") or "Workspace Authorized Commercial Media"),
                     "attribution": str(wa.get("attribution") or "Authorized workspace asset"),
+                    "provenance": "Workspace Cloudinary Media Library",
                     "commercial_use_allowed": True,
                     "query": queries[0] if queries else category,
-                }
-                break
+                })
+            else:
+                ws_diag["rejected_relevance"] += 1
+        if ws_candidates:
+            picked, local_path = _try_pick_and_download(ws_candidates, idx)
 
-        # 2. Pexels & Pixabay official free-tier APIs
+        # 2. Optional Pexels & Pixabay APIs (videos first for Reels when available, then photos)
         if picked is None and (pexels_key or pixabay_key):
             search_modes = [("video", True), ("image", False)] if prefer_video else [("image", False)]
             for q in queries:
                 if picked is not None:
                     break
                 for kind, is_vid in search_modes:
-                    candidates: list[dict[str, Any]] = []
-                    if pexels_key:
+                    if picked is None and pexels_key and not _is_provider_cooling_down("pexels"):
                         try:
-                            candidates.extend(
-                                _search_pexels_videos(q, pexels_key, used_asset_ids=seen_ids)
+                            found = (
+                                _search_pexels_videos(q, pexels_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pexels"])
                                 if is_vid
-                                else _search_pexels_photos(q, pexels_key, used_asset_ids=seen_ids)
+                                else _search_pexels_photos(q, pexels_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pexels"])
                             )
+                            if found:
+                                picked, local_path = _try_pick_and_download(found[:3], idx)
                         except Exception as exc:
+                            provider_diagnostics["pexels"]["errors"].append(type(exc).__name__)
                             errors.append(f"pexels_{kind}_error:{type(exc).__name__}")
-                    if not candidates and pixabay_key:
+                    if picked is None and pixabay_key and not _is_provider_cooling_down("pixabay"):
                         try:
-                            candidates.extend(
-                                _search_pixabay_videos(q, pixabay_key, used_asset_ids=seen_ids)
+                            found = (
+                                _search_pixabay_videos(q, pixabay_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pixabay"])
                                 if is_vid
-                                else _search_pixabay_photos(q, pixabay_key, used_asset_ids=seen_ids)
+                                else _search_pixabay_photos(q, pixabay_key, used_asset_ids=seen_ids, min_relevance=min_rel, diag=provider_diagnostics["pixabay"])
                             )
+                            if found:
+                                picked, local_path = _try_pick_and_download(found[:3], idx)
                         except Exception as exc:
+                            provider_diagnostics["pixabay"]["errors"].append(type(exc).__name__)
                             errors.append(f"pixabay_{kind}_error:{type(exc).__name__}")
-                    if candidates:
-                        picked = candidates[0]
+                    if picked is not None:
                         break
 
-        # 3. Download & verify local file
-        local_path: str | None = None
-        if picked is not None:
-            if download:
-                dl = download_stock_asset(picked, dest_dir, f"scene_{idx:02d}_{picked['source']}")
-                if dl is not None:
-                    local_path = str(dl)
-                else:
-                    errors.append(f"download_failed:{picked['asset_id']}")
-                    picked = None
+        # 3. Wikimedia Commons official MediaWiki API (keyless, CC0/PD preferred)
+        if picked is None and wikimedia_enabled:
+            for q in queries:
+                if picked is not None:
+                    break
+                try:
+                    found = _search_wikimedia_commons_photos(
+                        q,
+                        used_asset_ids=seen_ids,
+                        min_relevance=min_rel,
+                        diag=provider_diagnostics["wikimedia_commons"],
+                    )
+                    if found:
+                        picked, local_path = _try_pick_and_download(found[:4], idx)
+                except Exception as exc:
+                    provider_diagnostics["wikimedia_commons"]["errors"].append(type(exc).__name__)
+                    errors.append(f"wikimedia_error:{type(exc).__name__}")
+
+        # 4. Openverse official API (anonymous free access, CC0/PDM preferred)
+        if picked is None and openverse_enabled:
+            for q in queries:
+                if picked is not None:
+                    break
+                try:
+                    found = _search_openverse_photos(
+                        q,
+                        used_asset_ids=seen_ids,
+                        min_relevance=min_rel,
+                        diag=provider_diagnostics["openverse"],
+                    )
+                    if found:
+                        picked, local_path = _try_pick_and_download(found[:4], idx)
+                except Exception as exc:
+                    provider_diagnostics["openverse"]["errors"].append(type(exc).__name__)
+                    errors.append(f"openverse_error:{type(exc).__name__}")
 
         if picked is not None:
             seen_ids.add(str(picked["asset_id"]))
-            if picked["source"] == "workspace_authorized":
+            if picked.get("url"):
+                seen_urls.add(str(picked["url"]).strip())
+            src_name = picked["source"]
+            if src_name == "workspace_authorized":
                 workspace_count += 1
             else:
                 stock_count += 1
+                if src_name == "wikimedia_commons":
+                    wikimedia_count += 1
+                elif src_name == "openverse":
+                    openverse_count += 1
             if picked.get("kind") == "video":
                 video_count += 1
             else:
@@ -581,16 +1480,19 @@ def resolve_scene_visuals(
             meta = {
                 "scene_index": idx,
                 "asset_id": picked["asset_id"],
-                "source": picked["source"],
+                "source": src_name,
                 "kind": picked.get("kind", "image"),
                 "local_path": local_path,
                 "source_page_url": picked.get("source_page_url", ""),
                 "width": picked.get("width"),
                 "height": picked.get("height"),
                 "relevance_score": picked.get("relevance_score", 0.0),
+                "license_rank": picked.get("license_rank", 1),
                 "creator": picked.get("creator", ""),
                 "attribution": picked.get("attribution", ""),
                 "license": picked.get("license", ""),
+                "license_url": picked.get("license_url", ""),
+                "provenance": picked.get("provenance", ""),
                 "commercial_use_allowed": True,
                 "query": picked.get("query", ""),
             }
@@ -607,10 +1509,13 @@ def resolve_scene_visuals(
                 "source_page_url": "",
                 "width": 1080,
                 "height": 1920 if prefer_video else 1350,
-                "relevance_score": 0.72,
+                "relevance_score": 0.0,
+                "license_rank": 3,
                 "creator": "ISMAA Original Vector Engine",
                 "attribution": "Original topic-specific editorial illustration (ISMAA)",
                 "license": "Original Work (Commercial Use Permitted)",
+                "license_url": "",
+                "provenance": "Internal generator (no matching licensed photo found)",
                 "commercial_use_allowed": True,
                 "query": queries[0] if queries else category,
             }
@@ -625,10 +1530,13 @@ def resolve_scene_visuals(
             "total": len(scenes),
             "stock": stock_count,
             "workspace": workspace_count,
+            "wikimedia_commons": wikimedia_count,
+            "openverse": openverse_count,
             "video": video_count,
             "photo": photo_count,
             "illustration": illustration_count,
         },
         "provider_status": get_stock_provider_status(),
+        "provider_diagnostics": provider_diagnostics,
         "errors": errors,
     }

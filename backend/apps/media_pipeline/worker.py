@@ -1183,19 +1183,24 @@ def _collect_organic_v2_context(workspace, exclude_post_id=None) -> dict:
         authorized_assets.append(
             {
                 "id": f"workspace:{asset.id}",
+                "asset_id": f"workspace:{asset.id}",
                 "kind": "video" if asset.asset_type == MediaAsset.AssetType.VIDEO else "image",
                 "url": url,
+                "source_page_url": str(info.get("source_page_url") or url),
                 "width": asset.width or 1080,
                 "height": asset.height or (1920 if asset.asset_type == MediaAsset.AssetType.VIDEO else 1350),
                 "duration_seconds": asset.duration_seconds,
                 "title": str(info.get("title") or info.get("alt") or ""),
                 "keywords": info.get("keywords") or info.get("tags") or [],
+                "tags": info.get("tags") or info.get("keywords") or [],
                 "source": "workspace_authorized",
                 "license": str(info.get("license") or "workspace_authorized"),
+                "license_url": str(info.get("license_url") or ""),
                 "commercial_use_allowed": True,
                 "attribution": str(info.get("attribution") or workspace.name or "Workspace Media"),
             }
         )
+    authorized_assets.sort(key=lambda a: 1 if "cloudinary.com" in a["url"].lower() else 0, reverse=True)
     return {
         "recent_asset_ids": recent_asset_ids,
         "last_used_track_id": last_used_track_id,
@@ -1440,6 +1445,7 @@ def _execute_organic_render_job(job, worker_id: str) -> dict:
                 "attributions": v2_media_diag.get("attributions") or [],
                 "used_asset_ids": v2_media_diag.get("used_asset_ids") or [],
                 "provider_status": v2_media_diag.get("provider_status") or {},
+                "provider_diagnostics": v2_media_diag.get("provider_diagnostics") or {},
                 "errors": v2_media_diag.get("errors") or [],
             },
             "v2_audio": v2_audio_diag,

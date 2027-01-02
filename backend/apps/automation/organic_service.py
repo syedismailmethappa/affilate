@@ -492,6 +492,25 @@ def _send_combined_preview_notification(workspace: Workspace, post: OrganicConte
         stock_n = int(counts.get("stock", 0)) + int(counts.get("workspace", 0))
         score_line += f" | Visuals: {stock_n} real, {int(counts.get('illustration', 0))} illust."
 
+    credit_items: list[str] = []
+    seen_credits: set[str] = set()
+    for attr in v2_media.get("attributions") or []:
+        if not isinstance(attr, dict):
+            continue
+        src = str(attr.get("source") or "").strip().lower()
+        if src not in ("wikimedia_commons", "openverse"):
+            continue
+        creator = str(attr.get("creator") or "").strip()[:36]
+        lic = str(attr.get("license") or "").strip()[:28]
+        src_label = "Wikimedia Commons" if src == "wikimedia_commons" else "Openverse"
+        token = f"{creator} ({src_label}, {lic})" if creator else f"{src_label} ({lic})"
+        if token not in seen_credits:
+            seen_credits.add(token)
+            credit_items.append(token)
+        if len(credit_items) >= 3:
+            break
+    credit_line = f"Credit: {'; '.join(credit_items)}\n" if credit_items else ""
+
     return _send_organic_notification_once(
         workspace,
         event_type="render_completed_preview",
@@ -500,6 +519,7 @@ def _send_combined_preview_notification(workspace: Workspace, post: OrganicConte
         message=(
             f"{post.topic_title} ({post.language.upper()}) [{str(post.id)[:8]}]\n"
             f"{score_line}\n"
+            f"{credit_line}"
             f"{mode_line}\n"
             f"Download: {preview_url}\n"
             f"Regenerate: /regenerate {str(post.id)[:8]}"

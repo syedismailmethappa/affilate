@@ -44,9 +44,15 @@ from apps.media_pipeline.quality_validator import (
     validate_rendered_reel_quality,
 )
 from apps.media_pipeline.stock_media import (
+    _check_resolution_and_aspect,
     _safe_validate_url,
+    build_scene_search_queries,
+    classify_commercial_license,
+    has_watermark_or_nonphoto_markers,
+    reset_provider_runtime_state,
     resolve_scene_visuals,
     score_visual_relevance,
+    summarize_provider_diagnostics,
 )
 
 
@@ -71,33 +77,61 @@ def test_stock_media_relevance_and_ssrf_checks():
     assert score_visual_relevance("smartphone battery charging", "Smartphone battery charging cable on desk") >= 0.5
     assert score_visual_relevance("smartphone battery charging", "Mountain snow sunset forest landscape") == 0.0
     assert _safe_validate_url("https://images.pexels.com/photos/1/photo.jpg")
-    assert _safe_validate_url("http://images.pexels.com/photos/1/photo.jpg") == ""
-    assert _safe_validate_url("https://localhost/internal.jpg") == ""
-    assert _safe_validate_url("https://169.254.169.254/latest/meta-data/") == ""
+    for bad_url in (
+        "http://images.pexels.com/photos/1/photo.jpg",
+        "https://localhost/internal.jpg",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://www.shutterstock.com/image-photo/example.jpg",
+    ):
+        with pytest.raises(ValueError):
+            _safe_validate_url(bad_url)
 
 
 def test_stock_media_workspace_priority_and_fallback(tmp_path: Path):
+    reset_provider_runtime_state()
     scenes = [
         {"heading": "Tip 1", "body": "Charge phone safely", "scene_keywords": ["smartphone", "charging"]},
         {"heading": "Tip 2", "body": "Check adapter wattage", "scene_keywords": ["usb", "charger"]},
     ]
     ws_assets = [
         {
-            "id": "workspace:abc",
+            "asset_id": "workspace:unrelated",
+            "kind": "image",
+            "url": "https://example.org/sunset_mountain.jpg",
+            "width": 1080,
+            "height": 1920,
+            "title": "mountain snow sunset",
+            "tags": ["mountain", "sunset"],
+            "source": "workspace_authorized",
+            "license": "workspace_authorized",
+            "commercial_use_allowed": True,
+            "attribution": "ISMAA",
+        },
+        {
+            "asset_id": "workspace:abc",
             "kind": "image",
             "url": "https://res.cloudinary.com/demo/image/upload/phone.jpg",
             "width": 1080,
             "height": 1920,
             "title": "smartphone charging setup",
-            "keywords": ["smartphone", "charging"],
+            "tags": ["smartphone", "charging"],
             "source": "workspace_authorized",
             "license": "workspace_authorized",
             "commercial_use_allowed": True,
             "attribution": "ISMAA",
-        }
+        },
     ]
     with patch("apps.media_pipeline.stock_media.download_stock_asset", return_value=tmp_path / "ws.jpg"), \
-         patch.dict("os.environ", {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": ""}, clear=False):
+         patch.dict(
+             "os.environ",
+             {
+                 "PEXELS_API_KEY": "",
+                 "PIXABAY_API_KEY": "",
+                 "WIKIMEDIA_ENABLED": "false",
+                 "OPENVERSE_ENABLED": "false",
+             },
+             clear=False,
+         ):
         res = resolve_scene_visuals(
             scenes=scenes,
             category="smartphone_tips",
@@ -107,13 +141,48 @@ def test_stock_media_workspace_priority_and_fallback(tmp_path: Path):
             workspace_authorized_assets=ws_assets,
             download=True,
         )
+    assert res["scenes"][0]["asset_id"] == "workspace:abc"
     assert res["scenes"][0]["source"] == "workspace_authorized"
     assert res["scenes"][1]["source"] == "original_illustration"
     assert res["counts"]["workspace"] == 1
     assert res["counts"]["illustration"] == 1
+    assert res["provider_diagnostics"]["workspace_authorized"]["rejected_relevance"] >= 1
+
+
+def test_stock_media_rejects_single_unrelated_workspace_asset(tmp_path: Path):
+    reset_provider_runtime_state()
+    ws_assets = [
+        {
+            "asset_id": "workspace:only_one",
+            "kind": "image",
+            "url": "https://res.cloudinary.com/demo/image/upload/cooking_soup.jpg",
+            "width": 1080,
+            "height": 1920,
+            "title": "tomato soup bowl",
+            "tags": ["soup", "food"],
+            "commercial_use_allowed": True,
+        }
+    ]
+    with patch.dict(
+        "os.environ",
+        {"PEXELS_API_KEY": "", "PIXABAY_API_KEY": "", "WIKIMEDIA_ENABLED": "false", "OPENVERSE_ENABLED": "false"},
+        clear=False,
+    ):
+        res = resolve_scene_visuals(
+            scenes=[{"heading": "Battery care", "scene_keywords": ["smartphone", "battery", "charging"]}],
+            category="smartphone_tips",
+            topic_key="phone_charging_habits",
+            prefer_video=False,
+            dest_dir=tmp_path,
+            workspace_authorized_assets=ws_assets,
+            download=False,
+        )
+    assert res["scenes"][0]["source"] == "original_illustration"
+    assert res["counts"]["workspace"] == 0
 
 
 def test_stock_media_pexels_avoids_duplicates(tmp_path: Path):
+    reset_provider_runtime_state()
     pexels_payload = {
         "videos": [
             {
@@ -152,12 +221,243 @@ def test_stock_media_pexels_avoids_duplicates(tmp_path: Path):
             topic_key="phone_charging_habits",
             prefer_video=True,
             dest_dir=tmp_path,
-            used_asset_ids={"pexels:video:101"},
+            used_asset_ids={"pexels_video:101"},
             download=True,
         )
-    assert res["scenes"][0]["id"] == "pexels:video:102"
-    assert res["scenes"][0]["attribution"] == "Bob (Pexels)"
-    assert "pexels:video:102" in res["used_asset_ids"]
+    assert res["scenes"][0]["asset_id"] == "pexels_video:102"
+    assert "Bob" in res["scenes"][0]["attribution"]
+    assert "pexels_video:102" in res["used_asset_ids"]
+
+
+def test_license_watermark_resolution_and_tamil_keyword_translation():
+    ok_cc0, rank_cc0, _ = classify_commercial_license("CC0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/")
+    ok_pd, rank_pd, _ = classify_commercial_license("Public domain", "")
+    ok_by, rank_by, _ = classify_commercial_license("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/")
+    ok_bysa, rank_bysa, _ = classify_commercial_license("CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/")
+    ok_nc, _, _ = classify_commercial_license("CC BY-NC 4.0", "")
+    ok_nd, _, _ = classify_commercial_license("CC BY-ND 4.0", "")
+    ok_fair, _, _ = classify_commercial_license("Fair use", "")
+    assert ok_cc0 and ok_pd and ok_by and ok_bysa
+    assert rank_cc0 == rank_pd > rank_by > rank_bysa
+    assert not ok_nc and not ok_nd and not ok_fair
+
+    assert has_watermark_or_nonphoto_markers("Shutterstock smartphone preview") is True
+    assert has_watermark_or_nonphoto_markers("Company logo vector icon") is True
+    assert has_watermark_or_nonphoto_markers("Smartphone charging on wooden desk") is False
+
+    assert _check_resolution_and_aspect(1080, 1350) == (True, "")
+    assert _check_resolution_and_aspect(500, 400) == (False, "low_res")
+    assert _check_resolution_and_aspect(3000, 600) == (False, "aspect")
+
+    ta_queries = build_scene_search_queries(
+        category="smartphone_tips",
+        topic_key="phone_charging_habits",
+        scene_heading="மொபைல் பேட்டரி சார்ஜிங்",
+        scene_body="சமையலறை மற்றும் பணம் சேமிப்பு குறிப்புகள்",
+    )
+    joined_q = " ".join(ta_queries).lower()
+    assert "smartphone" in joined_q or "battery" in joined_q
+    assert not any("\u0b80" <= ch <= "\u0bff" for ch in ta_queries[0])
+
+
+def test_wikimedia_commons_preference_filtering_and_openverse_fallback(tmp_path: Path):
+    reset_provider_runtime_state()
+    wikimedia_payload = {
+        "query": {
+            "pages": {
+                "1": {
+                    "pageid": 1,
+                    "title": "File:Smartphone battery charging desk NC.jpg",
+                    "imageinfo": [{
+                        "url": "https://upload.wikimedia.org/nc.jpg",
+                        "thumburl": "https://upload.wikimedia.org/thumb_nc.jpg",
+                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:NC.jpg",
+                        "width": 1600, "height": 1200, "thumbwidth": 1600, "thumbheight": 1200,
+                        "mime": "image/jpeg",
+                        "extmetadata": {
+                            "LicenseShortName": {"value": "CC BY-NC 4.0"},
+                            "Artist": {"value": "NoComm"},
+                            "ImageDescription": {"value": "Smartphone battery charging desk"},
+                        },
+                    }],
+                },
+                "2": {
+                    "pageid": 2,
+                    "title": "File:Smartphone charging logo watermark.jpg",
+                    "imageinfo": [{
+                        "url": "https://upload.wikimedia.org/wm.jpg",
+                        "width": 1600, "height": 1200, "mime": "image/jpeg",
+                        "extmetadata": {
+                            "LicenseShortName": {"value": "CC0"},
+                            "Artist": {"value": "WM"},
+                            "ImageDescription": {"value": "Smartphone charging watermark preview"},
+                        },
+                    }],
+                },
+                "3": {
+                    "pageid": 3,
+                    "title": "File:Smartphone charging lowres.jpg",
+                    "imageinfo": [{
+                        "url": "https://upload.wikimedia.org/small.jpg",
+                        "width": 400, "height": 300, "mime": "image/jpeg",
+                        "extmetadata": {
+                            "LicenseShortName": {"value": "CC0"},
+                            "Artist": {"value": "Small"},
+                            "ImageDescription": {"value": "Smartphone battery charging"},
+                        },
+                    }],
+                },
+                "4": {
+                    "pageid": 4,
+                    "title": "File:Smartphone battery charging desk BY-SA.jpg",
+                    "imageinfo": [{
+                        "url": "https://upload.wikimedia.org/bysa.jpg",
+                        "thumburl": "https://upload.wikimedia.org/thumb_bysa.jpg",
+                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:BYSA.jpg",
+                        "width": 1800, "height": 2400, "thumbwidth": 1600, "thumbheight": 2133,
+                        "mime": "image/jpeg",
+                        "extmetadata": {
+                            "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                            "LicenseUrl": {"value": "https://creativecommons.org/licenses/by-sa/4.0/"},
+                            "Artist": {"value": "<b>Alice</b>"},
+                            "ImageDescription": {"value": "Smartphone battery charging cable on desk"},
+                        },
+                    }],
+                },
+                "5": {
+                    "pageid": 5,
+                    "title": "File:Smartphone battery charging desk CC0.jpg",
+                    "imageinfo": [{
+                        "url": "https://upload.wikimedia.org/cc0.jpg",
+                        "thumburl": "https://upload.wikimedia.org/thumb_cc0.jpg",
+                        "descriptionurl": "https://commons.wikimedia.org/wiki/File:CC0.jpg",
+                        "width": 1800, "height": 2400, "thumbwidth": 1600, "thumbheight": 2133,
+                        "mime": "image/jpeg",
+                        "extmetadata": {
+                            "LicenseShortName": {"value": "CC0 1.0"},
+                            "LicenseUrl": {"value": "https://creativecommons.org/publicdomain/zero/1.0/"},
+                            "Artist": {"value": "Public Creator"},
+                            "ImageDescription": {"value": "Smartphone battery charging on wooden desk"},
+                        },
+                    }],
+                },
+            }
+        }
+    }
+    openverse_payload = {
+        "results": [
+            {
+                "id": "ov-nc",
+                "title": "Kitchen blender counter",
+                "url": "https://example.org/ov_nc.jpg",
+                "foreign_landing_url": "https://example.org/page/ov_nc",
+                "width": 1600, "height": 1200,
+                "license": "by-nc", "license_version": "4.0",
+                "creator": "SkipNC", "source": "flickr",
+            },
+            {
+                "id": "ov-pd",
+                "title": "Modern kitchen counter appliance",
+                "url": "https://images.example.org/kitchen_counter.jpg",
+                "foreign_landing_url": "https://example.org/page/ov_pd",
+                "width": 1200, "height": 1600,
+                "license": "pdm", "license_version": "1.0",
+                "creator": "Open Creator", "source": "wikimedia",
+                "attribution": "Modern kitchen counter by Open Creator (PDM)",
+            },
+        ]
+    }
+
+    def _fake_get(url, params=None, headers=None, timeout=15, stream=False):
+        resp = MagicMock()
+        resp.headers = {}
+        if "api.pexels.com" in url:
+            resp.status_code = 403
+            resp.json.return_value = {}
+            return resp
+        if "pixabay.com" in url:
+            resp.status_code = 429
+            resp.headers = {"Retry-After": "120"}
+            resp.json.return_value = {}
+            return resp
+        if "commons.wikimedia.org" in url:
+            q = str((params or {}).get("gsrsearch") or "").lower()
+            resp.status_code = 200
+            if "smartphone" in q or "battery" in q:
+                resp.json.return_value = wikimedia_payload
+            else:
+                resp.json.return_value = {"query": {"pages": {}}}
+            return resp
+        if "api.openverse.org" in url:
+            resp.status_code = 200
+            resp.json.return_value = openverse_payload
+            return resp
+        resp.status_code = 404
+        resp.json.return_value = {}
+        return resp
+
+    with patch("apps.media_pipeline.stock_media.requests.get", side_effect=_fake_get), \
+         patch.dict(
+             "os.environ",
+             {
+                 "PEXELS_API_KEY": "paused-key",
+                 "PIXABAY_API_KEY": "ratelimited-key",
+                 "WIKIMEDIA_ENABLED": "true",
+                 "OPENVERSE_ENABLED": "true",
+                 "MEDIA_SEARCH_CACHE_DIR": str(tmp_path / "cache"),
+             },
+             clear=False,
+         ):
+        res = resolve_scene_visuals(
+            scenes=[
+                {"heading": "Tip 1", "scene_keywords": ["smartphone", "battery", "charging"]},
+                {"heading": "Tip 2", "scene_keywords": ["modern", "kitchen", "counter"]},
+            ],
+            category="smartphone_tips",
+            topic_key="phone_charging_habits",
+            prefer_video=False,
+            dest_dir=tmp_path,
+            download=False,
+        )
+    # Scene 1 picks CC0 over CC BY-SA from Wikimedia Commons after Pexels 403 & Pixabay 429
+    assert res["scenes"][0]["source"] == "wikimedia_commons"
+    assert res["scenes"][0]["asset_id"] == "wikimedia:5"
+    assert "CC0" in res["scenes"][0]["license"]
+    assert res["scenes"][0]["source_page_url"].startswith("https://commons.wikimedia.org/")
+    # Scene 2 falls back seamlessly to Openverse PDM when Wikimedia returns empty
+    assert res["scenes"][1]["source"] == "openverse"
+    assert res["scenes"][1]["asset_id"] == "openverse:ov-pd"
+    assert res["scenes"][1]["creator"] == "Open Creator"
+    diag = res["provider_diagnostics"]
+    assert diag["pexels"]["last_status"] == 403
+    assert diag["pixabay"]["rate_limited"] is True
+    assert diag["wikimedia_commons"]["rejected_license"] >= 1
+    assert diag["wikimedia_commons"]["rejected_watermark"] >= 1
+    assert diag["wikimedia_commons"]["rejected_low_res"] >= 1
+    assert diag["openverse"]["rejected_license"] >= 1
+
+    # Second identical lookup must hit cache for Wikimedia Commons
+    with patch("apps.media_pipeline.stock_media.requests.get", side_effect=_fake_get), \
+         patch.dict(
+             "os.environ",
+             {
+                 "PEXELS_API_KEY": "",
+                 "PIXABAY_API_KEY": "",
+                 "WIKIMEDIA_ENABLED": "true",
+                 "OPENVERSE_ENABLED": "true",
+                 "MEDIA_SEARCH_CACHE_DIR": str(tmp_path / "cache"),
+             },
+             clear=False,
+         ):
+        res_cached = resolve_scene_visuals(
+            scenes=[{"heading": "Tip 1", "scene_keywords": ["smartphone", "battery", "charging"]}],
+            category="smartphone_tips",
+            topic_key="phone_charging_habits",
+            prefer_video=False,
+            dest_dir=tmp_path,
+            download=False,
+        )
+    assert res_cached["provider_diagnostics"]["wikimedia_commons"]["cache_hits"] >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -457,3 +757,139 @@ def test_regenerate_api_endpoint_and_live_guard():
     post.save()
     blocked = regenerate_organic_post(ws, str(post.id))
     assert blocked["ok"] is False
+
+
+@pytest.mark.django_db
+@override_settings(DRY_RUN=True, ALLOW_LIVE_PUBLISHING=False, STRICT_FREE_MODE=True, MONTHLY_PAID_API_BUDGET_INR=0)
+def test_regenerate_failed_job_and_preview_attribution_line():
+    ws, owner = _make_workspace_with_owner("regen-failed")
+    created = generate_organic_post(ws, content_format="reel", language="ta", enqueue_render=False)
+    post: OrganicContentPost = created["post"]
+    post.status = OrganicContentPost.Status.FAILED
+    post.media_urls = []
+    post.last_error = "Missing authorized real visual assets"
+    post.retry_count = 3
+    post.diagnostics = {"notifications": {"render_started": "2027-01-01T00:00:00+00:00"}}
+    post.save()
+
+    res = handle_telegram_v4_command(ws, "owner", f"/regenerate {str(post.id)[:8]}", actor_user=owner)
+    assert res["ok"] is True
+    job = AutomationJob.objects.get(id=res["render_job_id"])
+    assert job.payload["renderer_version"] == "organic-v2"
+    assert job.payload["regenerate"] is True
+
+    post.refresh_from_db()
+    assert post.status == OrganicContentPost.Status.PREVIEW
+    assert post.last_error == ""
+    assert post.retry_count == 0
+    assert post.diagnostics["notifications"]["render_started"]
+
+    post.media_urls = ["https://res.cloudinary.com/demo/video/upload/ta_v2.mp4"]
+    post.media_format = "mp4"
+    post.status = OrganicContentPost.Status.READY
+    post.diagnostics["v2_media"] = {
+        "counts": {"stock": 2, "workspace": 0, "illustration": 0},
+        "attributions": [
+            {"source": "wikimedia_commons", "creator": "Public Creator", "license": "CC0 1.0"},
+            {"source": "openverse", "creator": "Open Creator", "license": "CC BY 4.0"},
+        ],
+    }
+    post.save()
+
+    with patch("apps.automation.organic_service.send_workspace_telegram_video", return_value=True) as mock_vid:
+        sent = _send_combined_preview_notification(ws, post)
+        assert sent["delivered"] is True
+        caption = mock_vid.call_args.kwargs.get("caption")
+        if caption is None and len(mock_vid.call_args.args) >= 3:
+            caption = mock_vid.call_args.args[2]
+        caption = caption or ""
+        assert "Credit:" in caption
+        assert "Wikimedia Commons" in caption
+        assert "Openverse" in caption
+
+
+def test_pexels_download_failure_falls_through_to_wikimedia_commons(tmp_path: Path):
+    reset_provider_runtime_state()
+    pexels_payload = {
+        "videos": [
+            {
+                "id": 999,
+                "url": "https://www.pexels.com/video/999/",
+                "duration": 10,
+                "user": {"name": "DeadLink"},
+                "video_files": [
+                    {"width": 1080, "height": 1920, "link": "https://videos.pexels.com/v/999.mp4", "file_type": "video/mp4"}
+                ],
+                "tags": ["smartphone", "battery", "charging"],
+            }
+        ]
+    }
+    wiki_payload = {
+        "query": {
+            "pages": {
+                "42": {
+                    "pageid": 42,
+                    "title": "File:Smartphone charging cable desk.jpg",
+                    "imageinfo": [
+                        {
+                            "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Phone_charge.jpg",
+                            "thumburl": "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Phone_charge.jpg/1600px-Phone_charge.jpg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Smartphone_charging_cable_desk.jpg",
+                            "width": 1600,
+                            "height": 2000,
+                            "thumbwidth": 1600,
+                            "thumbheight": 2000,
+                            "mime": "image/jpeg",
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC0"},
+                                "LicenseUrl": {"value": "https://creativecommons.org/publicdomain/zero/1.0/"},
+                                "Artist": {"value": "Public Photographer"},
+                                "ImageDescription": {"value": "Smartphone battery charging cable on desk"},
+                            },
+                        }
+                    ],
+                }
+            }
+        }
+    }
+
+    def _fake_get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        if "api.pexels.com" in url:
+            resp.json.return_value = pexels_payload
+        elif "commons.wikimedia.org" in url:
+            resp.json.return_value = wiki_payload
+        else:
+            resp.json.return_value = {"results": []}
+        return resp
+
+    def _fake_download(cand, dest_dir, stem):
+        if cand.get("source") == "pexels":
+            return None
+        p = dest_dir / f"{stem}.jpg"
+        p.write_bytes(b"fakejpeg")
+        return p
+
+    with patch("apps.media_pipeline.stock_media._get_env_setting", side_effect=lambda k, d="": (
+        "super-secret-key" if k == "PEXELS_API_KEY"
+        else str(tmp_path / "cache") if k == "MEDIA_SEARCH_CACHE_DIR"
+        else d
+    )), \
+         patch("apps.media_pipeline.stock_media.requests.get", side_effect=_fake_get), \
+         patch("apps.media_pipeline.stock_media.download_stock_asset", side_effect=_fake_download):
+        res = resolve_scene_visuals(
+            scenes=[{"heading": "Tip", "scene_keywords": ["smartphone", "battery", "charging"]}],
+            category="smartphone_tips",
+            topic_key="phone_charging_fallthrough",
+            prefer_video=True,
+            dest_dir=tmp_path,
+            download=True,
+        )
+
+    assert res["scenes"][0]["source"] == "wikimedia_commons"
+    assert res["counts"]["wikimedia_commons"] == 1
+    assert res["provider_diagnostics"]["pexels"]["download_failed"] >= 1
+    summary = summarize_provider_diagnostics(res["provider_diagnostics"])
+    assert "wikimedia_commons:" in summary
+    assert "dl_fail=" in summary
+    assert "super-secret-key" not in summary

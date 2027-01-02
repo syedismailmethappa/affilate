@@ -222,6 +222,14 @@ FREE_QUOTA_PAUSE_PCT = max(50, min(98, int(os.environ.get("FREE_QUOTA_PAUSE_PCT"
 # Organic Content V2 (Official free-tier stock media + free/local TTS; ₹0 budget)
 PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY", "").strip()
+WIKIMEDIA_ENABLED = env_bool("WIKIMEDIA_ENABLED", True)
+OPENVERSE_ENABLED = env_bool("OPENVERSE_ENABLED", True)
+MEDIA_API_USER_AGENT = (
+    os.environ.get("MEDIA_API_USER_AGENT", "AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)").strip()
+    or "AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)"
+)
+MEDIA_SEARCH_CACHE_TTL_SECONDS = max(60, int(os.environ.get("MEDIA_SEARCH_CACHE_TTL_SECONDS", "1800") or 1800))
+MEDIA_MIN_RELEVANCE_SCORE = float(os.environ.get("MEDIA_MIN_RELEVANCE_SCORE", "0.25") or 0.25)
 ORGANIC_VISUAL_MODE = os.environ.get("ORGANIC_VISUAL_MODE", "auto").strip().lower() or "auto"
 ORGANIC_RENDERER_VERSION = os.environ.get("ORGANIC_RENDERER_VERSION", "organic-v2").strip() or "organic-v2"
 ORGANIC_DEFAULT_TTS_EN = (

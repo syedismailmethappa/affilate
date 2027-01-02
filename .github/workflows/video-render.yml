@@ -92,6 +92,9 @@ jobs:
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          WIKIMEDIA_ENABLED: "true"
+          OPENVERSE_ENABLED: "true"
+          MEDIA_API_USER_AGENT: ${{ vars.MEDIA_API_USER_AGENT || 'AffiliatePilotAI/2.0 (OrganicContentPipeline; zero-cost-media-sourcing)' }}
           TTS_PROVIDER: ${{ vars.TTS_PROVIDER || 'auto' }}
           ORGANIC_RENDERER_VERSION: "organic-v2"
           STRICT_FREE_MODE: "true"

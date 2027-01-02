@@ -48,7 +48,7 @@ from .quality_validator import (
     validate_rendered_carousel_quality,
     validate_rendered_reel_quality,
 )
-from .stock_media import resolve_scene_visuals
+from .stock_media import resolve_scene_visuals, summarize_provider_diagnostics
 from .subtitles import _fmt_ass_time, _format_ass_mixed_line, _wrap_caption_lines
 
 logger = logging.getLogger(__name__)
@@ -658,9 +658,10 @@ def render_organic_carousel_v2(
             if vis.get("kind") != "image" or not vis.get("local_path")
         ]
         if require_real_visuals and missing_slides:
+            prov_summary = summarize_provider_diagnostics(visuals.get("provider_diagnostics"))
             raise RuntimeError(
                 f"Carousel rejected by full-bleed gate: missing authorized real photography for slide(s) {missing_slides}. "
-                "Configure PEXELS_API_KEY, PIXABAY_API_KEY, or authorized workspace media."
+                f"Providers=[{prov_summary}]. Checked authorized Cloudinary media, Wikimedia Commons, Openverse, and optional Pexels/Pixabay."
             )
 
         total = max(1, len(slides))
@@ -699,6 +700,7 @@ def render_organic_carousel_v2(
             "attributions": visuals["attributions"],
             "used_asset_ids": visuals["used_asset_ids"],
             "provider_status": visuals["provider_status"],
+            "provider_diagnostics": visuals.get("provider_diagnostics") or {},
             "errors": visuals["errors"],
         },
         "quality": quality,
@@ -964,9 +966,10 @@ def render_organic_reel_v2(
             if vis.get("kind") not in ("video", "image") or not vis.get("local_path")
         ]
         if require_real_visuals and missing_scenes:
+            prov_summary = summarize_provider_diagnostics(visuals.get("provider_diagnostics"))
             raise RuntimeError(
                 f"Reel rejected by full-bleed gate: missing authorized real footage/photography for scene(s) {missing_scenes}. "
-                "Configure PEXELS_API_KEY, PIXABAY_API_KEY, or authorized workspace media."
+                f"Providers=[{prov_summary}]. Checked authorized Cloudinary media, Wikimedia Commons, Openverse, and optional Pexels/Pixabay."
             )
 
         # 2. Natural Tamil/English voiceover + auto-ducked authorized background music
@@ -1107,6 +1110,7 @@ def render_organic_reel_v2(
             "attributions": visuals["attributions"],
             "used_asset_ids": visuals["used_asset_ids"],
             "provider_status": visuals["provider_status"],
+            "provider_diagnostics": visuals.get("provider_diagnostics") or {},
             "errors": visuals["errors"],
         },
         "quality": quality,
